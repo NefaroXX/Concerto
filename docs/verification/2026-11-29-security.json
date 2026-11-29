@@ -1,0 +1,35 @@
+{
+  "candidate": "f45008e6b77f06006fcbf769bdf113413fe33417",
+  "checks": [
+    {
+      "step": "deny",
+      "exit_code": 0,
+      "command": [
+        "cargo",
+        "deny",
+        "check"
+      ],
+      "finished": "2026-11-29T11:48:16.645765+00:00"
+    },
+    {
+      "step": "audit",
+      "exit_code": 0,
+      "command": [
+        "cargo",
+        "audit"
+      ],
+      "finished": "2026-11-29T11:48:24.642264+00:00"
+    },
+    {
+      "step": "audit-complete",
+      "exit_code": 0,
+      "command": [
+        "python3",
+        "scripts/check-cargo-audit.py"
+      ],
+      "finished": "2026-11-29T11:48:27.038226+00:00"
+    }
+  ],
+  "logs_directory": "/home/sol/Projects/Concerto/target/harness-reliability",
+  "logs_prefix": "resume-2026-11-29-"
+}
