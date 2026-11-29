@@ -2354,3 +2354,16 @@ no production fix or merge was performed.
   the handoff's explicit no-merge-without-authorization instruction. That
   decision is pending. No merge or force-push was performed. Resumed the
   optional CCC refresh only from the initialized r5 worktree.
+
+## 2026-11-29 — Scoped code-index refresh completed
+
+- The live r5 `ccc index` process exited successfully: 924 files, 27,552
+  chunks, 182 added, 2 reprocessed, 740 unchanged, zero errors. `ccc status`
+  confirms the r5 project path and no indexing operation remains active.
+- A scoped semantic search returned the new `recorders/health.rs` persistence
+  and bounded-drain implementation. This verifies the implementation worktree
+  index, rather than relying on the older main-checkout index. No source,
+  dependency or certified PR-head change was needed.
+- Merge authorization remains pending; the candidate stays at `f45008e`
+  with all twelve remote checks passed. No additional production blocker has
+  been confirmed during this resume.
