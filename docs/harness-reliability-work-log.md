@@ -2332,3 +2332,25 @@ no production fix or merge was performed.
 - Next: check current supply-chain results and any remaining concrete blocker.
   Accepted residuals and the unmerged PR remain explicit; these checks do not
   establish comparative superiority over other harnesses.
+
+## 2026-11-29 — Fresh security pass and review reconciliation
+
+- All three fresh gates passed: deny, raw-lockfile audit and the wrapper that
+  rejects incomplete registry checks. The
+  [security record](verification/2026-11-29-security.json) preserves command
+  results; complete output remains under `target/harness-reliability/` with
+  prefix `resume-2026-11-29-`. No source/lockfile or exception changed.
+- Rechecked all 24 source fingerprints against the portable local manifest;
+  all match. Accounting implementation/test paths are unchanged since their
+  earlier certification. The
+  [follow-up verification report](reviews/2026-11-29-harness-verification.md)
+  maps R4/R5/R6 requirements to evidence and preserves the exact coverage
+  limits. PR #381's description now records its completed remote checks.
+- Inspected a possible same-name tool-correlation issue. The recorder matches
+  by name, but a reachable overlapping producer case has not been established;
+  no synthetic-only failure is being claimed as a production blocker. Further
+  work on this lead must first demonstrate that path.
+- Asked the owner whether to merge the verified PR into `dev`, as required by
+  the handoff's explicit no-merge-without-authorization instruction. That
+  decision is pending. No merge or force-push was performed. Resumed the
+  optional CCC refresh only from the initialized r5 worktree.
