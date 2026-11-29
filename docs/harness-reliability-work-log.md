@@ -21,9 +21,9 @@ passing repository tests alone does not close a finding.
 | H09 | P2 | Compaction truncates constraints and unresolved work | Fixed; full local battery and all 12 exact-head CI checks passed |
 | H10 | P2 | Agent-driven benchmark fixture policy denies tools | Fixed and verified; awaiting merge |
 | H11 | P2 | Empty benchmark outcomes force a zero pass score | Fixed and verified; awaiting merge |
-| H12 | P2 | Durable event subscriber queues have no memory bound | Open |
+| H12 | P2 | Durable event subscriber queues have no memory bound | Bounded at 8192 with counted drop-oldest overflow; benchmark recording fails closed and CLI exports report their own drops. Normal runtime integrity is implemented and verified through R5 below |
 | H13 | P1 | Structured-response parsing rewrites Unicode before attempting JSON parsing | Fixed and verified; awaiting merge |
-| H14 | P2 | Checkpoint startup can degrade into ToolNotFound; CLI test failed intermittently | Open; observed during H02 verification |
+| H14 | P2 | Checkpoint startup can degrade into ToolNotFound; CLI test failed intermittently | Fixed and verified: missing checkpoint tooling now returns a specific `CheckpointUnavailable` refusal, the audit-pool open retries 3 times (25/50 ms), and degraded builds log why; the original open failure was not reproduced |
 | H15 | P1 | Orchestrator read cache trusts matching size/mtime without checking current bytes | Fixed and verified; awaiting merge |
 | H16 | P2 | Coverage runners misread reports, lose cancellation and trust incomplete test evidence | Fixed and verified on 66309f8; awaiting merge |
 | H17 | P1 | Resumed history lacks restored read-version claims when a new gate is constructed | Fixed and verified; awaiting merge |
@@ -32,25 +32,38 @@ passing repository tests alone does not close a finding.
 | H20 | P1 | Yanked async-executor 1.14.0 remains locked after an upstream memory-safety regression | Fixed and verified; awaiting merge |
 | H21 | P2 | Multi-agent runtime stage reports Complete for partial outputs | Fixed and verified; awaiting merge |
 | H22 | P1 | Cache path normalization can select a different file from the filesystem tool | Fixed and verified with H15; awaiting merge |
-| H23 | P2 | CLI MCP probe integration test timed out during the H19 workspace run | Open; cause under investigation |
+| H23 | P2 | CLI MCP probe integration test timed out during the H19 workspace run | Fixed and verified: `initialize` gets a bounded startup allowance, later stages keep the configured budget, probe errors name the stage, and timed-out children are reaped; delayed-success and hung-initialize regressions added |
 | H24 | P2 | Final provider context guard omits replayable reasoning from its size estimate | Fixed and verified; awaiting merge |
 | H25 | P2 | Benchmark required-pattern checks count unreadable files as matching | Fixed and verified; awaiting merge |
 | H26 | P2 | Nine non-standard benchmark task manifests contain invalid-length IDs | Fixed and verified; awaiting merge |
 | H27 | P1 | Native orchestrator builds fail on macOS (Linux syscall) and Windows (test helper cfgs) | Fixed and verified; awaiting merge |
-| H28 | P2 | Unused dependencies and inconsistent versions inflate the dependency graph | Initial cleanup verified on 43a3e79; 67 duplicate families remain under review |
-| H29 | P2 | Declared Rust 1.88 minimum contradicts required locked dependencies | Open; dependency manifests verified |
+| H28 | P2 | Unused dependencies and inconsistent versions inflate the dependency graph | Fixed and scoped: 37 unused direct dependencies and 6 redundant duplicate declarations removed (2 lock packages dropped); 67 duplicate families remain, all upstream-gated or platform-specific |
+| H29 | P2 | Declared Rust 1.88 minimum contradicts required locked dependencies | Fixed and verified: MSRV 1.94 declared; full workspace `check --all-targets` on Rust 1.94.0 passed with warnings denied |
 | H30 | P1 | Locked wasmtimer retains unmaintained pin-utils and fails the supply-chain gate | Fixed and verified; awaiting merge |
 | H31 | P1 | Bundled SQLite/SQLCipher fails the WAL memory-disclosure security gate | Fixed and verified; awaiting merge |
 | H32 | P1 | Locked rustix fails the extended-attribute buffer soundness security gate | Fixed and verified; awaiting merge |
 | H33 | P2 | Nested Cargo fixtures can execute each other’s binaries with a shared target directory | Fixed and verified on 43a3e79; awaiting merge |
-| H34 | P2 | Bounded subprocess capture can conceal inconsistent test evidence without marking output incomplete | Open; source path traced, execution reproduction pending |
+| H34 | P2 | Bounded subprocess capture can conceal inconsistent test evidence without marking output incomplete | Fixed and verified; incomplete capture cannot certify an eval pass |
 | H35 | P1 | Locked quinn-udp fails fresh raw-lockfile security scan | Fixed and verified on 66309f8; awaiting merge |
 | H36 | P2 | cargo-audit can report incomplete registry checks with exit zero | Fixed and verified on 66309f8; awaiting merge |
 | H37 | P1 | Native provider wire adapters discard mandatory system/assistant text | Fixed; full local battery and all 12 exact-head CI checks passed |
-| H38 | P2 | Gemini canonical history loses native part order/text signatures and misclassifies thought text | Full local battery passed; exact-head GitHub verification pending |
-| H39 | P1 | Run settlement persists summaries instead of complete provider history | Root repair checkpointed locally at a88e841; strict audit incomplete after registry timeout; specialist/process and cancelled-spend work remain open |
-| H40 | P2 | Headless multi-agent history clips messages and older obligations before dispatch | Cutoff probes reproduced; request fixtures checkpointed at 950a722, not executed; production routing unchanged |
-| H41 | P1 | XDG-isolated settings CLI fixtures can access the real macOS profile | Source-confirmed; Linux-only gate checkpointed at 950a722, unverified/unpublished |
+| H38 | P2 | Gemini canonical history loses native part order/text signatures and misclassifies thought text | Fixed; full local battery and all 12 exact-head CI checks passed on 14390eb |
+| H39 | P1 | Run settlement persists summaries instead of complete provider history | Implemented and verified through review follow-ups R1–R4/R6 on `88020d0`; full local battery and all 12 exact-head checks passed. Documented child-crash windows, shared same-role streams and stored-history growth remain scoped limits |
+| H40 | P2 | Headless multi-agent history clips messages and older obligations before dispatch | Fixed, published and exact-head verified (`91bf006`); loopback CLI request fixture plus the approved-plan routing control |
+| H41 | P1 | Settings CLI fixtures use XDG isolation on macOS, where application paths resolve to the real profile | Fixed and verified on Linux, published with H40 (`91bf006`); macOS hazard source-confirmed, portable coverage not claimed |
+
+Current-state summary reconciled 2026-11-29 for implementation PR #381 at
+`f45008e`; this review checkout contains older production source. Historical entries below retain
+their status at the time they were written. H29 is verified as recorded in its
+row; H28's remaining duplicate families are upstream- or platform-gated.
+R4/R5/R6 are implemented and exact-head verified. PR #381 remains draft and
+unmerged; accepted residuals are unchanged.
+
+| Round-two follow-up | Current status |
+| --- | --- |
+| R4 — paid repair requests lose usage on failure | Fixed in `6a11791`; full local battery and all 12 remote checks passed on `88020d0` |
+| R5 — normal runtime recorder gaps have no durable/caller-visible integrity | Fixed; 95 focused tests, 6,250 full-suite tests and all 12 remote checks passed on `f45008e`, including real CLI/SQLite outcome matching |
+| R6 — cloned fallback contexts charge prior attempts again | Fixed in `6a11791`; sequential/concurrent/load-failure regressions and full certification on `88020d0` |
 
 
 ## 2026-10-29 — H01: preserve streaming events across chunks
@@ -2300,3 +2313,22 @@ no production fix or merge was performed.
 - Accepted crash-window/history-growth/same-role-stream limits remain scoped
   as documented. No additional production fix was started after the handoff
   request; the broader harness improvement effort remains open.
+
+## 2026-11-29 — Resume and exact-head certification
+
+- Re-fetched Git and checked PR #381: implementation and remote remain
+  `f45008e6b77f06006fcbf769bdf113413fe33417`, clean, draft and unmerged.
+  No intervening OpenCode implementation commit was found in local/remote
+  refs. No local Cargo or validation process is running.
+- All **12 checks passed**, including the five that were still running at
+  handoff. Both workflow records independently confirm the candidate SHA and
+  terminal success: [main CI](https://github.com/NefaroXX/Concerto/actions/runs/45443176392)
+  and [native Linux/macOS/Windows](https://github.com/NefaroXX/Concerto/actions/runs/45443176381).
+  Combined with the retained 18-stage local battery, this closes R5's pending
+  publication verification. R4/R6 remain covered by the same full candidate.
+- Reconciled this review branch's stale findings table and added supersession
+  notices to older handoffs so their historical open states do not restart
+  completed work. Production source and the certified PR head are unchanged.
+- Next: check current supply-chain results and any remaining concrete blocker.
+  Accepted residuals and the unmerged PR remain explicit; these checks do not
+  establish comparative superiority over other harnesses.

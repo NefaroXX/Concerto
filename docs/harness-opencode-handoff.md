@@ -4,6 +4,12 @@ The user asked Codex to finish the current major milestone and hand work back
 to OpenCode. Continue from the implementation worktree below. Do not start
 again from the older review checkout or restore the old remote branch.
 
+**2026-11-29 resume:** PR #381 remains at `f45008e`; all twelve checks
+are now complete and successful, including all five pending at handoff. Both
+workflow records below confirm that exact SHA. No implementation changes or
+merge have occurred since handoff. Historical pending status below describes
+November 24 only. See the latest work-log entry for the resumed work.
+
 ## Checkout and publication
 
 - Implementation: `/home/sol/Projects/Concerto-worktrees/r5`

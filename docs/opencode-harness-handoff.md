@@ -1,5 +1,10 @@
 # OpenCode handoff — Concerto harness reliability
 
+**Superseded checkpoint:** use [the November 24 handoff](harness-opencode-handoff.md)
+and the current work-log summary. PR #381 at `f45008e` now contains the fixes
+and passed all twelve exact-head checks, confirmed 2026-11-29. The status
+and worktree table below are historical, not current instructions.
+
 Checkpoint requested by the user on 2026-11-16. Updated 2026-11-21 after the
 H39b remainder was implemented on PR #380. Resume from this document and the
 work logs; do not restart completed work or infer that the whole goal is done.
