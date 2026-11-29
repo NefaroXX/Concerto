@@ -2,10 +2,9 @@
 
 **Integration update:** the user delegated review/merge decisions to the lead
 developer. PR #381 merged into `dev` as `bf1c23c` on November 29; its tree is
-identical to the candidate verified below. The former pending decision at the
-end of this report is historical. Merge-commit CI is being monitored.
+identical to the candidate verified below. Post-merge workflow links are recorded in the integration work-log entry.
 
-Candidate: **`f45008e6b77f06006fcbf769bdf113413fe33417`**, draft
+Verified candidate: **`f45008e6b77f06006fcbf769bdf113413fe33417`**,
 [PR #381](https://github.com/NefaroXX/Concerto/pull/381), targeting `dev`.
 This closes the pending verification of the round-two corrections. It is not
 a new exhaustive codebase audit or a comparative harness benchmark.
@@ -58,6 +57,6 @@ same-name tool correlation has not yet established a reachable concurrent
 producer case; it is not being promoted to a defect on synthetic interleaving
 alone.
 
-PR #381 remains unmerged. The user has been asked whether to merge it into
-`dev`, consistent with the repository handoff's explicit authorization rule.
-No merge or force-push has been performed.
+PR #381 merged after the user delegated approvals and continuation to the lead
+developer. The merge preserved the candidate tree exactly. The superseded
+owner-approval wait is removed from current guidance; no force-push occurred.

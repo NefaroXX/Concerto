@@ -58,7 +58,7 @@ their status at the time they were written. H29 is verified as recorded in its
 row; H28's remaining duplicate families are upstream- or platform-gated.
 R4/R5/R6 are implemented and exact-head verified. PR #381 merged into `dev`
 as `bf1c23c` on 2026-11-29; accepted residuals are unchanged. All fixes in this
-table are included in that merge. Merge-commit CI is being monitored.
+table are included in that merge. Merge-commit verification links are recorded in the integration entry below.
 
 | Round-two follow-up | Current status |
 | --- | --- |
@@ -3669,11 +3669,19 @@ Branch: `fix/harness-headless-history` (HEAD `34a09ee` before this change).
   ready and merged through GitHub, preserving its atomic commits.
 - Merge commit: `bf1c23c3920303f9f660347f8695f5c731068d7a`. Git fetch and a
   full tree comparison confirm no file difference from certified `f45008e`.
-  Post-merge runs are being monitored: main CI `46260524194`, native matrix
-  `46260524242`, and Windows/Linux dev binaries `46260524206`. Passing PR
-  checks do not substitute for these new merge-commit results.
+  Post-merge verification: [main CI](https://github.com/NefaroXX/Concerto/actions/runs/46260524194),
+  [native platforms](https://github.com/NefaroXX/Concerto/actions/runs/46260524242),
+  and [Windows/Linux dev binaries](https://github.com/NefaroXX/Concerto/actions/runs/46260524206).
+  These runs identify the merge commit; passing PR checks do not substitute
+  for their results.
 - This documentation follow-up brings the review reports, reproduction
   artifacts, portable verification manifests and current handoff into `dev`
   through a topic PR. It preserves the implementation work log and corrects
   its stale merge/certification summary. Production files remain unchanged;
   local validation checks documentation, JSON records and tested source hashes.
+
+- GitHub also marked ancestor PRs #379 and #380 merged through #381. Updated
+  the main checkout to `dev` via fast-forward, retaining the review/topic
+  branches. PR #382 carries these documentation-only closeout artifacts;
+  checked Python probe syntax, JSON records, all 24 source fingerprints and
+  the absence of production/manifest/workflow changes before publishing.

@@ -4,23 +4,25 @@ The user asked Codex to finish the current major milestone and hand work back
 to OpenCode. Continue from the implementation worktree below. Do not start
 again from the older review checkout or restore the old remote branch.
 
-**2026-11-29 resume:** PR #381 remains at `f45008e`; all twelve checks
-are now complete and successful, including all five pending at handoff. Both
-workflow records below confirm that exact SHA. No implementation changes or
-merge have occurred since handoff. Historical pending status below describes
-November 24 only. The r5 CCC refresh also completed on November 29: 924 files,
-27,552 chunks, zero errors; a scoped search returned the new recorder-health
-implementation. See the latest work-log entry for the resumed work.
+**Current status (2026-11-29):** PR #381 merged into `dev` as `bf1c23c`;
+its file tree exactly matches candidate `f45008e`, which passed all twelve
+checks and the complete local battery. Fresh supply-chain checks also passed.
+The primary checkout `/home/sol/Projects/Concerto` is now on updated `dev`.
+The r5 CCC index completed with 924 files, 27,552 chunks and zero errors.
 
-**Current authority and integration status (2026-11-29):** the user delegated
-review, approvals, merge decisions and continuation to the lead developer.
-PR #381 is merged into `dev` as `bf1c23c`; its tree exactly matches verified
-`f45008e`. The merge-commit CI is being monitored. Earlier instructions below
-to ask for merge authorization or keep the PR draft are historical and
-superseded. Continue verified work autonomously through topic PRs to `dev`;
-keep `main` protected and never force-push a shared branch.
+The user delegated review, approvals, merge decisions and continuation to the
+lead developer. Continue verified work autonomously through topic PRs to
+`dev`; keep `main` protected and never force-push a shared branch. Earlier
+instructions below to wait for owner approval or retain a draft are historical
+and superseded.
 
-## Checkout and publication
+Post-merge verification: [main CI](https://github.com/NefaroXX/Concerto/actions/runs/46260524194),
+[native platforms](https://github.com/NefaroXX/Concerto/actions/runs/46260524242),
+and [Windows/Linux dev binaries](https://github.com/NefaroXX/Concerto/actions/runs/46260524206).
+These links identify the merge commit's actual results; the dated handoff
+snapshot below is preserved as historical evidence.
+
+## Historical checkout and publication snapshot
 
 - Implementation: `/home/sol/Projects/Concerto-worktrees/r5`
 - Branch: `fix/harness-recording-integrity`
@@ -129,10 +131,10 @@ does not cancel or replace these running candidate checks.
 
 ## Remaining scope and next steps
 
-1. Confirm PR #381's current head, all twelve check results and mergeability.
-   Finish the existing CI watch and record its outcome in the work log.
-   PR #381 has merged. The lead developer owns subsequent review and merge
-   decisions after verification; do not force-push shared branches.
+1. PR #381 has merged. Inspect the post-merge runs linked above and the
+   current `dev` head before continuing. The lead developer owns subsequent
+   review and merge decisions after verification; do not force-push shared
+   branches.
 2. Review R4/R5/R6 against the second review's concrete counterexamples.
    Earlier R1/R2/R3 were already closed in that review. This candidate fixes
    the tracked blockers; green CI is not proof of global harness superiority.
