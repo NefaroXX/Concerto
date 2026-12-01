@@ -82,6 +82,12 @@ cargo audit
 ## Conventions that differ from defaults
 - **Branching**: feature/fix branches must be merged to `dev` via PR. `main`
   is never worked on directly.
+- **Review and merge ownership (user direction, 2026-11-29):** the lead
+  developer owns approvals, merge decisions and continuation for the harness
+  reliability work. Review and merge verified topic PRs into `dev`
+  autonomously after the required checks pass. This supersedes older handoff
+  instructions to wait for owner approval. Keep the work log current, inspect
+  post-merge CI, and never force-push shared branches.
 - **No `unwrap()`/`expect()` in library crates** (enforced by review).
   `expect()` allowed only in a binary `main()` for mandatory startup config,
   with an explicit message.
