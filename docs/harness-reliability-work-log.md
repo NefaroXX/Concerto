@@ -37,7 +37,7 @@ passing repository tests alone does not close a finding.
 | H25 | P2 | Benchmark required-pattern checks count unreadable files as matching | Fixed and verified; merged via PR #381 |
 | H26 | P2 | Nine non-standard benchmark task manifests contain invalid-length IDs | Fixed and verified; merged via PR #381 |
 | H27 | P1 | Native orchestrator builds fail on macOS (Linux syscall) and Windows (test helper cfgs) | Fixed and verified; merged via PR #381 |
-| H28 | P2 | Unused dependencies and inconsistent versions inflate the dependency graph | Fixed and scoped: 37 unused direct dependencies and 6 redundant duplicate declarations removed (2 lock packages dropped); 67 duplicate families remain, all upstream-gated or platform-specific |
+| H28 | P2 | Unused dependencies and inconsistent versions inflate the dependency graph | Fixed and scoped: 37 unused direct dependencies and 6 redundant duplicate declarations removed (2 lock packages dropped); 68 duplicate families in the current and retained November 24/29 deny logs, all upstream-gated or platform-specific; earlier ledger count corrected on December 20 |
 | H29 | P2 | Declared Rust 1.88 minimum contradicts required locked dependencies | Fixed and verified: MSRV 1.94 declared; full workspace `check --all-targets` on Rust 1.94.0 passed with warnings denied |
 | H30 | P1 | Locked wasmtimer retains unmaintained pin-utils and fails the supply-chain gate | Fixed and verified; merged via PR #381 |
 | H31 | P1 | Bundled SQLite/SQLCipher fails the WAL memory-disclosure security gate | Fixed and verified; merged via PR #381 |
@@ -51,14 +51,14 @@ passing repository tests alone does not close a finding.
 | H39 | P1 | Run settlement persists summaries instead of complete provider history | Implemented and verified through review follow-ups R1–R4/R6 on `88020d0`; full local battery and all 12 exact-head checks passed. Documented child-crash windows, shared same-role streams and stored-history growth remain scoped limits |
 | H40 | P2 | Headless multi-agent history clips messages and older obligations before dispatch | Fixed, published and exact-head verified (`91bf006`); loopback CLI request fixture plus the approved-plan routing control |
 | H41 | P1 | Settings CLI fixtures use XDG isolation on macOS, where application paths resolve to the real profile | Fixed and verified on Linux, published with H40 (`91bf006`); macOS hazard source-confirmed, portable coverage not claimed |
+| H42 | P1 | December security scan rejects vulnerable Wasmtime/serde_json and two yanked dependencies | Patched and verified locally in all 18 stages. See the H42 PR for remote results |
 
-Current-state summary reconciled 2026-11-29 for implementation PR #381 at
-`f45008e`, merged into `dev` as `bf1c23c`. Historical entries below retain
-their status at the time they were written. H29 is verified as recorded in its
-row; H28's remaining duplicate families are upstream- or platform-gated.
-R4/R5/R6 are implemented and exact-head verified. PR #381 merged into `dev`
-as `bf1c23c` on 2026-11-29; accepted residuals are unchanged. All fixes in this
-table are included in that merge. Merge-commit verification links are recorded in the integration entry below.
+As of 2026-12-20, H01–H41 and R4/R5/R6 are
+integrated through PR #381 (`bf1c23c`), with review evidence integrated by
+PR #382 (`bf99155`). Both merge commits passed their required checks. H28's
+remaining duplicate families and the other documented residuals remain scoped.
+The [December handoff](opencode-handoff-2026-12-20.md) covers H42 and links
+to the PR for integration status. Historical entries retain their dated status.
 
 | Round-two follow-up | Current status |
 | --- | --- |
@@ -3685,3 +3685,48 @@ Branch: `fix/harness-headless-history` (HEAD `34a09ee` before this change).
   branches. PR #382 carries these documentation-only closeout artifacts;
   checked Python probe syntax, JSON records, all 24 source fingerprints and
   the absence of production/manifest/workflow changes before publishing.
+
+## 2026-12-20 — H42: fresh security scan after final integration
+
+- All twelve final integration checks passed on `bf99155` (main workflow
+  `46765401520`, native workflow `46765401503`). Earlier production merge
+  `bf1c23c` also passed Windows/Linux dev binaries in `46260524206`.
+- Fresh cargo-deny now rejects serde_json 1.0.154 for RUSTSEC-2026-0649/-0650/
+  -0659 and Wasmtime 36.0.23 for RUSTSEC-2026-0633/-0634/-0637/-0638/-0639/
+  -0640/-0642/-0646/-0648/-0691/-0693. Retained failure:
+  `target/harness-reliability/final-2026-12-20-deny.log`. Historical green CI
+  does not establish a current supply-chain pass.
+- Raised manifest minimums and locked serde_json 1.0.157 and Wasmtime 36.0.25,
+  including coupled Cranelift/Pulley/internal crates. Restored Cargo's unrelated
+  gix-imara-diff hashbrown edge rewrite to its prior selection. No advisory
+  exception or sandbox feature changes; memory64 remains disabled, Winch off.
+  Upstream release evidence:
+  [Wasmtime 36.0.25](https://github.com/bytecodealliance/wasmtime/releases/tag/v36.0.25),
+  [serde_json 1.0.157](https://github.com/serde-rs/json/releases/tag/v1.0.157).
+- The patched advisory scan then identified yanked `owned_ttf_parser 0.25.1`
+  and `pin-project-lite 0.2.17`. Updated the lockfile to compatible published
+  versions `0.25.3` and `0.2.19`. No direct dependencies or exceptions were added.
+  The failed deny attempt is retained alongside the fresh run.
+- The 68 duplicate-version warnings match the November 24 and 29 scans.
+  The 67-family H28 review predates `85376e3`, which introduced a second
+  `constant_time_eq` version. The manifests for `blake3 1.8.5` and `zip 9.7.0`
+  require incompatible 0.4 and 0.6 releases respectively. Updated H28's
+  current count and kept the warnings visible.
+- Full Clippy exposed the font-parser API incompatibility in `ab_glyph 0.2.32`
+  (private `PreParsedSubtables.face` access). Updated to upstream `0.2.33`,
+  retaining the repaired parser. Preserved attempt-one logs/results and reset
+  validation for the new lockfile.
+- The revised lockfile changes only versions and checksums for 33 packages.
+  Fresh deny, audit, complete audit (1,666 advisories and 1,078 dependencies),
+  formatting and all-target Clippy passed. The workspace test process survived
+  the pause and finished with 6,250 passed, zero failed and 17 ignored in 87
+  groups. This includes provider and adapter calls and fuel exhaustion under
+  Wasmtime 36.0.25. The default build, launcher routing, cache replay and
+  desktop-only build passed. Logs and results are under
+  `target/harness-reliability/december-security-ci-*`.
+- CLI-only compilation, help and dispatch, all four WASM guests, 65 benchmark
+  smoke cases across nine targets, the palette check and 13 Python tests also
+  passed. All 18 stages succeeded with Rust 1.96.0 and warnings denied for
+  rustc and Clippy. Rechecked all 870 recorded inputs after the run.
+  The [verification record](verification/2026-12-20-security-local.json)
+  includes the manifest and lockfile hashes, environment and stage results.

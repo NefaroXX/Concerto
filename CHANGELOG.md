@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Require Wasmtime 36.0.25 on the existing 36 LTS line and serde_json 1.0.157
+  to include the December 2026 security fixes. Retain the minimal
+  Cranelift/async feature set and disabled memory64 configuration. Replace
+  yanked owned_ttf_parser and pin-project-lite lockfile versions with 0.25.3
+  and 0.2.19, respectively, with ab_glyph 0.2.33 for parser compatibility.
+
 ### Added
 
 - **Recording integrity independent of task completion.** Normal single-agent,
