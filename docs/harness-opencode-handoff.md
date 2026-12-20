@@ -1,5 +1,8 @@
 # OpenCode handoff — harness reliability, 2026-11-24
 
+Use the [December 20 handoff](opencode-handoff-2026-12-20.md) and work log.
+The material below is a historical snapshot.
+
 The user asked Codex to finish the current major milestone and hand work back
 to OpenCode. Continue from the implementation worktree below. Do not start
 again from the older review checkout or restore the old remote branch.

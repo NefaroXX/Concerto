@@ -1,0 +1,282 @@
+{
+  "base": "bf99155b64309826f9c4d48889f73c1db2d935e8",
+  "sha256": {
+    "Cargo.toml": "f5ab5bdcf719838168abb797d61c3c1bdcfdd8d073162410fcb27717ba80147d",
+    "Cargo.lock": "5003ff8c8eb100d228e2d9621ff97e7878b04392bcc9abd69ff0ab48a0f240c2"
+  },
+  "toolchain": "rustc 1.96.0 (ac68faa20 2026-05-25)",
+  "environment": {
+    "TMPDIR": "/var/tmp",
+    "CARGO_INCREMENTAL": "0",
+    "RUSTFLAGS": "-D warnings",
+    "CONCERTO_TEST_MODE": "1",
+    "CARGO_TARGET_DIR": "./target"
+  },
+  "tests": {
+    "passed": 6250,
+    "failed": 0,
+    "ignored": 17,
+    "groups": 87
+  },
+  "cargo_deny_duplicate_families": 68,
+  "steps": [
+    {
+      "step": "deny",
+      "command": [
+        "cargo",
+        "deny",
+        "check"
+      ],
+      "started": "2026-12-20T21:34:57.917939+00:00",
+      "exit_code": 0,
+      "finished": "2026-12-20T21:35:00.932386+00:00"
+    },
+    {
+      "step": "audit",
+      "command": [
+        "cargo",
+        "audit"
+      ],
+      "started": "2026-12-20T21:35:00.938418+00:00",
+      "exit_code": 0,
+      "finished": "2026-12-20T21:35:03.983248+00:00"
+    },
+    {
+      "step": "audit-complete",
+      "command": [
+        "python3",
+        "scripts/check-cargo-audit.py"
+      ],
+      "started": "2026-12-20T21:35:03.983692+00:00",
+      "exit_code": 0,
+      "finished": "2026-12-20T21:35:07.228337+00:00"
+    },
+    {
+      "step": "fmt",
+      "command": [
+        "cargo",
+        "fmt",
+        "--all",
+        "--",
+        "--check"
+      ],
+      "started": "2026-12-20T21:35:07.228770+00:00",
+      "exit_code": 0,
+      "finished": "2026-12-20T21:35:10.363667+00:00"
+    },
+    {
+      "step": "clippy",
+      "command": [
+        "cargo",
+        "clippy",
+        "--locked",
+        "-j1",
+        "--workspace",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "started": "2026-12-20T21:35:10.364059+00:00",
+      "exit_code": 0,
+      "finished": "2026-12-20T21:37:00.386842+00:00"
+    },
+    {
+      "step": "test",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-j1",
+        "--workspace"
+      ],
+      "started": "2026-12-20T21:37:00.387134+00:00",
+      "exit_code": 0,
+      "finished": "2026-12-20T21:53:21.430511+00:00"
+    },
+    {
+      "step": "build",
+      "command": [
+        "cargo",
+        "build",
+        "--locked",
+        "-j1",
+        "--workspace"
+      ],
+      "started": "2026-12-20T21:53:21.431765+00:00",
+      "exit_code": 0,
+      "finished": "2026-12-20T21:56:14.084004+00:00"
+    },
+    {
+      "step": "launcher-help",
+      "command": [
+        "./target/debug/concerto",
+        "config",
+        "help"
+      ],
+      "started": "2026-12-20T21:56:14.084891+00:00",
+      "exit_code": 0,
+      "finished": "2026-12-20T21:56:14.107673+00:00"
+    },
+    {
+      "step": "launcher-keys",
+      "command": [
+        "./target/debug/concerto",
+        "config",
+        "keys",
+        "retry"
+      ],
+      "started": "2026-12-20T21:56:14.107995+00:00",
+      "exit_code": 0,
+      "finished": "2026-12-20T21:56:14.121625+00:00"
+    },
+    {
+      "step": "cache-smoke",
+      "command": [
+        "python3",
+        "scripts/cache-report-smoke.py",
+        "./target/debug/concerto"
+      ],
+      "started": "2026-12-20T21:56:14.121843+00:00",
+      "exit_code": 0,
+      "finished": "2026-12-20T21:56:14.338859+00:00"
+    },
+    {
+      "step": "desktop",
+      "command": [
+        "cargo",
+        "build",
+        "--locked",
+        "-j1",
+        "-p",
+        "concerto",
+        "--no-default-features",
+        "--features",
+        "desktop"
+      ],
+      "started": "2026-12-20T21:56:14.339393+00:00",
+      "exit_code": 0,
+      "finished": "2026-12-20T22:02:23.490953+00:00"
+    },
+    {
+      "step": "cli",
+      "command": [
+        "cargo",
+        "build",
+        "--locked",
+        "-j1",
+        "-p",
+        "concerto",
+        "--no-default-features",
+        "--features",
+        "cli"
+      ],
+      "started": "2026-12-20T22:02:23.491717+00:00",
+      "exit_code": 0,
+      "finished": "2026-12-20T22:09:00.329033+00:00"
+    },
+    {
+      "step": "cli-help",
+      "command": [
+        "./target/debug/concerto",
+        "--help"
+      ],
+      "started": "2026-12-20T22:09:00.329702+00:00",
+      "exit_code": 0,
+      "finished": "2026-12-20T22:09:00.343756+00:00"
+    },
+    {
+      "step": "cli-smoke",
+      "command": [
+        "./target/debug/concerto",
+        "--cli",
+        "--reduced-motion",
+        "projects",
+        "list"
+      ],
+      "started": "2026-12-20T22:09:00.344114+00:00",
+      "exit_code": 0,
+      "finished": "2026-12-20T22:09:00.352730+00:00"
+    },
+    {
+      "step": "wasm",
+      "command": [
+        "cargo",
+        "build",
+        "--locked",
+        "-j1",
+        "-p",
+        "test-plugin-wasm",
+        "-p",
+        "test-provider-plugin-wasm",
+        "-p",
+        "test-adapter-plugin-wasm",
+        "-p",
+        "test-dialect-plugin-wasm",
+        "--target",
+        "wasm32-wasip2"
+      ],
+      "started": "2026-12-20T22:09:00.352925+00:00",
+      "exit_code": 0,
+      "finished": "2026-12-20T22:09:03.625712+00:00"
+    },
+    {
+      "step": "bench",
+      "command": [
+        "cargo",
+        "bench",
+        "--locked",
+        "-j1",
+        "--workspace",
+        "--bench",
+        "checkpoint_restore",
+        "--bench",
+        "fts_search",
+        "--bench",
+        "policy",
+        "--bench",
+        "provider_streaming",
+        "--bench",
+        "serde",
+        "--bench",
+        "task_graph",
+        "--bench",
+        "vector_retrieval",
+        "--bench",
+        "verification",
+        "--bench",
+        "virtual_fs",
+        "--",
+        "--test"
+      ],
+      "started": "2026-12-20T22:09:03.626254+00:00",
+      "exit_code": 0,
+      "finished": "2026-12-20T22:22:33.154196+00:00"
+    },
+    {
+      "step": "palette",
+      "command": [
+        "bash",
+        "scripts/check-hardcoded-colors.sh"
+      ],
+      "started": "2026-12-20T22:22:33.160403+00:00",
+      "exit_code": 0,
+      "finished": "2026-12-20T22:22:33.497485+00:00"
+    },
+    {
+      "step": "python",
+      "command": [
+        "python3",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "scripts/tests",
+        "-v"
+      ],
+      "started": "2026-12-20T22:22:33.497764+00:00",
+      "exit_code": 0,
+      "finished": "2026-12-20T22:22:33.620393+00:00"
+    }
+  ]
+}
