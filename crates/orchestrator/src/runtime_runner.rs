@@ -1096,6 +1096,17 @@ async fn create_audit_pool_with_retry(
 mod provider_selection;
 use provider_selection::{resolve_provider_and_model, ResolvedRunModel};
 
+#[path = "runtime_runner/inspection.rs"]
+mod inspection;
+pub(crate) use inspection::run_inspection;
+pub use inspection::InspectionMode;
+
+/// Inspection cannot carry a verifier or request an execution stage.
+enum SingleAgentMode {
+    Work(Arc<crate::verify::VerifierService>),
+    Inspect(InspectionMode),
+}
+
 // NORM S21b: the memory-bootstrap cluster (`init_memory_system`, the ADR-46
 // L1 summarizer, and the ADR-69 link store) lives in
 // `runtime_runner/memory_bootstrap.rs`. This file is loaded via `#[path]` as
@@ -1163,6 +1174,7 @@ pub(crate) async fn setup_policy_and_audit(
     approval_sink: Arc<dyn ApprovalSink>,
     registry: Arc<ToolRegistry>,
     force_single_agent: bool,
+    envelope: RunEnvelope,
     bus: EventBus,
     intent_auth: Option<Arc<dyn IntentAuthorization>>,
     audit: Arc<dyn AuditLog>,
@@ -1232,7 +1244,10 @@ pub(crate) async fn setup_policy_and_audit(
     policy_engine.validate().map_err(|error| OrchestratorError::InvalidPolicyConfiguration {
         reason: error.to_string(),
     })?;
-    let policy = Arc::new(policy_engine);
+    let mut policy: Arc<dyn PolicyEngine> = Arc::new(policy_engine);
+    if !envelope.is_acting() {
+        policy = Arc::new(crate::consultation::FilesystemReadPolicy::inspection(policy));
+    }
     let executor = Arc::new(
         ToolExecutor::new(registry, policy.clone())
             .with_approval_sink(approval_sink)
@@ -1348,9 +1363,7 @@ async fn run_environment_manifest_barrier(
 ///
 /// Run metrics and context maintenance are handled inline before returning.
 ///
-/// `envelope` drives the system prompt: Acting runs get the tool-capable Build
-/// prompt, ReadOnly runs the Chat prompt. Under full local agency the envelope
-/// is always Acting; there is no keyword-selected tool-less path.
+/// The caller chooses inspection explicitly. Prompt wording never grants access.
 #[allow(clippy::too_many_arguments)]
 async fn execute_agent_loop(
     req: AgentRunRequest,
@@ -1367,12 +1380,7 @@ async fn execute_agent_loop(
     task: AgentTask,
     event_recorder: EventRecorderGuard,
     transcript_recorder: TranscriptRecorderGuard,
-    // ADR-55 §2: the run's permission envelope. Under full local
-    // agency this is always `Acting`; the parameter is retained so the loop's
-    // prompt selection stays explicit rather than implicit.
-    envelope: RunEnvelope,
-    // Full-local-agency runs are action-capable (see `run_shared_agent`).
-    execute_granted: bool,
+    mode: SingleAgentMode,
     stage_tracker: &Arc<Mutex<StageTracker>>,
     // ADR-65 §3: the session-DB pool backing the single-agent loop's
     // tool-evidence writer (`ToolFactContext::new(pool, "single-agent")`).
@@ -1390,11 +1398,6 @@ async fn execute_agent_loop(
     // path uses). Renders in the shared `<environment_manifest>` block shape
     // beside the environment card; `None` renders no block (fail-soft).
     environment_manifest_digest: Option<String>,
-    // ADR-82 H05: the run's shared verification service. Its harness engine
-    // upgrades to the governed executor-backed engine built below, so
-    // `verify_run` project-tests travel the same policy path as the loop's
-    // own evaluation.
-    verify_service: Arc<crate::verify::VerifierService>,
     // H39a: the run-scoped exactly-once settlement latch shared with the
     // multi-agent path; the terminal Ok/Err tails claim it before writing
     // metrics/spend so a run settles at most once.
@@ -1415,27 +1418,23 @@ async fn execute_agent_loop(
             orchestrator_authority: true,
         },
     ));
-    // ADR-82 H05: the shared verification service runs its harness through
-    // the same governed engine the loop evaluates with (one implementation,
-    // one policy path).
-    verify_service.set_eval(eval.clone());
-    // Full local agency: the unified loop always gets the tool-capable Build
-    // prompt (writes stay policy-gated and approval-sinked). No keyword can
-    // select a tool-less path; the model decides tool use from its own output.
-    let base_prompt = if envelope.is_acting() {
-        concerto_core::types::SYSTEM_PROMPT_BUILD
-    } else {
-        concerto_core::types::SYSTEM_PROMPT_CHAT
+    let (prompt_builder, verifier) = match mode {
+        SingleAgentMode::Work(service) => {
+            service.set_eval(eval.clone());
+            let mut prompt = concerto_core::types::SYSTEM_PROMPT_BUILD.to_owned();
+            if services.conversation_inbox.is_some() {
+                prompt.push_str(crate::conversation::CONVERSATION_GUIDANCE);
+            }
+            services.skills.report_injection(&services.bus, session_id);
+            let builder = PromptBuilder::with_skills(prompt, Some(services.skills.clone()))
+                .with_native_shell();
+            (builder, Some(service))
+        }
+        SingleAgentMode::Inspect(inspection) => {
+            (PromptBuilder::new(inspection.prompt()).without_shell(), None)
+        }
     };
-    let mut prompt_text = base_prompt.to_string();
-    if services.conversation_inbox.is_some() {
-        prompt_text.push_str(crate::conversation::CONVERSATION_GUIDANCE);
-    }
-    let prompt_builder = PromptBuilder::with_skills(prompt_text, Some(services.skills.clone()))
-        // Native execution uses explicit argv, independently of compatibility profiles.
-        .with_native_shell()
-        // Run-scoped project AGENTS.md context (ADR-70): injected between the
-        // skills section and the environment card.
+    let prompt_builder = prompt_builder
         .with_project_context(Some(project_context))
         // ADR-048: `[context].cache_stable_prefix` keeps the single-agent
         // system message byte-stable (head plus task-stable context) and
@@ -1449,12 +1448,6 @@ async fn execute_agent_loop(
             )
             .cache_stable_prefix,
         );
-
-    // ADR-43: one audit record + `info` log per run proving which enabled
-    // skill packs (and how many characters) were injected into this loop's
-    // system prompt. Content-free (ids and sizes only) and silent when no
-    // section is injected.
-    services.skills.report_injection(&services.bus, session_id);
 
     let retry_policy = RetryPolicy::new(services.config.retry.clone());
     let metrics_store = session_store.clone();
@@ -1483,16 +1476,17 @@ async fn execute_agent_loop(
     // semantics). Single-agent path only: `run_multi_agent` (the Coordinator
     // path) never reads this key, so multi-agent runs cannot observe it.
     .with_strict_verification_gate(services.config.strict_verification_gate())
-    // ADR-82 H05: the loop advances the shared service clock on the
-    // audited-write path, so service-side freshness observes the same writes
-    // the loop clock sees (positional supersession within the run).
-    .with_verifier_service(verify_service.clone())
     .with_tool_facts(fact_pool.map(|pool| {
         crate::tool_facts::ToolFactContext::new(Some(pool), crate::tool_facts::SINGLE_AGENT_FACT_ID)
     }))
     // ADR-82 single-agent manifest injection: the barrier-collected digest
     // rides the system prompt in the shared block shape (descriptive only).
     .with_environment_manifest(environment_manifest_digest);
+    let execute_granted = verifier.is_some();
+    agent = match verifier {
+        Some(service) => agent.with_verifier_service(service),
+        None => agent.for_inspection(),
+    };
 
     // `task` is moved into the loop below; Ulid is Copy so the task id is
     // captured up front for spend attribution (Phase 3, issue #93).
@@ -1500,9 +1494,7 @@ async fn execute_agent_loop(
     // Run-stage signals (ADR-55 §9): the loop is about to start, so the
     // run is Inspecting the workspace; a mutation-capable run then moves to
     // Execute. Complete is reported only for a completed output below — a
-    // partial result, error or cancellation never advances the stage. Under full local agency the
-    // single-agent (forced) loop is action-capable, so `execute_granted` is
-    // true; the explicit flag keeps the stage independent of task shaping.
+    // partial result, error or cancellation never advances the stage.
     {
         let mut tracker = stage_tracker.lock().unwrap_or_else(|error| error.into_inner());
         tracker.set(RunStage::Inspect);
@@ -1512,9 +1504,6 @@ async fn execute_agent_loop(
     }
     let mut output = match agent.run(task, req.cancel_token.clone()).await {
         Ok(output) => {
-            // Full-local-agency runs are action-capable: an empty final message
-            // is left as the model produced it (no honesty synthesis, which is
-            // reserved for read-only runs that no longer exist as a mode).
             stage_tracker
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
@@ -2336,6 +2325,7 @@ pub(crate) async fn run_shared_agent(
         services.approval_sink.clone(),
         registry.clone(),
         req.force_single_agent,
+        RunEnvelope::Acting,
         services.bus.clone(),
         intent_auth,
         audit,
@@ -2554,10 +2544,6 @@ pub(crate) async fn run_shared_agent(
     // only gates, and orchestrator authority (landed) bypasses the intent
     // restrictions that remain.
     auth.set_read_only(false);
-    // Full local agency: every run is action-capable. Deny-class rules and the
-    // approval sink enforce the boundaries, never a keyword.
-    let envelope = RunEnvelope::Acting;
-
     // Intent routing no longer writes audit rows: the `intent_router` grant
     // rows were the routed-authority decision, and that decision is gone.
     // Action rows (`record_plan_decision`, executor action rows) and the
@@ -3083,13 +3069,11 @@ pub(crate) async fn run_shared_agent(
         task,
         event_recorder,
         transcript_recorder,
-        envelope,
-        action_capable,
+        SingleAgentMode::Work(verify_service),
         &stage_tracker,
         d7_event_pool.clone(),
         project_context,
         single_agent_manifest_digest,
-        verify_service.clone(),
         &settlement,
     )
     .await?;

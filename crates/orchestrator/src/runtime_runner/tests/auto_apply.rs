@@ -243,16 +243,14 @@ async fn stage_tracker_completion_reflects_required_verification() {
             task,
             event_recorder,
             transcript_recorder,
-            RunEnvelope::Acting,
-            true,
+            SingleAgentMode::Work(Arc::new(crate::verify::VerifierService::new(
+                project_dir.path().to_path_buf(),
+                concerto_eval::EvalEngine::new(project_dir.path()),
+            ))),
             &stage_tracker,
             None, // no fact-writer pool in this test
             Arc::new(crate::project_context::ProjectContext::disabled()),
             None, // no manifest digest in this test (fail-soft: no block)
-            Arc::new(crate::verify::VerifierService::new(
-                project_dir.path().to_path_buf(),
-                concerto_eval::EvalEngine::new(project_dir.path()),
-            )),
             &settlement,
         )
         .await
@@ -328,16 +326,14 @@ async fn stage_tracker_omits_complete_when_run_fails() {
         task,
         event_recorder,
         transcript_recorder,
-        RunEnvelope::Acting,
-        true,
+        SingleAgentMode::Work(Arc::new(crate::verify::VerifierService::new(
+            project_dir.path().to_path_buf(),
+            concerto_eval::EvalEngine::new(project_dir.path()),
+        ))),
         &stage_tracker,
         None, // no fact-writer pool in this test
         Arc::new(crate::project_context::ProjectContext::disabled()),
         None, // no manifest digest in this test (fail-soft: no block)
-        Arc::new(crate::verify::VerifierService::new(
-            project_dir.path().to_path_buf(),
-            concerto_eval::EvalEngine::new(project_dir.path()),
-        )),
         &settlement,
     )
     .await;

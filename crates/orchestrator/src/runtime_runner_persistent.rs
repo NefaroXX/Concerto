@@ -16,7 +16,8 @@ use crate::session_manager::{
 };
 
 pub use crate::runtime_runner_impl::{
-    init_memory_system, memory_enabled, ActiveMemoryServices, AgentRunRequest, SharedServices,
+    init_memory_system, memory_enabled, ActiveMemoryServices, AgentRunRequest, InspectionMode,
+    SharedServices,
 };
 
 pub async fn run_shared_agent(
@@ -31,9 +32,34 @@ pub async fn run_shared_agent(
 /// Run with an explicit session policy. An input already carrying history
 /// cannot be redirected to a different session by the caller.
 pub async fn run_shared_agent_with_session(
+    request: AgentRunRequest,
+    services: SharedServices,
+    selection: SessionSelection,
+) -> Result<AgentOutput, OrchestratorError> {
+    run_with_session(request, services, selection, None).await
+}
+
+/// Inspect project files and answer or propose a plan. This reads the
+/// selected conversation but never resumes an execution checkpoint.
+pub async fn inspect_with_session(
+    request: AgentRunRequest,
+    services: SharedServices,
+    selection: SessionSelection,
+    mode: InspectionMode,
+) -> Result<AgentOutput, OrchestratorError> {
+    if !request.force_single_agent || request.resume_checkpoint_json.is_some() {
+        return Err(OrchestratorError::AgentLoopError(
+            "inspection cannot dispatch a coordinator or execute a checkpoint".into(),
+        ));
+    }
+    run_with_session(request, services, selection, Some(mode)).await
+}
+
+async fn run_with_session(
     mut request: AgentRunRequest,
     mut services: SharedServices,
     selection: SessionSelection,
+    inspection: Option<InspectionMode>,
 ) -> Result<AgentOutput, OrchestratorError> {
     if request.cancel_token.is_cancelled() {
         return Err(OrchestratorError::Cancelled);
@@ -48,21 +74,22 @@ pub async fn run_shared_agent_with_session(
     let project = Utf8Path::from_path(&request.project_dir).ok_or_else(|| {
         OrchestratorError::AgentLoopError("project path is not valid UTF-8".into())
     })?;
+    let session_config = SessionManagerConfig {
+        git_auto_init: inspection.is_none()
+            && services.config.tool_settings.as_ref().is_none_or(|settings| settings.git_auto_init),
+    };
     let manager = match services.session_manager.clone() {
-        Some(manager) => manager,
-        None => {
-            let config = SessionManagerConfig {
-                git_auto_init: services
-                    .config
-                    .tool_settings
-                    .as_ref()
-                    .map(|settings| settings.git_auto_init)
-                    .unwrap_or(true),
-            };
-            Arc::new(ProjectSessionManager::connect_with_config(config).await.map_err(|error| {
-                OrchestratorError::AgentLoopError(format!("session store unavailable: {error}"))
-            })?)
+        // A GUI can supply a manager configured for normal work. Preserve
+        // the store while removing permission to initialize Git for this turn.
+        Some(manager) if inspection.is_some() => {
+            Arc::new(ProjectSessionManager::new(manager.store(), session_config))
         }
+        Some(manager) => manager,
+        None => Arc::new(
+            ProjectSessionManager::connect_with_config(session_config).await.map_err(|error| {
+                OrchestratorError::AgentLoopError(format!("session store unavailable: {error}"))
+            })?,
+        ),
     };
     let start = manager.prepare(project, selection, request.cancel_token.clone()).await.map_err(
         |error| OrchestratorError::AgentLoopError(format!("session selection failed: {error}")),
@@ -90,5 +117,10 @@ pub async fn run_shared_agent_with_session(
         return Err(OrchestratorError::Cancelled);
     }
     services.session_manager = Some(manager);
-    crate::runtime_runner_impl::run_shared_agent(request, services, start).await
+    match inspection {
+        Some(mode) => {
+            crate::runtime_runner_impl::run_inspection(request, services, start, mode).await
+        }
+        None => crate::runtime_runner_impl::run_shared_agent(request, services, start).await,
+    }
 }

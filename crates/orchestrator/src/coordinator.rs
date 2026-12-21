@@ -15113,7 +15113,7 @@ impl CoordinatorAgent {
     /// validate (#52 flow, kind `Consult`) → policy-gate → record the
     /// consultative Decision event → run the consultant under the read-only
     /// grant boundary (its tool calls evaluate under
-    /// [`crate::consultation::ConsultReadOnlyPolicy`] — writes denied even
+    /// [`crate::consultation::FilesystemReadPolicy`] — writes denied even
     /// under an Acting run grant) → record the findings as a consultative
     /// `Finding` evidence event → return the real evidence id the
     /// Coordinator can cite in later decisions.

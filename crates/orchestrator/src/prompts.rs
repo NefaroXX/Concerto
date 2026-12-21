@@ -32,6 +32,14 @@ use crate::skills_context::SkillsContext;
 /// working-memory assembly path as the single-agent loop.
 pub(crate) const WORKING_MEMORY_SEPARATOR_PLACEHOLDER: &str = "\n\n{working_memory}";
 
+/// Describe only the command interface available to this run.
+#[derive(Debug, Clone)]
+enum ShellContext {
+    Profile(Option<Arc<ShellProfileConfig>>),
+    Native,
+    Unavailable,
+}
+
 /// Builds the full `CompletionRequest` for each agent cycle.
 #[derive(Debug, Clone)]
 pub struct PromptBuilder {
@@ -56,12 +64,7 @@ pub struct PromptBuilder {
     /// environment card so both paths present identically; descriptive context
     /// only, never an authorization input. `None` (or blank) renders no block.
     environment_manifest_digest: Option<String>,
-    /// The session's selected shell profile (ADR-28). Rendered into the
-    /// OS/shell identity card appended to every built system prompt.
-    /// `None` renders the card from OS facts plus the detected OS default
-    /// shell instead — the card is never omitted and never errors.
-    shell_profile: Option<ShellProfileConfig>,
-    native_shell: bool,
+    shell: ShellContext,
     /// ADR-048 prefix discipline (the `[context].cache_stable_prefix` knob).
     ///
     /// `false` (default) keeps today's byte-identical assembly. `true` makes
@@ -92,27 +95,17 @@ impl PromptBuilder {
             skills: None,
             project_context: None,
             environment_manifest_digest: None,
-            shell_profile: None,
-            native_shell: false,
+            shell: ShellContext::Profile(None),
             cache_stable_prefix: false,
         }
     }
 
-    /// Create a builder that appends the enabled skills section to the system
-    /// prompt. Pass `None` to keep the plain `new` behavior.
+    /// Append the enabled skills section when present.
     pub fn with_skills(
         system_template: impl Into<String>,
         skills: Option<Arc<SkillsContext>>,
     ) -> Self {
-        Self {
-            system_template: system_template.into(),
-            skills,
-            project_context: None,
-            environment_manifest_digest: None,
-            shell_profile: None,
-            native_shell: false,
-            cache_stable_prefix: false,
-        }
+        Self { skills, ..Self::new(system_template) }
     }
 
     /// Attach the run's cached environment-manifest digest (ADR-82 single-agent
@@ -142,13 +135,17 @@ impl PromptBuilder {
     /// Pass `None` to fall back to the OS-only card (OS facts plus the
     /// detected OS default shell).
     pub fn with_shell_profile(mut self, profile: Option<ShellProfileConfig>) -> Self {
-        self.shell_profile = profile;
+        self.shell = ShellContext::Profile(profile.map(Arc::new));
         self
     }
 
     pub fn with_native_shell(mut self) -> Self {
-        self.native_shell = true;
-        self.shell_profile = None;
+        self.shell = ShellContext::Native;
+        self
+    }
+
+    pub(crate) fn without_shell(mut self) -> Self {
+        self.shell = ShellContext::Unavailable;
         self
     }
 
@@ -219,15 +216,12 @@ impl PromptBuilder {
             }
         }
 
-        // OS/shell identity card (custom-ai-shell plan, Phase C): grounds
-        // every prompt in the host facts and the selected agent shell's
-        // dialect gotchas. Always appended — with no configured profile it
-        // falls back to OS facts plus the detected OS default shell, so the
-        // card is never empty and never errors.
-        let card = if self.native_shell {
-            native_environment_card()
-        } else {
-            environment_card(self.shell_profile.as_ref())
+        let card = match &self.shell {
+            ShellContext::Profile(profile) => environment_card(profile.as_deref()),
+            ShellContext::Native => native_environment_card(),
+            ShellContext::Unavailable => {
+                "## Environment\n- Shell and process execution are disabled.".to_owned()
+            }
         };
         system.push_str("\n\n");
         system.push_str(&card);

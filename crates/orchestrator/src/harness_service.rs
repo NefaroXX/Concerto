@@ -640,6 +640,7 @@ pub async fn build_standalone_harness_with_memory(
         approval_sink,
         registry,
         true,
+        crate::intent_grants::RunEnvelope::Acting,
         bus.clone(),
         None,
         audit,
