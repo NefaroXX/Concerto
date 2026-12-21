@@ -30,6 +30,13 @@ tasks. They supply no evidence about relative quality or speed.
 | Extend and delegate | Use tools, plugins, skills, MCP and specialist agents under the same project, budget and cancellation boundaries. | H42–H43. Check failures during startup, handoff and cleanup. |
 | Measure success | Reproduce outcomes on isolated fixtures, account for failures and skipped tests, distinguish offline checks from live model quality. | H10–H11, H16. Check representative user tasks and the evaluation runner. |
 
+The H64 policy review found that two different patterns could share a
+cache key, changing whether a protected read was denied. Separate indexes
+and explicit rejection of invalid patterns now cover both rule orders.
+The tests also exercise unresolved links, permission decisions, time
+windows, rate limits, reservations and cancellation. Keep mutation coverage
+beside functional tests when changing these rules.
+
 Prioritize incorrect side effects and context loss, then missing controls,
 then time and cost. Use isolated projects, real SQLite stores and loopback
 providers for reproducible tests. Preserve the policy engine and opt-in trust

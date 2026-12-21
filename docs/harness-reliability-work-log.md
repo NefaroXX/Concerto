@@ -4161,6 +4161,85 @@ user workflows in the [harness review](harness-review.md).
   (search, three listings and three reads). See `h55-after.log` and
   `h55-focused2.log` under `target/harness-reliability/`.
 
+### H64 policy review for #391
+
+- #390 passed all 14 post-merge checks on `11aaeb8` including macOS
+  replacement job `156883156909`. #391 reached 12 successful jobs at
+  `4fc5501`. Both macOS attempts had no runner. Mutation job
+  `156867575141` exhausted its 1,800-second budget after 142 of 239
+  cases. The partial report had 33 missed, 33 caught and 76 unviable.
+  Held the merge.
+- Reproduced all 239 locally with isolated incremental compilation and
+  no debug symbols. The full run took 1,430 seconds and found 65 missed,
+  81 caught and 93 unviable. See `mut391-a-report/gate-report.json`.
+- Five new boundary tests failed on the initial source. A regex could
+  collide with a path glob in the compiled map. An invalid deny pattern
+  could fall through to allow. Missing path components followed by a
+  parent step could leave a link unresolved. A cancelled ceiling request
+  or rate acquisition could still proceed.
+- `dcf662a` separates the indexes and rejects invalid rules. The path
+  check resolves existing links on re-entry. The rate limiter distinguishes
+  exhaustion from internal failures and checks cancellation first. Tests
+  cover tool-specific permissions, audit effects, pattern nesting, time
+  windows, accounting and rate limits. A single traversal replaces two
+  independent pattern walks. One word scan handles network executable
+  names. Keep the check for compound Git commands.
+- Passed 568 core tests and four doctests with warnings denied. All
+  targets passed core Clippy. All 21 mutation contract cases passed.
+  See `h64-regress-before.log`, `h64-core-b.log`, `h64-lint-a.log`
+  and `h64-contract.log` in `target/harness-reliability/`.
+- `2c4f32f` applies the measured Cargo settings only to the pilot's
+  private copy. No changes to target scope, timeouts, baseline, worker
+  count, tests or pinned mutation tool. With `274e6eb` the six workflows
+  use actions with supported Node runtimes. Verified action inputs and
+  ran actionlint 1.7.12. The release workflow was checked statically.
+- The first local workspace run caught a database lock warning. The second
+  plain audit printed a registry timeout despite exiting zero. Rejected
+  both results. Isolated the audit cache and seeded its public registry
+  index. Both online scans then passed without warnings or errors. See
+  `h64-audit-seeded.log`.
+
+- Mutation testing also exposed a test that could wait forever under a
+  paused clock when the limiter returned the wrong verdict. Reversing
+  `remaining == 0` triggered a 300-second timeout. With `88d4b0d`, the
+  same change failed at admission in 0.00 seconds. Restored and checked
+  the original implementation. All 568 core tests, four doctests and
+  Clippy passed. See `h64-guard-repro.log` and `h64-core-c2.log`.
+
+- The second full mutation run on `274e6eb` finished with 133 caught,
+  91 unviable, zero missed and the one timeout above. The gate correctly
+  reported an inconclusive result. The original 1,800-second limit stays.
+- Ran the 18 local stages again on `88d4b0d`. Verified 885 source and
+  configuration inputs, 6,353 passing Rust tests, 17 ignored, zero failures,
+  65 benchmark cases and 13 Python tests. Both online audits scanned 1,078
+  packages against 1,667 advisories without diagnostics. The 68 duplicate
+  warnings tracked under H28 matched H55 exactly. See `h64-ci3-results.json`.
+
+- The complete pilot on `88d4b0d` passed in 1,210 seconds. Of 225
+  mutations, 134 were caught and 91 could not compile. Zero missed, zero
+  timeouts. See `mut391-c-report/gate-report.json`.
+
+### Additional probes during the #391 rerun
+
+- H65. The isolated provider sent a partial response with a length or
+  filter stop, followed by a real usage frame. The CLI returned success.
+  A truncated tool turn even caused a read and a second request. After
+  correcting the provider decoder, a coordinator regression caught a
+  planning failure that still showed no provider class and zero cost.
+  Preserving the provider error and settled usage made all three CLI
+  regressions pass. See `h65-stop-before.log`, `h65-stop-after.log`,
+  `h65-cli-a.log` and `h65-cli-b.log`.
+- H66. In a separate worktree, search and fork passed four store tests,
+  two argument and display tests and two CLI tests. The SQL transaction
+  rolled back a simulated failure on the second message. A loopback
+  continuation of a five-message fork rejected an overwrite after an
+  outside change. A fresh read allowed the intended update. The source
+  still matched its original transcript. See `h66-gate-b.log`.
+- H67. The same stale-write probe printed an explanation for a prose-only
+  response after a real workspace conflict. Preserve the refusal in the
+  run summary and distinguish successful calls from failed attempts.
+  These follow-ups are separate from the #391 branch.
+
 ### H55 verification
 
 - Saved `1bd0c01`. All 18 stages passed on 883 verified inputs. Counted

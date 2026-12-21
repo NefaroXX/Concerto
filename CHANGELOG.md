@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Cranelift/async feature set and disabled memory64 configuration. Replace
   yanked owned_ttf_parser and pin-project-lite lockfile versions with 0.25.3
   and 0.2.19, respectively, with ab_glyph 0.2.33 for parser compatibility.
+- Keep path globs separate from regular expressions in policy rules.
+  Refuse invalid rules, check links again after a missing path returns
+  to an existing directory, and honor cancellation before rate or
+  shell permission checks.
 
 ### Added
 
