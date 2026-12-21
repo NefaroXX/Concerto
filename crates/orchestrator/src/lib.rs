@@ -98,6 +98,7 @@ mod workspace_language;
 pub mod workspace_snapshot;
 pub mod world_model;
 
+mod attachments;
 pub mod memory_explorer;
 mod run_progress;
 #[path = "runtime_runner_persistent.rs"]

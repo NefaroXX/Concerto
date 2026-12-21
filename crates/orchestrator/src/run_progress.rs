@@ -14,6 +14,7 @@ use concerto_core::types::{AgentOutput, ProviderMetrics, ToolExecutionSummary};
 #[derive(Clone, Debug, Default)]
 pub struct RunEvidence {
     pub session_id: Option<Ulid>,
+    pub attachments: Vec<crate::attachments::AttachmentInfo>,
     pub files_modified: Vec<Utf8PathBuf>,
     pub tool_call_count: u32,
     pub tool_events: Vec<ToolExecutionSummary>,
@@ -25,6 +26,7 @@ impl From<AgentOutput> for RunEvidence {
     fn from(output: AgentOutput) -> Self {
         Self {
             session_id: Some(output.session_id),
+            attachments: Vec::new(),
             files_modified: output.files_modified,
             tool_call_count: output.tool_call_count,
             tool_events: output.tool_events,
@@ -45,6 +47,11 @@ impl RunProgress {
         RunObserver(self.0.clone())
     }
 
+    /// Metadata for every selection admitted to the current request.
+    pub fn attachments(&self) -> Vec<crate::attachments::AttachmentInfo> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner()).attachments.clone()
+    }
+
     /// Read after the invocation returns or its future has been dropped.
     pub fn into_evidence(self) -> RunEvidence {
         let mut evidence = self.0.lock().unwrap_or_else(|error| error.into_inner());
@@ -62,6 +69,10 @@ impl RunObserver {
 
     pub(crate) fn started(&self, session_id: Ulid) {
         self.state().session_id = Some(session_id);
+    }
+
+    pub(crate) fn attachments(&self, files: Vec<crate::attachments::AttachmentInfo>) {
+        self.state().attachments = files;
     }
 
     pub(crate) fn usage(&self, metrics: &[ProviderMetrics]) {

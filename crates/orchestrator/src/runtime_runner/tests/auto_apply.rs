@@ -218,6 +218,7 @@ async fn stage_tracker_completion_reflects_required_verification() {
         let project_dir = tempfile::tempdir().expect("tempdir for run");
         let req = AgentRunRequest {
             input: "apply the fix".into(),
+            files: Vec::new(),
             selected_provider_id: Some("scripted".into()),
             selected_model: Some("test-model".into()),
             force_single_agent: true,
@@ -301,6 +302,7 @@ async fn stage_tracker_omits_complete_when_run_fails() {
     let project_dir = tempfile::tempdir().expect("tempdir for run");
     let req = AgentRunRequest {
         input: "apply the fix".into(),
+        files: Vec::new(),
         selected_provider_id: Some("failing".into()),
         selected_model: Some("test-model".into()),
         force_single_agent: true,

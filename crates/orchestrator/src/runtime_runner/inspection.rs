@@ -40,7 +40,7 @@ fn inspection_registry(project: &Path) -> Result<Arc<ToolRegistry>, Orchestrator
 }
 
 pub(crate) async fn run_inspection(
-    req: AgentRunRequest,
+    mut req: AgentRunRequest,
     services: SharedServices,
     start: SessionStart,
     mode: InspectionMode,
@@ -88,6 +88,14 @@ pub(crate) async fn run_inspection(
     )
     .await?;
     let settlement = RunSettlement::start(observer, session.id);
+    match settlement.attach(&req, &executor, session.id).await {
+        Ok(attachment) => req.conversation_history.extend(attachment),
+        Err(error) => {
+            let transcript = transcript.stop().await;
+            settlement.recording(events.stop().await, transcript);
+            return Err(error);
+        }
+    }
     spend.record(session.total_cost_usd);
     transcript.record_user_message(req.input.clone()).await;
     let task = AgentTask::new_with_execution_mode(

@@ -86,7 +86,7 @@ fn conversation_history_is_injected_only_without_an_approved_plan() {
     }))
     .expect("history message")];
 
-    let injected = conversation_history_for_run(None, &history).expect("ordinary runs get history");
+    let injected = conversation_history_for_run(None, history.clone(), None);
     assert_eq!(injected.len(), 1);
     assert_eq!(injected[0].content, "keep the public API stable");
 
@@ -96,9 +96,17 @@ fn conversation_history_is_injected_only_without_an_approved_plan() {
         ledger: crate::plan_approval::PlanLedger::default(),
     };
     assert!(
-        conversation_history_for_run(Some(&context), &history).is_none(),
+        conversation_history_for_run(Some(&context), history.clone(), None).is_empty(),
         "an approved plan must not receive the rendered conversation transcript"
     );
+    let mut attachment = history[0].clone();
+    attachment.content = "explicit file selection".into();
+    let ordinary = conversation_history_for_run(None, history.clone(), Some(attachment.clone()));
+    assert_eq!(ordinary.len(), 2);
+    assert_eq!(ordinary[1].content, "explicit file selection");
+    let approved = conversation_history_for_run(Some(&context), history, Some(attachment));
+    assert_eq!(approved.len(), 1);
+    assert_eq!(approved[0].content, "explicit file selection");
 }
 
 /// Two-turn simulation, happy path:

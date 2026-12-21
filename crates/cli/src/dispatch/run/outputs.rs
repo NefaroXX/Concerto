@@ -46,6 +46,20 @@ pub(super) fn collide(events: Option<&Path>, report: Option<&Path>) -> bool {
     }
 }
 
+/// An attachment can be a symlink. Replacing its target would also change
+/// the selected input. Fail closed on a dangling final link before an event
+/// stream has the chance to create a file at its destination.
+pub(super) fn conflicts_with_input(output: Option<&Path>, input: &Path) -> bool {
+    let Some(output) = output else { return false };
+    if collide(Some(output), Some(input)) {
+        return true;
+    }
+    match input.canonicalize() {
+        Ok(target) => collide(Some(output), Some(&target)),
+        Err(_) => input.is_symlink(),
+    }
+}
+
 fn check_entry(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if !metadata.is_file() => Err(io::Error::new(
