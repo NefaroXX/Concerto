@@ -4676,3 +4676,18 @@ configuration writer correctly rejecting a project-sourced profile.
 - The orchestrator library passed 2,015 tests with one ignored. The new
   Unix Makefile fixture exercised a passing check, rejected review and
   stale check. The configured gate stays opt-in.
+
+### H73 peer communication
+
+- Added session migration 046 for run-scoped advisory mail. Registered
+  model-driven specialists can send a note, support or objection to a
+  specific peer. The latest eight messages are injected at dispatch and
+  peers can page back during execution. Opposing positions by different
+  senders on the same topic are marked contested.
+- The runtime supplies sender, task, run and session. Notes are separate
+  from evidence, approvals and model usage. Duplicate messages from the
+  same task are suppressed. Each recipient can receive 128 notes per run.
+- Orchestrator library tests passed 2,016 with one ignored. The file-backed
+  SQLite fixture closed and reopened the database, then checked conflict
+  flags, recipient, run and session isolation, forged sender rejection,
+  prompt escaping, cancellation, quota, pagination and session deletion.
