@@ -27,6 +27,12 @@ pub trait Tool: Send + Sync {
         Ok(())
     }
 
+    /// The native filesystem opts in to a composite search. The executor
+    /// authorizes and audits every underlying list and read independently.
+    fn supports_workspace_search(&self) -> bool {
+        false
+    }
+
     /// Backend-selected isolation requirement; never taken from agent input.
     fn sandbox_profile(&self) -> Option<crate::types::SandboxProfile> {
         None

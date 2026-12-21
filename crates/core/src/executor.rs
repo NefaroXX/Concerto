@@ -1,3 +1,4 @@
+mod search;
 mod text_edit;
 pub use text_edit::{validate_text_mutation, MAX_EDIT_BYTES};
 
@@ -19,6 +20,9 @@ use crate::CancellationToken;
 use std::sync::Arc;
 use std::time::Instant;
 use time::OffsetDateTime;
+
+// Preserve the existing approval failure text for shell-repair classification.
+const APPROVAL_TIMEOUT: &str = "approval timed out";
 
 /// Orchestrates policy-gated tool execution.
 ///
@@ -455,7 +459,14 @@ impl ToolExecutor {
         audit: ExecutionAuditContext,
     ) -> Result<ToolOutput, ToolError> {
         let started = Instant::now();
-        let result = tool.execute(input, self.policy.as_ref(), session, cancel.clone()).await;
+        let result = if tool_name == "filesystem"
+            && input["operation"] == "search"
+            && tool.supports_workspace_search()
+        {
+            Box::pin(self.search_workspace(tool, &input, session, &cancel)).await
+        } else {
+            tool.execute(input, self.policy.as_ref(), session, cancel.clone()).await
+        };
 
         // Record a post-execution completion entry for *every* executed tool, not
         // just command-executing ones: the log must show whether the tool ran,
@@ -1373,7 +1384,7 @@ impl ToolExecutor {
                 Err(ToolError::PolicyDenied { rule: format!("rule_violation: {msg}") })
             }
             Err(PolicyError::ApprovalTimeout) => {
-                Err(ToolError::ExecutionFailed { message: "approval timed out".into() })
+                Err(ToolError::ExecutionFailed { message: APPROVAL_TIMEOUT.into() })
             }
             Err(PolicyError::Cancelled) => Err(ToolError::Cancelled),
             Err(PolicyError::InvalidRule(msg)) => {

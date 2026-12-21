@@ -472,6 +472,33 @@ fn runtime_inspection_reads_saved_state_while_another_frontend_holds_the_lock() 
 }
 
 #[test]
+fn workspace_recursive_search_and_line_ranges_need_no_provider() {
+    let fixture = Fixture::new();
+    let root = fixture.dir.path().join("project");
+    let nested = root.join("docs");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::write(root.join(".gitignore"), "docs/discard.txt\n").unwrap();
+    std::fs::write(nested.join("discard.txt"), "needle hidden").unwrap();
+    std::fs::write(nested.join("keep.txt"), "prefix\r\nπ needle\r\nsuffix").unwrap();
+    let run =
+        |args: &[&str]| serde_json::from_str::<serde_json::Value>(&fixture.success(args)).unwrap();
+    let found = run(&["workspace", "search", "needle", "docs", "--recursive", "--json"]);
+    assert_eq!(found["complete"], true, "{found}");
+    assert_eq!(found["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(found["matches"][0]["path"], "docs/keep.txt");
+    assert_eq!(found["matches"][0]["line"], 2);
+    assert_eq!(found["matches"][0]["column"], 3);
+    let paths = run(&["workspace", "search", "keep", ".", "--recursive", "--paths", "--json"]);
+    assert_eq!(paths["matches"], serde_json::json!([{"path":"docs/keep.txt"}]));
+    let page = run(&["workspace", "read", "docs/keep.txt", "--lines", "2-2", "--json"]);
+    assert_eq!(page["content"], "π needle\r\n");
+    assert_eq!(page["total_lines"], 3);
+    assert_eq!(page["next_start_line"], 3);
+    assert!(page.get("revision").is_none());
+    assert!(!fixture.config_path().exists());
+}
+
+#[test]
 fn workspace_reads_search_context_and_guarded_delete_need_no_provider() {
     let fixture = Fixture::new();
     let file = fixture.dir.path().join("project/example.rs");

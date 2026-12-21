@@ -110,7 +110,8 @@ impl SimplePolicyEngine {
             .map(|facts| facts.operation.as_str())
             .or_else(|| action.input.get("operation").and_then(serde_json::Value::as_str));
         let filesystem = action.tool_name == "filesystem";
-        let write = (filesystem && !matches!(operation, Some("read" | "exists" | "list")))
+        let write = (filesystem
+            && !matches!(operation, Some("read" | "exists" | "list" | "search")))
             || (action.tool_name == "git"
                 && !matches!(operation, Some("status" | "diff" | "log" | "show" | "blame")));
         if filesystem {

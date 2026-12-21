@@ -1195,6 +1195,7 @@ dependencies = [
  "fd-lock",
  "futures",
  "gix",
+ "ignore",
  "proptest",
  "regex",
  "schemars",

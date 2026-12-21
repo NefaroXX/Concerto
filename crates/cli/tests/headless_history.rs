@@ -736,6 +736,36 @@ async fn refusing_linked_outputs_preserves_the_report_warning_contract() {
 }
 
 #[tokio::test]
+async fn recursive_search_works_in_inspection_without_sending_ignored_text() {
+    let stream = tool_stream(
+        "filesystem",
+        json!({
+            "operation":"search","path":".","query":"search-target"
+        }),
+    );
+    let mut fixture = Fixture::scripted(Some(stream)).await;
+    let src = fixture.project.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join(".gitignore"), "secret.txt\n").unwrap();
+    std::fs::write(src.join("file.rs"), "unrelated-line\nsearch-target expected-proof\n").unwrap();
+    std::fs::write(src.join("secret.txt"), "search-target ignored-proof").unwrap();
+    let report = fixture
+        .json(
+            &["run", "--new", "--read-only", "--json", "--timeout", "20", "Find search-target."],
+            0,
+        )
+        .await;
+    assert_eq!(report["tool_call_count"], 1);
+    let first = fixture.requests.try_recv().unwrap();
+    assert!(first["tools"].to_string().contains("search_in"));
+    let second = fixture.requests.try_recv().unwrap();
+    let messages = second["messages"].to_string();
+    assert!(messages.contains("expected-proof") && messages.contains("src/file.rs"), "{messages}");
+    assert!(!messages.contains("ignored-proof") && !messages.contains("unrelated-line"));
+    assert_eq!(report["files_modified"], json!([]));
+}
+
+#[tokio::test]
 async fn read_page_delivers_only_the_requested_lines_in_inspection_mode() {
     let stream = tool_stream(
         "filesystem",

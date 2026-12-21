@@ -11,8 +11,10 @@ use serde_json::{json, Value};
 const USAGE: &str = "usage: concerto [--project DIR] workspace COMMAND\n\
     list [DIR] [--json]\n\
     read PATH [--json | --raw]\n\
+    read PATH --lines FIRST-LAST [--json]\n\
     context PATH ... [--json]\n\
     search QUERY PATH ... [--json]\n\
+    search QUERY DIR --recursive [--paths] [--json]\n\
     write PATH --stdin (--expect REVISION | --create) --yes [--json]\n\
     delete PATH --expect REVISION --yes [--json]\n\
     diagnostics PATH.rs [--json]\n\
@@ -20,19 +22,34 @@ const USAGE: &str = "usage: concerto [--project DIR] workspace COMMAND\n\
 Read returns a revision for later write/delete. --raw is for redirected UTF-8\n\
 export to an external editor. Apply its edited text with write --stdin; edits\n\
 go through policy and audit. Language positions are zero-based; rust-analyzer\n\
-is required. File size: 1 MiB; context/search: at most 32 files.";
+is required. Whole documents are limited to 1 MiB. Select up to 32 explicit files.\n\
+Use --recursive to search a directory or add --paths to find filenames.";
 
 #[derive(Debug, PartialEq, Eq)]
 struct Options {
     operation: String,
     paths: Vec<String>,
     query: String,
+    recursive: bool,
+    paths_only: bool,
+    lines: Option<(usize, usize)>,
     expected: Option<String>,
     create: bool,
     json: bool,
     raw: bool,
     line: u32,
     character: u32,
+}
+
+fn line_range(value: &str) -> anyhow::Result<(usize, usize)> {
+    let (start, end) =
+        value.split_once('-').ok_or_else(|| anyhow::anyhow!("use --lines FIRST-LAST"))?;
+    let (start, end) = (start.parse::<usize>()?, end.parse::<usize>()?);
+    anyhow::ensure!(
+        start > 0 && end >= start && end - start < 400,
+        "choose 1 to 400 consecutive lines starting at line 1 or later"
+    );
+    Ok((start, end))
 }
 
 fn parse(args: &[String]) -> anyhow::Result<Options> {
@@ -58,6 +75,9 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
         operation,
         paths: Vec::new(),
         query: String::new(),
+        recursive: false,
+        paths_only: false,
+        lines: None,
         expected: None,
         create: false,
         json: false,
@@ -78,6 +98,18 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
                 "--" => literal = true,
                 "--json" if !options.json => options.json = true,
                 "--raw" if options.operation == "read" && !options.raw => options.raw = true,
+                "--lines" if options.operation == "read" && options.lines.is_none() => {
+                    index += 1;
+                    let range =
+                        args.get(index).ok_or_else(|| anyhow::anyhow!("use --lines FIRST-LAST"))?;
+                    options.lines = Some(line_range(range)?);
+                }
+                "--recursive" if options.operation == "search" && !options.recursive => {
+                    options.recursive = true
+                }
+                "--paths" if options.operation == "search" && !options.paths_only => {
+                    options.paths_only = true
+                }
                 "--yes"
                     if matches!(options.operation.as_str(), "write" | "delete") && !confirmed =>
                 {
@@ -108,10 +140,16 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
         index += 1;
     }
     anyhow::ensure!(!(options.json && options.raw), "choose --json or --raw");
+    anyhow::ensure!(!(options.raw && options.lines.is_some()), "--raw exports only complete files");
     if options.operation == "search" {
         anyhow::ensure!(options.paths.len() >= 2, "search requires QUERY and files");
         options.query = options.paths.remove(0);
         anyhow::ensure!(!options.query.is_empty(), "query cannot be empty");
+        anyhow::ensure!(options.recursive || !options.paths_only, "--paths requires --recursive");
+        anyhow::ensure!(
+            !options.recursive || options.paths.len() == 1,
+            "specify one search directory"
+        );
     }
     if options.operation == "list" && options.paths.is_empty() {
         options.paths.push(".".into());
@@ -178,7 +216,11 @@ pub(crate) fn run(args: &[String], project: &Path) -> anyhow::Result<()> {
             let value = match options.operation.as_str() {
                 "list" => service.workspace_list(path, cancel.clone()).await?,
                 "diagnostics" | "hover" | "definition" | "completion" | "references" => service.workspace_language(path, &options.operation, options.line, options.character, cancel.clone()).await?,
-                "read" => serde_json::to_value(service.workspace_read(path, cancel.clone()).await?)?,
+                "read" => match options.lines {
+                    Some((first,last)) => service.workspace_lines(path, first, last, cancel.clone()).await?,
+                    None => serde_json::to_value(service.workspace_read(path, cancel.clone()).await?)?,
+                },
+                "search" if options.recursive => service.workspace_search_tree(path, &options.query, options.paths_only, cancel.clone()).await?,
                 "search" => service.workspace_search(&options.paths, &options.query, cancel.clone()).await?,
                 "context" => {
                     let mut documents = Vec::new();
@@ -218,6 +260,29 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).into()).collect()
+    }
+
+    #[test]
+    fn workspace_navigation_rejects_ambiguous_or_unbounded_arguments() {
+        for values in [
+            vec!["read", "file", "--raw", "--lines", "2-3"],
+            vec!["read", "file", "--lines", "1-401"],
+            vec!["read", "file", "--lines", "3-2"],
+            vec!["read", "file", "--lines", "0-1"],
+            vec!["read", "file", "--lines"],
+            vec!["search", "foo", "file", "--paths"],
+            vec!["search", "foo", "one", "two", "--recursive"],
+            vec!["search", "foo", "--recursive"],
+            vec!["read", "foo", "--recursive"],
+        ] {
+            assert!(parse(&args(&values)).is_err(), "{values:?}");
+        }
+        let options = parse(&args(&["read", "file", "--lines", "2-401"])).unwrap();
+        assert_eq!(options.lines, Some((2, 401)));
+        let options =
+            parse(&args(&["search", "--recursive", "--paths", "--", "--flag", "."])).unwrap();
+        assert_eq!(options.query, "--flag");
+        assert!(options.recursive && options.paths_only);
     }
 
     #[test]
