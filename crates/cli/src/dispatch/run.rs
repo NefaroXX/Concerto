@@ -29,10 +29,12 @@ use concerto_core::types::{
 use concerto_core::{CancellationToken, OrchestratorError};
 use concerto_orchestrator::harness_service::ApproveInvocationSink;
 use concerto_orchestrator::runtime_runner::{
-    memory_enabled, run_shared_agent, AgentRunRequest, SharedServices,
+    memory_enabled, run_shared_agent_with_session, AgentRunRequest, SharedServices,
 };
 use concerto_orchestrator::services::{RequestBuilder, ServicesBuilder};
-use concerto_orchestrator::session_manager::{ProjectSessionManager, SessionManagerConfig};
+use concerto_orchestrator::session_manager::{
+    ProjectSessionManager, SessionManagerConfig, SessionSelection,
+};
 use futures::future::BoxFuture;
 use serde_json::{json, Value};
 use time::format_description::well_known::Rfc3339;
@@ -76,6 +78,7 @@ enum PromptSpec {
 pub(crate) struct RunOptions {
     pub(crate) prompt: String,
     pub(crate) project: PathBuf,
+    pub(crate) session: SessionSelection,
     pub(crate) multi_agent: bool,
     pub(crate) fast: bool,
     pub(crate) json: bool,
@@ -93,6 +96,7 @@ pub(crate) struct RunOptions {
 struct RunRequest {
     prompt: PromptSpec,
     project: PathBuf,
+    session: SessionSelection,
     multi_agent: bool,
     fast: bool,
     json: bool,
@@ -123,6 +127,8 @@ fn usage() -> String {
          \n\
          OPTIONS:\n\
          \x20   -p, --project <DIR>      Project root (default: current project)\n\
+         \x20       --new                Start a separate, persistent conversation\n\
+         \x20       --resume <ID|active> Require a session in this project\n\
          \x20   -m, --multi-agent        Use coordinator multi-agent orchestration\n\
          \x20   -f, --fast               Skip memory retrieval for trivial tasks\n\
          \x20       --approvals <MODE>   deny (default, fail-closed) | auto\n\
@@ -138,6 +144,9 @@ fn usage() -> String {
          {EXIT_ITERATION_CAP} iteration_cap, {EXIT_TIMEOUT} timeout\n\
          \n\
          NOTES:\n\
+         \x20   By default the active project session is reused or created. Neither\n\
+         \x20   --new nor --resume changes the active selection. Find IDs with\n\
+         \x20   concerto sessions list --json. Use -- before a flag-like prompt.\n\
          \x20   `run`'s options must follow `run` (e.g. `concerto run --json`).\n\
          \x20   With `--json`, stdout is a single JSON object; a well-formed error\n\
          \x20   object is NOT guaranteed when argument parsing itself fails.\n\
@@ -204,6 +213,7 @@ fn run_request(request: RunRequest) -> anyhow::Result<RunOutcome> {
     let options = RunOptions {
         prompt: resolve_prompt(&request.prompt)?,
         project: request.project,
+        session: request.session,
         multi_agent: request.multi_agent,
         fast: request.fast,
         json: request.json,
@@ -228,6 +238,7 @@ fn run_request(request: RunRequest) -> anyhow::Result<RunOutcome> {
 /// Parse `run`'s own options. Returns [`ParsedRun::Help`] for `-h/--help`.
 fn parse_run_args(args: &[String], default_project: Option<&Path>) -> anyhow::Result<ParsedRun> {
     let mut project = default_project.map(Path::to_path_buf);
+    let mut session = SessionSelection::ProjectDefault;
     let mut multi_agent = false;
     let mut fast = false;
     let mut json = false;
@@ -246,10 +257,32 @@ fn parse_run_args(args: &[String], default_project: Option<&Path>) -> anyhow::Re
             "-m" | "--multi-agent" => multi_agent = true,
             "-f" | "--fast" => fast = true,
             "--json" => json = true,
+            "--" => {
+                positionals.extend_from_slice(&args[index + 1..]);
+                break;
+            }
+            "--new" | "--resume" => {
+                if session != SessionSelection::ProjectDefault {
+                    anyhow::bail!("choose only one of --new or --resume");
+                }
+                session = if arg == "--new" {
+                    SessionSelection::New
+                } else {
+                    index += 1;
+                    match args.get(index).map(String::as_str) {
+                        Some("active") => SessionSelection::Active,
+                        Some(id) if !id.starts_with('-') => {
+                            SessionSelection::Resume(crate::parse_session_id(id)?)
+                        }
+                        _ => anyhow::bail!("--resume requires a session ID or active"),
+                    }
+                };
+            }
             "-p" | "--project" => {
                 index += 1;
                 let value = args
                     .get(index)
+                    .filter(|value| !value.is_empty() && !value.starts_with('-'))
                     .ok_or_else(|| anyhow::anyhow!("--project requires a directory"))?;
                 project = Some(PathBuf::from(value));
             }
@@ -332,11 +365,12 @@ fn parse_run_args(args: &[String], default_project: Option<&Path>) -> anyhow::Re
     // nonexistent `-p` directory must fail fast with a clear message
     // (`ProjectRegistry::select` performs the `is_dir` check) rather than
     // surfacing later as an opaque session-database error.
-    let project = crate::resolve_project_dir(project.as_deref())?;
+    let project = crate::command_project_dir(project.as_deref())?;
 
     Ok(ParsedRun::Options(Box::new(RunRequest {
         prompt,
         project,
+        session,
         multi_agent,
         fast,
         json,
@@ -413,7 +447,7 @@ pub(crate) trait AgentRunner: Send + Sync {
 }
 
 /// Production runner: the same entry the TUI and desktop call.
-struct SharedAgentRunner;
+struct SharedAgentRunner(SessionSelection);
 
 impl AgentRunner for SharedAgentRunner {
     fn run(
@@ -421,7 +455,7 @@ impl AgentRunner for SharedAgentRunner {
         request: AgentRunRequest,
         services: SharedServices,
     ) -> BoxFuture<'_, Result<AgentOutput, OrchestratorError>> {
-        Box::pin(run_shared_agent(request, services))
+        Box::pin(run_shared_agent_with_session(request, services, self.0))
     }
 }
 
@@ -505,8 +539,8 @@ async fn execute(options: RunOptions) -> anyhow::Result<RunOutcome> {
         .await
         .map_err(|error| anyhow::anyhow!("could not open session database: {error}"))?,
     );
-    Ok(execute_with_runner(options, Arc::new(SharedAgentRunner), config, Some(session_manager))
-        .await)
+    let runner = Arc::new(SharedAgentRunner(options.session));
+    Ok(execute_with_runner(options, runner, config, Some(session_manager)).await)
 }
 
 /// Testable core: build the request/services around an injected runner and map
@@ -1441,6 +1475,7 @@ mod tests {
         RunOptions {
             prompt: prompt.to_string(),
             project: project.to_path_buf(),
+            session: SessionSelection::ProjectDefault,
             multi_agent: false,
             fast: false,
             json,
@@ -1735,6 +1770,45 @@ mod tests {
         assert_eq!(request.approvals, ApprovalMode::Auto);
         assert_eq!(request.timeout, Some(Duration::from_secs(30)));
         assert!(request.project.is_dir(), "project must resolve to a real directory");
+    }
+
+    #[test]
+    fn run_session_choice_is_explicit_and_unique() {
+        let dir = TempDir::new().unwrap();
+        let parse = |args: &[&str]| {
+            let args = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            parse_run_args(&args, Some(dir.path()))
+        };
+        let id = Ulid::new();
+        let id_text = id.to_string();
+        for (args, selection) in [
+            (vec!["task"], SessionSelection::ProjectDefault),
+            (vec!["--new", "task"], SessionSelection::New),
+            (vec!["--resume", "active", "task"], SessionSelection::Active),
+            (vec!["task", "--resume", &id_text], SessionSelection::Resume(id)),
+        ] {
+            let ParsedRun::Options(request) = parse(&args).unwrap() else { panic!() };
+            assert_eq!(request.session, selection);
+            assert_eq!(request.prompt, PromptSpec::Literal("task".into()));
+        }
+        for bad in [
+            "--resume",
+            "--resume invalid",
+            "--resume --json",
+            "--resume active --new",
+            "--new --resume active",
+            "--resume active --resume active",
+            "--new --new",
+            "--project --new",
+        ] {
+            assert!(parse(&bad.split_whitespace().collect::<Vec<_>>()).is_err(), "{bad}");
+        }
+        let ParsedRun::Options(request) = parse(&["--new", "--", "--resume", "active"]).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(request.session, SessionSelection::New);
+        assert_eq!(request.prompt, PromptSpec::Literal("--resume active".into()));
     }
 
     #[test]

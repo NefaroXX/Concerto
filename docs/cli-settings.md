@@ -187,7 +187,7 @@ concerto run "fix the failing test" --json --timeout 600
 cat prompt.txt | concerto run - --project /path/to/project
 concerto run -m --approvals auto "refactor the parser"
 concerto run "fix the failing test" --json \
-  --run-id nightly-42 --events-json /tmp/run.ndjson --report-path /tmp/run.json
+  --run-id nightly-42 --events-json run.ndjson --report-path run.json
 ```
 
 `run` executes one agent task without a terminal and exits with a status code
@@ -195,7 +195,7 @@ an external orchestrator can branch on
 (`crates/cli/src/dispatch/run.rs`). `PROMPT` is one shell-quoted argument
 (several words are joined), `-`, or omitted — the last two read piped stdin;
 a terminal with no prompt exits 1. Options are `-p/--project DIR`,
-`-m/--multi-agent`, `-f/--fast` (skip memory retrieval), `--json`,
+`--new` or `--resume ID|active`, `-m/--multi-agent`, `-f/--fast` (skip memory retrieval), `--json`,
 `--approvals deny|auto`, `--timeout SECS`, `--run-id LABEL`,
 `--events-json PATH`, and `--report-path FILE`; they must follow `run`.
 
@@ -274,6 +274,39 @@ database as the TUI, so they can be inspected afterwards with
 `concerto sessions show SESSION_ID`, `concerto sessions events SESSION_ID`,
 `concerto audit SESSION_ID --json`, and
 `concerto sessions runtime SESSION_ID --json`.
+
+## Session selection
+
+| Command | Conversation | Changes active session |
+| --- | --- | --- |
+| `concerto run PROMPT` | Continue this project's active session, creating one if necessary | Only on creation |
+| `concerto run --new PROMPT` | Start fresh and persist a new ID | No |
+| `concerto run --resume ID PROMPT` | Require that exact ID in this project | No |
+| `concerto run --resume active PROMPT` | Require an existing active session | No |
+| `concerto sessions resume ID` | Select the session's project and open the TUI | Yes |
+
+Choose at most one selector. Put `--` before a prompt that starts with a
+dash. A headless run with `--project DIR` leaves the saved project selection
+alone. For interactive resume, an explicit project must match the stored
+project. A selection error or failed history read stops the run before tool
+startup or a provider call. An invalid ID format is an argument error.
+
+Each headless turn uses its own approval settings. Sessions still share
+project files, project configuration and project memory. Use a separate
+worktree for filesystem isolation. A follow-up adds a new user turn to the
+selected conversation. Existing checkpoint and approval rules still apply.
+
+`concerto sessions list --json [--limit N]` returns the project, its
+`active_session_id` (null when unset), and a `sessions` array ordered by
+creation time. The limit defaults to 20 and accepts 1 through 200. Each
+row includes the session ID, UTC creation time, original provider and model,
+message count, token totals and cost. The active session may be older than
+the displayed rows.
+
+`concerto sessions show ID --json` exports the ID and ordered `messages`
+with `role` and `content`. It omits reasoning, replay metadata and structured
+tool payloads. Treat the text as private since prompts and responses may
+contain source code or credentials. An unknown ID returns a nonzero exit code.
 
 ## Runtime inspection
 

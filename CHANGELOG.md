@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Start a separate headless conversation with `concerto run --new`, or
+  continue a specific session with `--resume ID` or `--resume active`.
+  Discover IDs with `concerto sessions list --json` and inspect a transcript
+  with `concerto sessions show ID --json`.
 - **Recording integrity independent of task completion.** Normal single-agent,
   coordinator and supervised runs now report event-log and display-transcript
   integrity in their output and persist each recorder's final outcome. Queue
@@ -180,6 +184,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Starting a turn preserves staged and unstaged edits, even when the project
+  is inside a larger repository. Explicit stash checkpoints capture tracked
+  changes at the worktree root and restore by object ID.
+- Resume validates project ownership before reading history. A missing,
+  unreadable or mismatched session stops the run before the model is called.
+- Native verification commands report whether their output was fully
+  captured. Successful checks can now confirm edits, while truncated output
+  still leaves the run blocked.
 - Specialists and supervised agents now restore recent SQLite history even
   when an older turn outside the 512-message window contains malformed JSON.
   Restoring a prompt no longer decodes the entire session history.

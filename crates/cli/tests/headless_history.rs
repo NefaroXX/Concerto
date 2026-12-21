@@ -53,7 +53,11 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> Value {
     serde_json::from_slice(&bytes[header_end..header_end + length]).unwrap()
 }
 
-async fn write_response(socket: &mut tokio::net::TcpStream, request: &Value) {
+async fn write_response(
+    socket: &mut tokio::net::TcpStream,
+    request: &Value,
+    first_stream: Option<&str>,
+) {
     // The coordinator's weak-model transport sends `stream: false`, so the
     // fixture must answer in the same shape the request asked for. Serving only
     // SSE here makes the provider reject the body before history is observable.
@@ -68,8 +72,12 @@ async fn write_response(socket: &mut tokio::net::TcpStream, request: &Value) {
         "\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":13}}"
     );
     let stream = request["stream"].as_bool().unwrap_or(false);
-    let (content_type, body) =
-        if stream { ("text/event-stream", STREAM_BODY) } else { ("application/json", JSON_BODY) };
+    let (content_type, body) = if stream {
+        ("text/event-stream", first_stream.unwrap_or(STREAM_BODY))
+    } else {
+        assert!(first_stream.is_none(), "expected a streamed tool request");
+        ("application/json", JSON_BODY)
+    };
     let response = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -105,19 +113,38 @@ async fn assert_recording_roundtrip(
     assert_eq!(recorded, [1, 1], "each recorder must persist exactly one matching report");
 }
 
-async fn capture_headless_request() -> Value {
-    let fixture = tempfile::tempdir().unwrap();
-    let project = fixture.path().join("project");
-    let config = fixture.path().join("config/concerto");
-    let data = fixture.path().join("data/concerto");
-    std::fs::create_dir_all(&project).unwrap();
-    std::fs::create_dir_all(&config).unwrap();
-    std::fs::create_dir_all(&data).unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let key_name = format!("history-fixture-{}/api_key", ulid::Ulid::new());
-    let config_text = format!(
-        r#"schema_version = 8
+struct Fixture {
+    root: tempfile::TempDir,
+    project: std::path::PathBuf,
+    db: std::path::PathBuf,
+    requests: tokio::sync::mpsc::Receiver<Value>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        Self::scripted(None).await
+    }
+
+    async fn scripted(mut first_stream: Option<String>) -> Self {
+        let fixture = tempfile::tempdir().unwrap();
+        let project = fixture.path().join("project");
+        let config = fixture.path().join("config/concerto");
+        let data = fixture.path().join("data/concerto");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let key_name = format!("history-fixture-{}/api_key", ulid::Ulid::new());
+        let config_text = format!(
+            r#"schema_version = 8
 [model_settings]
 global_default_model = "gpt-4o"
 [[model_settings.providers]]
@@ -135,17 +162,101 @@ enabled = false
 [retry]
 max_attempts = 1
 "#
-    );
-    std::fs::write(config.join("config.toml"), config_text).unwrap();
+        );
+        std::fs::write(config.join("config.toml"), config_text).unwrap();
 
-    // H39 makes explicit plaintext-path connections public. This fixture is
-    // prepared on H40 and runs after the verified H39 milestone is integrated.
-    let store = SqliteSessionStore::connect_path(&data.join("sessions.db")).await.unwrap();
-    let project_path = camino::Utf8Path::from_path(&project).unwrap();
-    let session = store
-        .create_session(project_path, "openai", "gpt-4o", CancellationToken::new())
-        .await
-        .unwrap();
+        let (tx, requests) = tokio::sync::mpsc::channel(32);
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let request = read_request(&mut socket).await;
+                tx.try_send(request.clone()).expect("fixture exceeded its request bound");
+                write_response(&mut socket, &request, first_stream.take().as_deref()).await;
+            }
+        });
+        Self { root: fixture, project, db: data.join("sessions.db"), requests, server }
+    }
+
+    fn project_path(&self) -> &camino::Utf8Path {
+        camino::Utf8Path::from_path(&self.project).unwrap()
+    }
+
+    fn append_config(&self, text: &str) {
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(self.root.path().join("config/concerto/config.toml"))
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+    }
+
+    async fn store(&self) -> SqliteSessionStore {
+        SqliteSessionStore::connect_path(&self.db).await.unwrap()
+    }
+
+    async fn seed(&self, history: &[Message]) -> ulid::Ulid {
+        let store = self.store().await;
+        let project = self.project_path();
+        let token = CancellationToken::new();
+        let session =
+            store.create_session(project, "openai", "gpt-4o", token.clone()).await.unwrap();
+        store.append_messages(session.id, history, token.clone()).await.unwrap();
+        store.set_active_session_for_project(project, session.id, token).await.unwrap();
+        session.id
+    }
+
+    async fn command(&self, args: &[&str], exit: i32) -> std::process::Output {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_concerto-cli"));
+        let root = self.root.path();
+        command
+            .current_dir(&self.project)
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("OPENAI_API_KEY", "concerto-loopback-test-only")
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("no_proxy", "127.0.0.1,localhost")
+            .env_remove("CONCERTO_PROJECT_ROOTS")
+            .args(args)
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(45), command.output())
+            .await
+            .expect("bounded headless process")
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(exit),
+            "{args:?}: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    }
+
+    async fn json(&self, args: &[&str], exit: i32) -> Value {
+        let output = self.command(args, exit).await;
+        serde_json::from_slice(&output.stdout).expect("exactly one JSON result")
+    }
+
+    fn first_request(&mut self) -> Value {
+        let request = self.requests.try_recv().expect("provider received a request");
+        // A coordinator can issue additional requests after the first. Drain
+        // them before launching the next process in a multi-turn scenario.
+        while self.requests.try_recv().is_ok() {}
+        request
+    }
+
+    fn assert_no_requests(&mut self) {
+        assert!(matches!(
+            self.requests.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+    }
+}
+
+async fn capture_headless_request() -> Value {
+    let mut fixture = Fixture::new().await;
     let mut history = vec![
         history_message("User", OBLIGATION.into()),
         history_message("User", format!("{}\n{CONSTRAINT}", "background ".repeat(600))),
@@ -154,69 +265,29 @@ max_attempts = 1
         history_message("User", format!("Context turn {turn}: {}", "context ".repeat(500)))
     }));
     history.push(history_message("Assistant", PRIOR_REPLY.into()));
-    store.append_messages(session.id, &history, CancellationToken::new()).await.unwrap();
-    store
-        .set_active_session_for_project(project_path, session.id, CancellationToken::new())
-        .await
-        .unwrap();
-    drop(store);
-
-    let (request_tx, request_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(async move {
-        let mut request_tx = Some(request_tx);
-        while let Ok((mut socket, _)) = listener.accept().await {
-            let request = read_request(&mut socket).await;
-            if let Some(tx) = request_tx.take() {
-                let _ = tx.send(request.clone());
-            }
-            write_response(&mut socket, &request).await;
-        }
-    });
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_concerto-cli"));
-    command
-        .env("XDG_CONFIG_HOME", fixture.path().join("config"))
-        .env("XDG_DATA_HOME", fixture.path().join("data"))
-        .env("XDG_CACHE_HOME", fixture.path().join("cache"))
-        .env("XDG_STATE_HOME", fixture.path().join("state"))
-        .env("OPENAI_API_KEY", "concerto-loopback-test-only")
-        .env("NO_PROXY", "127.0.0.1,localhost")
-        .env("no_proxy", "127.0.0.1,localhost")
-        .env_remove("CONCERTO_PROJECT_ROOTS")
-        .args(["run", "--project", project.to_str().unwrap()])
-        .args([
-            "Explain the current project status without changing files.",
-            "--json",
-            "--multi-agent",
-            "--timeout",
-            "30",
-            "--approvals",
-            "deny",
-        ])
-        .kill_on_drop(true);
-    let child = async {
-        let output = command.output().await.map_err(|error| error.to_string())?;
-        if !output.status.success() {
-            return Err(format!(
-                "headless run failed (status {}): stdout={} stderr={}",
-                output.status,
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            ));
-        }
-        Ok(output)
-    };
-    let output = tokio::time::timeout(Duration::from_secs(45), child)
-        .await
-        .expect("headless fixture must finish within its process bound")
-        .expect("headless fixture must complete successfully");
-    server.abort();
-    let request = request_rx.await.expect("headless fixture must capture a provider request");
-    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let id = fixture.seed(&history).await;
+    let report = fixture
+        .json(
+            &[
+                "run",
+                "--project",
+                fixture.project_path().as_str(),
+                "Explain the current project status without changing files.",
+                "--json",
+                "--multi-agent",
+                "--timeout",
+                "30",
+                "--approvals",
+                "deny",
+            ],
+            0,
+        )
+        .await;
     assert_eq!(report["status"], "done");
     assert_eq!(report["mode"], "multi");
-    assert_eq!(report["session_id"], session.id.to_string());
-    assert_recording_roundtrip(&data.join("sessions.db"), session.id, &report).await;
-    request
+    assert_eq!(report["session_id"], id.to_string());
+    assert_recording_roundtrip(&fixture.db, id, &report).await;
+    fixture.first_request()
 }
 
 /// Compact per-message view of the wire request, used only when the regression
@@ -233,6 +304,226 @@ fn history_summary(messages: &[Value]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[tokio::test]
+async fn native_verification_requires_complete_output_after_a_real_single_agent_write() {
+    let args = json!({"operation":"write","path":"bluebird.txt","content":"Status reviewed."});
+    let call = json!({
+        "index":0, "id":"call_bluebird", "type":"function",
+        "function":{"name":"filesystem","arguments":args.to_string()}
+    });
+    let event = json!({"choices":[{"index":0,"delta":{"tool_calls":[call]},"finish_reason":null}]});
+    let end = json!({
+        "choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],
+        "usage":{"prompt_tokens":10,"completion_tokens":3}
+    });
+    let script = format!("data: {event}\n\ndata: {end}\n\ndata: [DONE]\n\n");
+    for (limit, exit, status) in [(1024, 0, "done"), (4, 4, "blocked")] {
+        let mut fixture = Fixture::scripted(Some(script.clone())).await;
+        fixture.append_config(&format!("\n[shell_security]\nmax_output_bytes = {limit}\n"));
+        std::fs::write(
+            fixture.project.join("Makefile"),
+            concat!(
+                ".PHONY: test\ntest:\n",
+                "\t@grep -Fxq 'Status reviewed.' bluebird.txt\n",
+                "\t@printf verified > verified.marker\n",
+                "\t@printf 'verification succeeded\\n'\n"
+            ),
+        )
+        .unwrap();
+        let report = fixture
+            .json(
+                &[
+                    "run",
+                    "--new",
+                    "--json",
+                    "--timeout",
+                    "30",
+                    "--approvals",
+                    "auto",
+                    "Create bluebird.txt containing 'Status reviewed.'",
+                ],
+                exit,
+            )
+            .await;
+        assert_eq!(report["status"], status, "{report}");
+        assert_eq!(report["files_modified"], json!(["bluebird.txt"]));
+        assert_eq!(std::fs::read(fixture.project.join("verified.marker")).unwrap(), b"verified");
+        let id = report["session_id"].as_str().unwrap();
+        assert_recording_roundtrip(&fixture.db, id.parse().unwrap(), &report).await;
+        let first = fixture.first_request();
+        assert_eq!(first["model"], "gpt-4o");
+        let followup = fixture
+            .json(
+                &[
+                    "run",
+                    "--resume",
+                    id,
+                    "--multi-agent",
+                    "--json",
+                    "--timeout",
+                    "30",
+                    "What operation was attempted in the previous turn?",
+                ],
+                0,
+            )
+            .await;
+        assert_eq!(followup["session_id"], id);
+        let request = fixture.first_request();
+        let messages = request["messages"].as_array().unwrap();
+        assert_eq!(
+            messages.iter().filter(|m| m["tool_call_id"] == "call_bluebird").count(),
+            1,
+            "the typed result must survive the process boundary: {}",
+            history_summary(messages)
+        );
+    }
+}
+
+#[tokio::test]
+async fn detached_run_resumes_by_id_without_steering_another_conversation() {
+    const FIRST: &str = "Summarize the independent bluebird review in one sentence.";
+    let mut fixture = Fixture::new().await;
+    let mut prior = history_message("Assistant", PRIOR_REPLY.into());
+    prior.reasoning_content = Some("private replay data".into());
+    let active = fixture.seed(&[history_message("User", OBLIGATION.into()), prior]).await;
+
+    let report = fixture
+        .json(&["run", "--new", "--multi-agent", "--json", "--timeout", "30", FIRST], 0)
+        .await;
+    let detached = report["session_id"].as_str().unwrap();
+    assert_ne!(detached, active.to_string());
+    let first = fixture.first_request()["messages"].to_string();
+    assert!(first.contains(FIRST));
+    assert!(!first.contains(OBLIGATION));
+    let project = fixture.project_path().as_str().to_owned();
+    let report = fixture
+        .json(
+            &[
+                "--project",
+                &project,
+                "run",
+                "--resume",
+                detached,
+                "--json",
+                "--multi-agent",
+                "--timeout",
+                "30",
+                "What did we conclude?",
+            ],
+            0,
+        )
+        .await;
+    assert_eq!(report["session_id"], detached);
+    let followup = fixture.first_request()["messages"].to_string();
+    assert_eq!(followup.matches(FIRST).count(), 1, "{followup}");
+    assert!(followup.contains("Status reviewed."));
+    assert!(!followup.contains(OBLIGATION));
+    let list = fixture.json(&["sessions", "list", "--json"], 0).await;
+    assert_eq!(list["active_session_id"], active.to_string());
+    let sessions = list["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert!(sessions
+        .iter()
+        .any(|s| s["session_id"] == detached && s["message_count"].as_u64().unwrap() >= 4));
+    let shown = fixture.json(&["sessions", "show", &active.to_string(), "--json"], 0).await;
+    assert_eq!(
+        shown["messages"],
+        json!([
+            {"role":"User","content":OBLIGATION},
+            {"role":"Assistant","content":PRIOR_REPLY},
+        ])
+    );
+    let report = fixture
+        .json(
+            &[
+                "run",
+                "--json",
+                "--resume",
+                "active",
+                "--multi-agent",
+                "--timeout",
+                "30",
+                "Which migration test is pending?",
+            ],
+            0,
+        )
+        .await;
+    assert_eq!(report["session_id"], active.to_string());
+    let active_wire = fixture.first_request()["messages"].to_string();
+    assert!(active_wire.contains(OBLIGATION));
+    assert!(!active_wire.contains(FIRST));
+    assert!(!fixture.root.path().join("data/concerto/projects.json").exists());
+}
+
+#[tokio::test]
+async fn rejected_selection_and_unreadable_history_stop_before_provider_or_project_mutation() {
+    let mut fixture = Fixture::new().await;
+    let id = fixture.seed(&[history_message("User", OBLIGATION.into())]).await.to_string();
+    let other = fixture.root.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    let other_path = other.to_str().unwrap();
+    let missing = ulid::Ulid::new().to_string();
+    for (selector, expected) in [
+        (id.as_str(), "different project"),
+        ("active", "no active session"),
+        (missing.as_str(), "session not found"),
+    ] {
+        let report = fixture
+            .json(
+                &[
+                    "run",
+                    "--project",
+                    other_path,
+                    "--resume",
+                    selector,
+                    "--json",
+                    "--timeout",
+                    "5",
+                    "Continue",
+                ],
+                1,
+            )
+            .await;
+        assert_eq!(report["status"], "error");
+        assert!(report["session_id"].is_null());
+        assert!(report["final_message"].as_str().unwrap().contains(expected), "{report}");
+        fixture.assert_no_requests();
+    }
+    fixture.command(&["--project", other_path, "sessions", "resume", &id], 1).await;
+    fixture.command(&["sessions", "show", &missing, "--json"], 1).await;
+    let other_list =
+        fixture.json(&["--project", other_path, "sessions", "list", "--json"], 0).await;
+    assert!(other_list["active_session_id"].is_null());
+    assert_eq!(other_list["sessions"], json!([]));
+    assert!(!other.join(".git").exists());
+
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&fixture.db);
+    let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+    let updated =
+        sqlx::query("UPDATE messages SET tool_calls = 'invalid json' WHERE session_id = ?")
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    assert_eq!(updated.rows_affected(), 1);
+    pool.close().await;
+    for args in
+        [vec!["run", "--json", "Continue"], vec!["run", "--resume", &id, "--json", "Continue"]]
+    {
+        let report = fixture.json(&args, 1).await;
+        assert!(
+            report["final_message"].as_str().unwrap().contains("could not restore history"),
+            "{report}"
+        );
+        fixture.assert_no_requests();
+    }
+    let list = fixture.json(&["sessions", "list", "--json"], 0).await;
+    assert_eq!(list["active_session_id"], id);
+    assert_eq!(list["sessions"][0]["message_count"], 1);
+    assert!(!fixture.project.join(".git").exists());
+    assert!(!fixture.root.path().join("data/concerto/projects.json").exists());
 }
 
 #[tokio::test]
