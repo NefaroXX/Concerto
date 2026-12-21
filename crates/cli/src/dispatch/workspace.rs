@@ -9,6 +9,7 @@ use concerto_orchestrator::workspace_files::MAX_DOCUMENT_BYTES;
 use serde_json::{json, Value};
 
 const USAGE: &str = "usage: concerto [--project DIR] workspace COMMAND\n\
+    trust status|approve REVISION|revoke [--json]\n\
     list [DIR] [--json]\n\
     read PATH [--json | --raw]\n\
     read PATH --lines FIRST-LAST [--json]\n\
@@ -176,7 +177,44 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
     Ok(options)
 }
 
+fn project_trust(args: &[String], project: &Path) -> anyhow::Result<()> {
+    use concerto_config::project_trust::{set_approval, status};
+    let global = concerto_config::default_config_path()
+        .ok_or_else(|| anyhow::anyhow!("cannot determine the user configuration path"))?;
+    let json = args.last().is_some_and(|value| value == "--json");
+    let args = &args[..args.len() - usize::from(json)];
+    let result = match args {
+        [command] if command == "status" => serde_json::to_value(status(&global, project)?)?,
+        [command, revision] if command == "approve" => {
+            set_approval(&global, project, Some(revision))?;
+            json!({"approved":true,"revision":revision})
+        }
+        [command] if command == "revoke" => {
+            set_approval(&global, project, None)?;
+            json!({"approved":false})
+        }
+        _ => {
+            anyhow::bail!("usage: concerto workspace trust status|approve REVISION|revoke [--json]")
+        }
+    };
+    if json {
+        writeln!(std::io::stdout().lock(), "{result}")?;
+    } else {
+        serde_json::to_writer_pretty(std::io::stdout().lock(), &result)?;
+        writeln!(std::io::stdout().lock())?;
+        if result["approved"] == false
+            && result["guarded_keys"].as_array().is_some_and(|keys| !keys.is_empty())
+        {
+            eprintln!("Review .concerto.toml, including provider destinations, commands and external resources. Only approve a revision you trust with `concerto workspace trust approve REVISION`.");
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn run(args: &[String], project: &Path) -> anyhow::Result<()> {
+    if matches!(args.first(),Some(arg) if arg=="trust") {
+        return project_trust(&args[1..], project);
+    }
     if matches!(args, [arg] if matches!(arg.as_str(), "help" | "--help" | "-h")) {
         println!("{USAGE}");
         return Ok(());

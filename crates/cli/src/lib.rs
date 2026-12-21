@@ -318,7 +318,7 @@ fn run_cli_inner(
     let global_config =
         concerto_config::load_global_config(config_path.as_ref()).unwrap_or_default();
     let config = concerto_config::load_config(config_path.as_ref(), Some(&project_root))
-        .unwrap_or_else(|_| global_config.clone());
+        .map_err(|error| anyhow::anyhow!("cannot open the project with its settings: {error}"))?;
 
     let rt = tokio::runtime::Runtime::new()?;
     let _guard = rt.enter();

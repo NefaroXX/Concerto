@@ -50,7 +50,7 @@ fn remove_global_only_orchestration_keys(doc: &mut toml_edit::DocumentMut) -> Ve
         doc.remove("orchestration");
         removed.push("orchestration".to_string());
     }
-    if let Some(table) = doc.get_mut("multi_agent").and_then(|item| item.as_table_mut()) {
+    if let Some(table) = doc.get_mut("multi_agent").and_then(|item| item.as_table_like_mut()) {
         for key in ["custom_agents", "model_pins"] {
             if table.remove(key).is_some() {
                 removed.push(format!("multi_agent.{key}"));
@@ -85,9 +85,8 @@ pub fn strip_project_orchestration_keys(
 /// the Studio banner (project declares keys the load path ignores) and by
 /// the auto-seed guard.
 pub fn declared_project_orchestration_keys(config_path: &Path) -> Vec<String> {
-    let raw = match fs::read_to_string(config_path) {
-        Ok(raw) => raw,
-        Err(_) => return Vec::new(),
+    let Ok(Some(raw)) = crate::project_trust::read_document(config_path) else {
+        return Vec::new();
     };
     let Ok(doc) = raw.parse::<toml_edit::DocumentMut>() else {
         return Vec::new();
@@ -103,7 +102,7 @@ fn global_only_keys_declared_in(table: &toml_edit::Table) -> Vec<String> {
     if table.contains_key("orchestration") {
         declared.push("orchestration".to_string());
     }
-    if let Some(multi_agent) = table.get("multi_agent").and_then(|item| item.as_table()) {
+    if let Some(multi_agent) = table.get("multi_agent").and_then(|item| item.as_table_like()) {
         for key in ["custom_agents", "model_pins"] {
             if multi_agent.contains_key(key) {
                 declared.push(format!("multi_agent.{key}"));
@@ -142,9 +141,8 @@ pub fn import_project_orchestration_to_global(
 ) -> Result<ImportOrchestrationOutcome, ConfigError> {
     let mut lock = crate::shell_security::config_lock(global_path)?;
     let _guard = lock.write().map_err(|e| ConfigError::Load(e.to_string()))?;
-    let project_raw = fs::read_to_string(project_path).map_err(|e| {
-        ConfigError::Load(format!("failed to read {}: {e}", project_path.display()))
-    })?;
+    let project_raw = crate::project_trust::read_document(project_path)?
+        .ok_or_else(|| ConfigError::Load("project configuration is missing".into()))?;
     let project_doc = project_raw.parse::<toml_edit::DocumentMut>().map_err(|e| {
         ConfigError::Load(format!("failed to parse {}: {e}", project_path.display()))
     })?;
@@ -156,7 +154,7 @@ pub fn import_project_orchestration_to_global(
         copies.push(("orchestration", item.clone()));
     }
     if let Some(multi_agent) =
-        project_doc.as_table().get("multi_agent").and_then(|item| item.as_table())
+        project_doc.as_table().get("multi_agent").and_then(|item| item.as_table_like())
     {
         for key in ["custom_agents", "model_pins"] {
             if let Some(item) = multi_agent.get(key) {
@@ -252,8 +250,8 @@ pub fn import_project_orchestration_to_global(
 pub fn remove_project_orchestration_keys(path: &Path) -> Result<(), ConfigError> {
     let mut lock = crate::shell_security::config_lock(path)?;
     let _guard = lock.write().map_err(|e| ConfigError::Load(e.to_string()))?;
-    let raw = fs::read_to_string(path)
-        .map_err(|e| ConfigError::Load(format!("failed to read {}: {e}", path.display())))?;
+    let raw = crate::project_trust::read_document(path)?
+        .ok_or_else(|| ConfigError::Load("project configuration is missing".into()))?;
     let mut doc = raw
         .parse::<toml_edit::DocumentMut>()
         .map_err(|e| ConfigError::Load(format!("failed to parse {}: {e}", path.display())))?;
@@ -326,6 +324,22 @@ role = "proj-agent"
 
     /// Nothing to strip → `None`: the documented contract for the
     /// byte-identical no-op load path.
+    #[test]
+    fn project_trust_strips_global_only_keys_in_inline_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join(".concerto.toml");
+        let raw = "multi_agent = {custom_agents=[], model_pins={coder='other'}, max_concurrent_agents=1}\n";
+        std::fs::write(&project, raw).unwrap();
+        let declared = declared_project_orchestration_keys(&project);
+        assert_eq!(declared, ["multi_agent.custom_agents", "multi_agent.model_pins"]);
+        let stripped = strip_project_orchestration_keys(raw).unwrap().unwrap();
+        assert_eq!(stripped.removed_keys, declared);
+        let settings = toml::from_str::<toml::Table>(&stripped.document).unwrap();
+        let multi = settings["multi_agent"].as_table().unwrap();
+        assert_eq!(multi.len(), 1);
+        assert_eq!(multi["max_concurrent_agents"].as_integer(), Some(1));
+    }
+
     #[test]
     fn strip_returns_none_when_no_global_only_keys_are_declared() {
         let (dir, path) = project_with("schema_version = 7\nsession_spend_cap_usd = 2.0\n");
@@ -425,8 +439,14 @@ role = "proj-agent"
         // Reload shape: the merged config now resolves orchestration from the
         // global layer (the exact-one seam holds), while the project's
         // non-orchestration keys still apply.
+        // The project raises a user-level spend cap. Importing orchestration
+        // does not grant trust to the remaining project settings.
+        assert!(crate::load_config(Some(&global), Some(dir.path())).is_err());
+        let status = crate::project_trust::status(&global, dir.path()).unwrap();
+        crate::project_trust::set_approval(&global, dir.path(), status.revision.as_deref())
+            .unwrap();
         let cfg = crate::load_config(Some(&global), Some(dir.path()))
-            .expect("post-import config must load");
+            .expect("approved post-import config must load");
         assert_eq!(
             cfg.orchestration.as_ref().expect("orchestration present").blueprint.name.as_deref(),
             Some("tdd"),

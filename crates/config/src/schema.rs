@@ -427,6 +427,14 @@ pub fn resolve_terminal_title_enabled(explicit_no_title: Option<bool>, config: &
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+    /// Origin of the effective project layer. A reload must update this
+    /// even when the only change to the document was a comment.
+    #[serde(skip)]
+    pub project_source: Option<crate::project_trust::ProjectSource>,
+    /// Operator-approved project settings keyed by canonical project directory.
+    /// The project layer and inherited environment cannot supply grants.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub trusted_project_configs: std::collections::BTreeMap<String, String>,
     /// Explicit USD/MTok reporting prices keyed by "provider / model".
     /// Empty keeps legacy nominal estimates; these do not change spend caps.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -619,6 +627,8 @@ impl PartialEq for AppConfig {
     /// (design doc §1.2, review F8/Q1).
     fn eq(&self, other: &Self) -> bool {
         self.schema_version == other.schema_version
+            && self.project_source == other.project_source
+            && self.trusted_project_configs == other.trusted_project_configs
             && self.cache_pricing == other.cache_pricing
             && self.primary_provider == other.primary_provider
             && self.primary_provider_config == other.primary_provider_config
@@ -653,6 +663,8 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
+            project_source: None,
+            trusted_project_configs: Default::default(),
             cache_pricing: Default::default(),
             primary_provider: None,
             primary_provider_config: None,

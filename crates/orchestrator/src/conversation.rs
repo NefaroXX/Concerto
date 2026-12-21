@@ -186,6 +186,7 @@ pub struct ConversationController {
     pub checkpoint_json: Option<String>,
     pub cancel_token: CancellationToken,
     active_turn: Option<Ulid>,
+    active_project_source: Option<concerto_config::project_trust::ProjectSource>,
     inbox: ConversationInbox,
 }
 
@@ -238,6 +239,8 @@ impl ConversationController {
         config: &concerto_config::AppConfig,
         options: &ConversationOptions,
     ) -> Result<Submission, String> {
+        concerto_config::project_trust::verify_for_run(config, &options.project_dir)
+            .map_err(|error| format!("Cannot send with these project settings. {error}"))?;
         if !self.is_running() {
             if let Some(reason) = setup::validate_options(config, options) {
                 return Err(format!(
@@ -245,7 +248,14 @@ impl ConversationController {
                 ));
             }
         }
-        self.submit(input).map_err(str::to_owned)
+        if self.is_running() && self.active_project_source != config.project_source {
+            return Err("Project settings changed during this turn. Stop the turn before sending another message.".into());
+        }
+        let submission = self.submit(input).map_err(str::to_owned)?;
+        if matches!(submission, Submission::Start(_)) {
+            self.active_project_source.clone_from(&config.project_source);
+        }
+        Ok(submission)
     }
 
     pub fn is_running(&self) -> bool {
@@ -297,6 +307,7 @@ impl ConversationController {
             return false;
         }
         self.active_turn = None;
+        self.active_project_source = None;
         self.status = RunStatus::Idle;
         if let Some(id) = completion.session_id {
             self.session_id = Some(id);
