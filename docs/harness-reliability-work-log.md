@@ -52,7 +52,7 @@ passing repository tests alone does not close a finding.
 | H40 | P2 | Headless multi-agent history clips messages and older obligations before dispatch | Fixed, published and exact-head verified (`91bf006`); loopback CLI request fixture plus the approved-plan routing control |
 | H41 | P1 | Settings CLI fixtures use XDG isolation on macOS, where application paths resolve to the real profile | Fixed and verified on Linux, published with H40 (`91bf006`); macOS hazard source-confirmed, portable coverage not claimed |
 | H42 | P1 | December security scan rejects vulnerable Wasmtime/serde_json and two yanked dependencies | Merged via PR #383. All 18 local stages, 12 PR jobs and 14 post-merge jobs passed |
-| H43 | P1 | An invalid archived turn can discard all recent specialist context | Fixed on `fix/bounded-specialist-restore`. All 18 local stages passed. [Integration results](https://github.com/NefaroXX/Concerto/pulls?q=is%3Apr+head%3Afix%2Fbounded-specialist-restore) |
+| H43 | P1 | An invalid archived turn can discard all recent specialist context | Merged via [PR #384](https://github.com/NefaroXX/Concerto/pull/384) as `64dc6da`. All 18 local stages, 12 PR jobs and 14 post-merge jobs passed |
 
 As of 2026-12-21, H01–H41 and R4/R5/R6 are
 integrated through PR #381 (`bf1c23c`), with review evidence integrated by
@@ -3767,3 +3767,32 @@ Branch: `fix/harness-headless-history` (HEAD `34a09ee` before this change).
   the same 68 tracked duplicate families and no new warnings.
 - Rechecked all 870 inputs against the source snapshot. Local results and
   logs use the prefix `target/harness-reliability/h43-ci-`.
+
+## 2026-12-21 — Dependabot review on dev
+
+- Reviewed all five open Cargo PRs against `64dc6da`. Each had twelve
+  successful checks on its October branch, with no pending review threads.
+  The combined branch `deps/december-dependabot` preserves the four applicable
+  bot commits and tests their changes together with the December fixes.
+- [#360](https://github.com/NefaroXX/Concerto/pull/360) updates libc to
+  0.2.191. [#361](https://github.com/NefaroXX/Concerto/pull/361) updates
+  async-trait to 0.1.92, using the existing syn 3.0.4.
+  [#362](https://github.com/NefaroXX/Concerto/pull/362) updates log to 0.4.34.
+- [#363](https://github.com/NefaroXX/Concerto/pull/363) updates ignore to
+  0.4.33 and requires regex-automata 0.4.18. Resolved its lockfile conflicts
+  by retaining those two package entries and preserving current Windows
+  bindings, rustix and redox_users. Locked metadata resolved successfully.
+  Exactly five packages changed across the four PRs.
+- Closed [#364](https://github.com/NefaroXX/Concerto/pull/364). Commit
+  `3daffe9` removed the unused opentelemetry-stdout development dependency.
+  The current manifests and lockfile have no remaining reference to it.
+- Fresh cargo-deny, cargo-audit and the complete audit check passed for the
+  combined lockfile. The scan covered 1,078 dependencies and 1,667 advisories.
+- All 18 local stages passed on `c1ac313` with Rust 1.96.0, locked builds,
+  three Cargo jobs and compiler and Clippy warnings denied. The workspace
+  passed 6,253 tests with zero failures and 17 ignored, including nested
+  ignore rules, sensitive-file exclusions and the full indexer. Also passed
+  the default and single-frontend builds, launcher and cache checks, four
+  WASM guests, 65 benchmark cases, palette check and 13 Python tests.
+  Rechecked 870 input hashes and compared all 68 duplicate-version warnings
+  with H43. No warning changed. Logs use `target/harness-reliability/deps-dec21-ci-*`.
