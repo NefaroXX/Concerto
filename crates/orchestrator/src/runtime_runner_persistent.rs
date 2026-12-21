@@ -99,9 +99,9 @@ async fn run_with_session(
             && services.config.tool_settings.as_ref().is_none_or(|settings| settings.git_auto_init),
     };
     let manager = match services.session_manager.clone() {
-        // A GUI can supply a manager configured for normal work. Preserve
-        // the store while removing permission to initialize Git for this turn.
-        Some(manager) if inspection.is_some() => {
+        // A frontend's manager can outlive a change of project or settings.
+        // A disabled setting on either the manager or the turn wins.
+        Some(manager) if !session_config.git_auto_init => {
             Arc::new(ProjectSessionManager::new(manager.store(), session_config))
         }
         Some(manager) => manager,

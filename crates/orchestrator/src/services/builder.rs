@@ -83,6 +83,21 @@ impl ServicesBuilder {
         self
     }
 
+    /// Suppress extension discovery before constructing services, including
+    /// when an interactive session already has plugins or memory loaded.
+    pub fn build_for(
+        mut self,
+        inspection: Option<crate::runtime_runner::InspectionMode>,
+    ) -> SharedServices {
+        if inspection.is_some() {
+            self.config.skills = None;
+            self.config.mcp = None;
+            self.plugins = None;
+            self.memory = Arc::new(Mutex::new(None));
+        }
+        self.build()
+    }
+
     /// Consume the builder and produce a [`SharedServices`] bundle.
     ///
     /// The skills context is built from `config.skills` and refreshed once so

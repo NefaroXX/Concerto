@@ -118,7 +118,7 @@ impl App {
         {
             builder = builder.with_session_manager(handler.manager());
         }
-        let services = builder.build();
+        let services = builder.build_for(turn.inspection());
         let run = iced::Task::perform(turn.execute(options, services), |completion| {
             Message::AgentRunCompleted(Box::new(completion))
         });

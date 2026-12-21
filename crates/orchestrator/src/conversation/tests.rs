@@ -75,6 +75,78 @@ fn completion(turn: &ConversationTurn, session_id: Ulid) -> ConversationCompleti
     }
 }
 
+#[test]
+fn interactive_inspection_parsing_preserves_the_task_and_rejects_empty_commands() {
+    for input in ["/ask", "/PLAN\n ", "/read-only:", "/plan: "] {
+        let mut state = ConversationController::default();
+        assert!(state.submit(input.to_owned()).is_err());
+        assert!(!state.is_running());
+    }
+    for (input, mode) in [
+        (" /aSk   check", InspectionMode::ReadOnly),
+        ("/read-only\ncheck", InspectionMode::ReadOnly),
+        ("/PLAN:check", InspectionMode::Plan),
+    ] {
+        let mut state = ConversationController::default();
+        let turn = start(&mut state, input);
+        assert_eq!(turn.input, "check");
+        assert_eq!(turn.inspection(), Some(mode));
+        assert_eq!(state.inspection(), Some(mode));
+    }
+    for input in ["explain /plan", "/plan/archive", "/ask_user", "ordinary"] {
+        let mut state = ConversationController::default();
+        let turn = start(&mut state, input);
+        assert_eq!(turn.input, input);
+        assert_eq!(turn.inspection(), None);
+        assert!(state.submit("/plan must be read-only".into()).is_err());
+    }
+}
+
+#[test]
+fn interactive_inspection_keeps_the_original_checkpoint_and_limits_modes_to_a_turn() {
+    let mut state = ConversationController::default();
+    let session = Ulid::new();
+    state.select_session(Some(session));
+    state.checkpoint_json = Some("pending-work".into());
+    let turn = start(&mut state, "/plan investigate");
+    assert!(state.submit("/ask change mode".into()).is_err());
+    assert!(matches!(state.submit("more detail".into()), Ok(Submission::Delivered)));
+    assert!(state.settle(&completion(&turn, session)));
+    assert_eq!(state.inspection(), None);
+    let next = start(&mut state, "Continue");
+    assert_eq!(next.inspection(), None);
+    assert_eq!(next.checkpoint_json.as_deref(), Some("pending-work"));
+}
+
+#[tokio::test]
+async fn interactive_inspection_preserves_restricted_retries_on_failure() {
+    use crate::harness_service::DenyApprovalSink;
+    use crate::services::ServicesBuilder;
+    use concerto_sessions::SqliteSessionStore;
+    let root = tempfile::tempdir().unwrap();
+    let store = SqliteSessionStore::connect_path(&root.path().join("sessions.db")).await.unwrap();
+    let services =
+        ServicesBuilder::new(EventBus::new(32), Default::default(), Arc::new(DenyApprovalSink))
+            .with_session_manager(Arc::new(ProjectSessionManager::from_store(Arc::new(store))))
+            .build_for(Some(InspectionMode::Plan));
+    let mut state = ConversationController::default();
+    state.checkpoint_json = Some("pending".into());
+    let turn = start(&mut state, "/plan missing provider");
+    state.submit("describe edits".into()).unwrap();
+    let options = ConversationOptions {
+        provider_id: Some("missing".into()),
+        model: None,
+        project_dir: root.path().into(),
+        fast: false,
+    };
+    let outcome = turn.execute(options, services).await;
+    assert!(outcome.result.is_err());
+    assert_eq!(outcome.undelivered, ["/plan describe edits"]);
+    assert!(state.settle(&outcome));
+    assert_eq!(state.checkpoint_json.as_deref(), Some("pending"));
+    assert!(!root.path().join(".git").exists());
+}
+
 #[tokio::test]
 async fn interactive_turn_rejects_a_foreign_session_before_loading_history() {
     use crate::harness_service::DenyApprovalSink;

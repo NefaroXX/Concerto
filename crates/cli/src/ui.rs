@@ -191,7 +191,9 @@ fn draw_chat_screen(frame: &mut Frame, app: &App) {
     );
     draw_chat(frame, chunks[1], app);
     draw_input(frame, chunks[2], app);
-    let hint = if app.conversation.is_running() {
+    let hint = if app.conversation.inspection().is_some() {
+        "Read-only · Enter send follow-up · Ctrl+C stop"
+    } else if app.conversation.is_running() {
         "Enter send follow-up · Ctrl+C stop · F1 commands"
     } else if app.project_picker_mode {
         "Enter switch · Esc keep draft"
@@ -199,6 +201,8 @@ fn draw_chat_screen(frame: &mut Frame, app: &App) {
         "Esc type · F1 commands"
     } else if chunks[3].width < 45 {
         "Enter send · F1 commands"
+    } else if app.input_mode && chunks[3].width >= 80 {
+        "Enter send · Ctrl+J newline · /ask or /plan read-only · PgUp history · F1 help"
     } else if app.input_mode {
         "Enter send · Ctrl+J newline · PgUp history · F1 commands"
     } else {
