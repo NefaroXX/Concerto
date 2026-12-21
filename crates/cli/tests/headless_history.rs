@@ -1726,6 +1726,108 @@ async fn unoffered_global_default_stops_before_single_agent_inference() {
 }
 
 #[tokio::test]
+async fn session_fork_resumes_only_the_selected_prefix_and_preserves_active_history() {
+    let mut fixture = Fixture::new().await;
+    let mut prior = history_message("Assistant", PRIOR_REPLY.into());
+    prior.reasoning_content = Some("hidden branch marker".into());
+    let source = fixture
+        .seed(&[
+            history_message("User", OBLIGATION.into()),
+            prior,
+            history_message("User", "later unrelated branch".into()),
+            history_message("Assistant", "reply after fork point".into()),
+        ])
+        .await
+        .to_string();
+    let search =
+        fixture.json(&["sessions", "search", "PROVISIONAL", "--limit", "1", "--json"], 0).await;
+    assert_eq!(
+        search["matches"],
+        json!([{
+            "session_id": source, "message_number": 2, "role": "Assistant", "excerpt": PRIOR_REPLY
+        }])
+    );
+    assert_eq!(search["has_more"], false);
+    let hidden = fixture.json(&["sessions", "search", "hidden branch marker", "--json"], 0).await;
+    assert_eq!(hidden["matches"], json!([]));
+    let fork = fixture.json(&["sessions", "fork", &source, "--through", "2", "--json"], 0).await;
+    let id = fork["session_id"].as_str().unwrap();
+    assert_ne!(id, source);
+    assert_eq!(fork["source_session_id"], source);
+    assert_eq!(fork["message_count"], 2);
+    let shown = fixture.json(&["sessions", "show", id, "--json"], 0).await;
+    assert_eq!(shown["forked_from"], json!({"session_id": source, "message_count": 2}));
+    assert_eq!(shown["messages"].as_array().unwrap().len(), 2);
+    assert!(!shown.to_string().contains("hidden branch marker"));
+    fixture.assert_no_requests();
+
+    let report = fixture
+        .json(
+            &[
+                "run",
+                "--resume",
+                id,
+                "--read-only",
+                "--json",
+                "--timeout",
+                "20",
+                "What test is needed?",
+            ],
+            0,
+        )
+        .await;
+    assert_eq!(report["session_id"], id);
+    let sent = fixture.first_request()["messages"].to_string();
+    assert_eq!(sent.matches(OBLIGATION).count(), 1, "{sent}");
+    assert_eq!(sent.matches(PRIOR_REPLY).count(), 1, "{sent}");
+    assert!(!sent.contains("later unrelated branch"), "{sent}");
+    assert!(!sent.contains("reply after fork point"), "{sent}");
+    let list = fixture.json(&["sessions", "list", "--json"], 0).await;
+    assert_eq!(list["active_session_id"], source);
+    let sessions = list["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+    let source_row = sessions.iter().find(|s| s["session_id"] == source).unwrap();
+    assert_eq!(source_row["message_count"], 4);
+    assert_eq!(source_row["cost_usd"], 0.0);
+    let fork_row = sessions.iter().find(|s| s["session_id"] == id).unwrap();
+    assert!(fork_row["message_count"].as_u64().unwrap() >= 4);
+    assert!(fork_row["cost_usd"].as_f64().unwrap() > 0.0);
+    assert!(!fixture.root.path().join("data/concerto/projects.json").exists());
+}
+
+#[tokio::test]
+async fn session_fork_and_search_reject_out_of_scope_history_before_side_effects() {
+    let mut fixture = Fixture::new().await;
+    let marker = "terminal \x1b[2Jhistory";
+    let source = fixture.seed(&[history_message("User", marker.into())]).await.to_string();
+    let other = fixture.root.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    let dir = other.to_str().unwrap();
+    let list =
+        fixture.json(&["--project", dir, "sessions", "search", "history", "--json"], 0).await;
+    assert_eq!(list["matches"], json!([]));
+    fixture.command(&["--project", dir, "sessions", "fork", &source, "--json"], 1).await;
+    fixture.command(&["sessions", "fork", &source, "--through", "2", "--json"], 1).await;
+    let source_list = fixture.json(&["sessions", "list", "--json"], 0).await;
+    assert_eq!(source_list["sessions"].as_array().unwrap().len(), 1);
+    let other_list = fixture.json(&["--project", dir, "sessions", "list", "--json"], 0).await;
+    assert_eq!(other_list["sessions"], json!([]));
+    for args in [["sessions", "show", &source], ["sessions", "search", "history"]] {
+        let output = fixture.command(&args, 0).await;
+        assert!(!output.stdout.contains(&0x1b));
+        assert!(String::from_utf8(output.stdout).unwrap().contains("#1"));
+    }
+    let fork = fixture.json(&["sessions", "fork", &source, "--json"], 0).await;
+    let shown = fixture
+        .json(&["sessions", "show", fork["session_id"].as_str().unwrap(), "--json"], 0)
+        .await;
+    assert_eq!(shown["messages"], json!([{"role":"User", "content":marker}]));
+    fixture.assert_no_requests();
+    assert!(!other.join(".git").exists());
+    assert!(!fixture.root.path().join("data/concerto/projects.json").exists());
+}
+
+#[tokio::test]
 async fn detached_run_resumes_by_id_without_steering_another_conversation() {
     const FIRST: &str = "Summarize the independent bluebird review in one sentence.";
     let mut fixture = Fixture::new().await;
