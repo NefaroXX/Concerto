@@ -47,6 +47,24 @@ but is not a security boundary against a caller who already controls the
 api-server process or its environment, since such a caller can alter or unset
 the allowlist before startup.
 
+## Project configuration
+
+A project-root `.concerto.toml` needs operator approval for provider
+routing, tool policy, extension activation and other guarded settings.
+Grants bind the canonical project directory to the exact document bytes.
+The shared loader checks those bytes before merging the project layer.
+Active clients recheck before accepting a prompt. A failed load cannot
+authorize a fallback to a previously approved project route.
+See [ADR-88](docs/adrs/ADR-88-project-settings-trust.md) and the
+[review commands](docs/cli-settings.md#project-settings-and-trust).
+
+The user profile and processes running with the user's privileges remain
+trusted. A program with that access can change the profile or invoke the
+same CLI as the operator. These checks do not isolate executable code.
+An approval does not pin external resources referenced by the document,
+retract prompts already sent or terminate an ongoing request. Cancel the
+current run before withdrawing access. Review external resources separately.
+
 ## Tool and policy boundary
 
 Registered calls pass through `ToolExecutor`, which applies spend checks,

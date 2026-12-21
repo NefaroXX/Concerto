@@ -474,14 +474,18 @@ jq '.tool_calls | length' /tmp/run.json             # per-call trace ([] for mul
 
 ## Configuration
 
-Configuration is layered in this order:
+Concerto loads built-in defaults, your profile (`~/.config/concerto/config.toml`
+on Linux), allowed project settings, then `CONCERTO_*` environment overrides.
+Shell settings, shell security and project approvals come from the profile.
 
-1. built-in defaults;
-2. the platform configuration file — `~/.config/concerto/config.toml` on Linux;
-3. a project-root `.concerto.toml` file;
-4. `CONCERTO_*` environment overrides (env always wins).
-
-The `CONCERTO_` prefix is the only recognized environment override prefix.
+**Review project settings before sending a prompt.** A repository can
+include a `.concerto.toml` that selects a provider, activates extensions
+or changes tool permissions. Run `concerto workspace trust status` and
+inspect the file. If you trust it, use
+`concerto workspace trust approve REVISION` with the revision you reviewed.
+Each approval covers one project directory and the exact file bytes.
+Use `concerto workspace trust revoke` to remove it. See
+[project settings and trust](docs/cli-settings.md#project-settings-and-trust).
 
 The optional `project_roots` list restricts which project directories can be
 opened. Set it as an array in the config file

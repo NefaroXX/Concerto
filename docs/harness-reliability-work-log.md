@@ -4247,3 +4247,68 @@ user workflows in the [harness review](harness-review.md).
   cases and 13 Python checks. Both supply-chain gates passed. The direct
   core use of `ignore` changed no resolved versions. All 68 H28 warnings
   matched the H54 run.
+
+## 2026-12-21 — H57, project configuration trust before attachments
+
+- Closed the provider override demonstrated in `h57-before.log`. A project
+  needs approval for its exact bytes and canonical directory before it can
+  choose a route, change policy, enable extensions or raise limits. Added
+  `workspace trust status`, `approve REVISION` and `revoke`. Only the
+  user profile supplies grants. Covered inline TOML so global-only
+  orchestration keys stay global. ADR-88 explains the compatibility change.
+- Added a shared regular-file opener. Bound the single settings read and
+  refuse links, directories and special files. Prevent generic settings
+  writes from restoring stale grants. Keep approval records out of settings
+  output. Check the current source and grants at interactive submission and
+  again at the shared runtime. Preserve the active project, pending draft
+  and session if switching fails.
+- All 150 initial focused tests and the expanded set of 152 passed, including
+  separate desktop and TUI switch regressions. Repeated the offline provider
+  experiment. The project route was rejected before approval, accepted for
+  the reviewed bytes, then rejected on a change. A stale digest failed.
+  Revocation worked with a malformed project file and denied the original
+  document after restoration. Removing it restored the user route. See
+  `h57-after.log` and `h57-focused2.log` under `target/harness-reliability/`.
+
+### GitHub runner status
+
+- The first macOS job on #390 (`156821260350`) was cancelled without a
+  runner or any test steps. The check annotations reported Apple Silicon
+  runner capacity and failure to acquire a hosted runner. Kept the merge
+  blocked pending a successful run of the same check.
+
+### H57 full-suite corrections
+
+- The first run stopped in the configuration tests. One additional case
+  expected a project to raise a $1 cap to $2 without review. Retained the
+  precedence assertion after approval. Added rejection before review and
+  an allowed $0.50 limit that leaves the global $1 value intact. All 284
+  configuration tests passed.
+- The second run passed the Rust suite and stopped in the cache smoke test.
+  Its synthetic project supplied unapproved prices. The smoke now checks
+  that the CLI refuses those prices, verifies the isolated user profile
+  and exact synthetic input, then grants only that fixture revision and
+  performs all existing cost and coverage assertions. The standalone smoke
+  passed. Started the complete `h57-ci3` rerun.
+
+### Linked instruction file investigation
+
+- With instruction loading explicitly enabled in a test profile, linked
+  the isolated project's `AGENTS.md` to a synthetic marker in its parent.
+  The read-only CLI sent that marker to the local test provider. No private
+  file or external endpoint was involved. A separate regular file showed
+  multibyte content counted in characters against a byte setting. See
+  `target/harness-reliability/h58-before.log`. Prioritized H58 before H56.
+
+### H57 verification
+
+- Committed the implementation and regression tests as `fd40db3`.
+  The final `h57-ci3` run passed all 18 stages. Rechecked 885 source and
+  configuration inputs. Rust reported 6,345 passed, zero failed and 17
+  ignored. All 65 benchmark smoke cases across nine targets and all 13
+  Python tests passed.
+- Rust and Clippy treated warnings as errors. Both supply-chain checks
+  and the complete audit gate passed. Compared the 68 duplicate-version
+  warnings with the H55 run and H28 tracking. No additions, removals or
+  suppressions. The two new direct platform bindings were already in the
+  lockfile. See ADR-88 for the operator procedure and its limits.
