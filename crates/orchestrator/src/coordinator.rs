@@ -4,6 +4,7 @@
 //! each ready node to the appropriate `ExpertAgent` via `AgentRunner`, and
 //! drives review/validation loops (§3.8) until completion or cycle-limit.
 
+mod dispatch;
 use crate::prompts::CompletedTurn;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -6025,6 +6026,9 @@ impl CoordinatorAgent {
             }
             tried.insert(fallback_pipe_identity(&fallback_profile));
             attempts += 1;
+            if self.iteration_cap_reached() {
+                return None;
+            }
             self.model_dispatch_count = self.model_dispatch_count.saturating_add(1);
             self.append_dispatch_failover_decision(
                 subtask.session_id,
@@ -6299,6 +6303,9 @@ impl CoordinatorAgent {
                             });
                             // ADR-52: a ladder-tier dispatch is a real model
                             // dispatch and counts toward the run-wide cap.
+                            if self.iteration_cap_reached() {
+                                return FallbackOutcome::Exhausted;
+                            }
                             self.model_dispatch_count = self.model_dispatch_count.saturating_add(1);
                             match self
                                 .runner
@@ -6365,6 +6372,9 @@ impl CoordinatorAgent {
                     Ok(profile) => {
                         // ADR-52: a takeover dispatch is a real model dispatch
                         // and counts toward the run-wide cap.
+                        if self.iteration_cap_reached() {
+                            return FallbackOutcome::Exhausted;
+                        }
                         self.model_dispatch_count = self.model_dispatch_count.saturating_add(1);
                         match self
                             .runner
@@ -6479,6 +6489,9 @@ impl CoordinatorAgent {
                     );
                     // ADR-52: a ladder-tier dispatch is a real model dispatch
                     // and counts toward the run-wide cap.
+                    if self.iteration_cap_reached() {
+                        return FallbackOutcome::Exhausted;
+                    }
                     self.model_dispatch_count = self.model_dispatch_count.saturating_add(1);
                     match self
                         .runner
@@ -6556,6 +6569,9 @@ impl CoordinatorAgent {
                 (Some(planning_profile), true) => {
                     // ADR-52: tier-2 coordinator takeover is a real model
                     // dispatch and counts toward the run-wide cap.
+                    if self.iteration_cap_reached() {
+                        return FallbackOutcome::Exhausted;
+                    }
                     self.model_dispatch_count = self.model_dispatch_count.saturating_add(1);
                     match self
                         .runner
@@ -8943,8 +8959,11 @@ impl CoordinatorAgent {
         let implement_ids = self.registry.ids_for_stage(&AgentStage::new(implement_tag));
         let mut scheduler_aging: HashMap<TaskId, u32> = HashMap::new();
 
+        let mut workers = dispatch::Workers::default();
+        let mut interrupted = false;
         loop {
-            if cancel.is_cancelled() {
+            let stopping = interrupted || cancel.is_cancelled();
+            if stopping && workers.is_empty() {
                 // `Cancelled` terminal class (immediate exit, ADR-42
                 // NonRecoverable): the operator cancelled the run — no
                 // Coordinator decision event is recorded and no recovery is
@@ -8989,8 +9008,10 @@ impl CoordinatorAgent {
             // Hand control back before dispatching another batch. The shared
             // conversation runner resumes this checkpoint with the queued
             // message, so steering can affect the next scheduling decision.
-            if let Some(inbox) =
-                self.conversation_inbox.as_ref().filter(|inbox| inbox.has_pending())
+            if let Some(inbox) = self
+                .conversation_inbox
+                .as_ref()
+                .filter(|inbox| workers.is_empty() && inbox.has_pending())
             {
                 inbox.yield_to_input();
                 return Ok(self
@@ -9014,15 +9035,16 @@ impl CoordinatorAgent {
                     .await);
             }
 
-            // ── Issue #58: deterministic critical-path-ready batch order ──
-            // `ready_tasks()` yields in HashMap order; the batch used to be
-            // dispatched in that raw order. It is now ranked by the pure
-            // scheduler (live graph re-derived each cycle, so #57 splits and
-            // merges are naturally reflected) and each pick carries a WHY
-            // reason, surfaced as one whiteboard thought per cycle. The
-            // whole batch still dispatches, so the aging reset below is the
-            // "everything was picked" branch of the starvation protocol.
-            let ready_ids: Vec<(TaskId, AgentId)> = {
+            // Close admission before draining. Already-started siblings still
+            // own their effects, usage and history even on a terminal exit.
+            let draining = stopping
+                || non_recoverable_exit.is_some()
+                || self.conversation_inbox.as_ref().is_some_and(|inbox| inbox.has_pending())
+                || (!workers.is_empty()
+                    && (self.iteration_cap_reached() || self.spend_tracker.check(0.001).is_err()));
+            let ready_ids: Vec<ReadyEntry> = if draining {
+                vec![]
+            } else {
                 let registered: HashSet<AgentId> = self.registry.ids().into_iter().collect();
                 let scheduling = crate::scheduler::SchedulerContext {
                     attempts: &subtask_attempts,
@@ -9030,7 +9052,7 @@ impl CoordinatorAgent {
                     aging: &scheduler_aging,
                 };
                 let picks = crate::scheduler::schedule_batch(&graph, &scheduling, None);
-                scheduler_aging.clear();
+
                 if picks.len() > 1 {
                     let summary = picks
                         .iter()
@@ -9259,7 +9281,11 @@ impl CoordinatorAgent {
                 ));
             }
 
-            if ready_ids.is_empty() {
+            if ready_ids.is_empty() && workers.is_empty() {
+                // Cached results may themselves have just unlocked a child.
+                if !graph.ready_tasks().is_empty() {
+                    continue;
+                }
                 if graph.all_completed() {
                     break;
                 }
@@ -9309,13 +9335,12 @@ impl CoordinatorAgent {
             }
 
             // ── 2a. ADR-52 global run cap (doom guard) ─────────────────
-            // Checked at batch boundaries BEFORE the next ready batch is
-            // dispatched. Every dispatch (ready batch, retries, escalation,
+            // Checked before admission and at each fallback dispatch. Every dispatch (ready batch, retries, escalation,
             // replan follow-ups, and fallback-ladder tiers) advances
             // `model_dispatch_count`, so once the cap is consumed we pause
             // with a Partial outcome instead of spending more tokens —
             // mirroring the ladder-exhausted / terminal-failure exits below.
-            if self.iteration_cap_reached() {
+            if workers.is_empty() && self.iteration_cap_reached() {
                 let cap = self.max_total_iterations.unwrap_or(0);
                 let final_message = format!(
                     "Automation paused after reaching the run-wide dispatch cap ({cap} \
@@ -9367,200 +9392,102 @@ impl CoordinatorAgent {
             // exhausted. No Coordinator decision is recorded here — the
             // decision loop's own budget check throws the SAME class and the
             // cap is user policy, not a recoverable provider condition.
-            if self.spend_tracker.check(0.001).is_err() {
+            if workers.is_empty() && self.spend_tracker.check(0.001).is_err() {
                 return Err(OrchestratorError::NoBudgetForDelegation);
             }
-
-            // ── 2b. Clone subtasks & mark_running before dispatch ──
-            let mut batch = Vec::new();
-            for (task_id, role) in &ready_ids {
-                let subtask = graph.get(task_id).ok_or_else(|| {
+            let expected = self.expected_artifacts_snapshot();
+            for (task_id, role) in ready_ids {
+                if self.iteration_cap_reached()
+                    || cancel.is_cancelled()
+                    || workers.len() >= self.runner.concurrency_limit()
+                {
+                    break;
+                }
+                let paths = expected.get(&task_id).cloned().unwrap_or_default();
+                let claim = dispatch::Claim::new(
+                    role.clone(),
+                    self.may_write(&role),
+                    &context.session.project_dir,
+                    &paths,
+                );
+                if !workers.available(&claim) {
+                    let wait = scheduler_aging.entry(task_id).or_default();
+                    *wait = wait.saturating_add(1);
+                    continue;
+                }
+                scheduler_aging.remove(&task_id);
+                let mut subtask = graph.get(&task_id).cloned().ok_or_else(|| {
                     OrchestratorError::AgentLoopError(format!("task {task_id} vanished from graph"))
                 })?;
-                let desc = subtask.description.clone();
-                let deps = graph.dependencies_of(task_id);
-                let mut previous_results: Vec<_> = deps
+                subtask.status = SubTaskStatus::Running;
+                subtask.dependencies = graph.dependencies_of(&task_id);
+                let mut previous_results: Vec<_> = subtask
+                    .dependencies
                     .iter()
-                    .filter_map(|dependency_id| completed_results.get(dependency_id).cloned())
+                    .filter_map(|id| completed_results.get(id).cloned())
                     .collect();
-                previous_results.extend(retry_feedback.get(task_id).into_iter().flatten().cloned());
-                let sid = subtask.session_id;
-                let run_subtask = SubTask {
-                    id: *task_id,
-                    parent_id: None,
-                    session_id: sid,
-                    role: role.clone(),
-                    description: desc.clone(),
-                    status: concerto_core::types::SubTaskStatus::Running,
-                    dependencies: deps.clone(),
-                    deliverable: None,
-                    created_at: time::OffsetDateTime::now_utc(),
-                    completed_at: None,
+                previous_results
+                    .extend(retry_feedback.get(&task_id).into_iter().flatten().cloned());
+                let agent_context = AgentContext {
+                    session: context.session.clone(),
+                    parent_task: Some(task.clone()),
+                    working_memory: context.working_memory.clone(),
+                    retrieved_chunks: context.retrieved_chunks.clone(),
+                    previous_results: previous_results.clone(),
+                    budget_remaining_usd: None,
+                    workspace_capsule: projection_for_capsule.as_ref().map(|projection| {
+                        crate::capsule::build_capsule(projection, &task_id, &graph, &paths)
+                    }),
+                    expected_artifacts: paths,
+                    workspace_snapshot_digest: self.snapshot_digest(&cancel).await,
+                    environment_manifest_digest: self.environment_manifest_summary(),
+                    run_id: self.run_id.clone(),
+                    workspace_generation: self.snapshot_generation(),
+                    agent_history: AgentHistory::default(),
                 };
-                graph.mark_running(task_id);
-                *subtask_attempts.entry(*task_id).or_insert(0) += 1;
-                // Record the dispatch decision in the checkpoint action ledger.
+                graph.mark_running(&task_id);
+                *subtask_attempts.entry(task_id).or_insert(0) += 1;
                 action_ledger.push(checkpoint::CheckpointAction {
                     kind: "dispatched".into(),
-                    task_id: Some(*task_id),
+                    task_id: Some(task_id),
                     timestamp: time::OffsetDateTime::now_utc(),
                     evidence: None,
                 });
-                batch.push(ReadyTask {
-                    id: *task_id,
-                    role: role.clone(),
-                    subtask: run_subtask,
-                    description: desc,
-                    dependencies: deps,
+                let ready = ReadyTask {
+                    id: task_id,
+                    role,
+                    description: subtask.description.clone(),
+                    dependencies: subtask.dependencies.clone(),
+                    subtask,
                     previous_results,
-                });
-            }
-
-            // ── 2c. Dispatch all ready tasks concurrently ────────────
-            // Note: the budget check runs before dispatch so a batch can
-            // make a bounded overshoot on the cap if several tasks finish
-            // within the same iteration — acceptable given narrow graph
-            // width (typically 2-3 ready tasks even after decomposition).
-            // ADR-52: every ready task entering the batch is a real model
-            // dispatch and advances the run-wide cap.
-            self.model_dispatch_count = self.model_dispatch_count.saturating_add(batch.len());
-            let this: &CoordinatorAgent = &*self;
-            let session = context.session.clone();
-            let parent_task = task.clone();
-            let working_memory = context.working_memory.clone();
-            let retrieved_chunks = context.retrieved_chunks.clone();
-            // Pre-compute artifact expectations under the mutex lock so the
-            // async closure below does not need to hold a reference.
-            let expected_for_batch: Vec<(TaskId, Vec<camino::Utf8PathBuf>)> = {
-                let map = self.expected_artifacts.lock().unwrap_or_else(|error| error.into_inner());
-                batch
-                    .iter()
-                    .map(|ready| {
-                        let artifacts = map.get(&ready.id).cloned().unwrap_or_default();
-                        (ready.id, artifacts)
-                    })
-                    .collect()
-            };
-            // ADR-64 Phase 5: pre-compute workspace capsules for each task
-            // in the batch. The projection was cloned out of the resolver
-            // block; build_capsule is pure (no I/O, no LLM calls).
-            let capsules_for_batch: Vec<(TaskId, Option<concerto_core::types::WorkspaceCapsule>)> =
-                if let Some(ref projection) = projection_for_capsule {
-                    expected_for_batch
-                        .iter()
-                        .map(|(tid, artifacts)| {
-                            let capsule =
-                                crate::capsule::build_capsule(projection, tid, &graph, artifacts);
-                            (*tid, Some(capsule))
-                        })
-                        .collect()
-                } else {
-                    batch.iter().map(|ready| (ready.id, None)).collect()
                 };
-            let futures = batch.iter().map(|ready| {
-                let tid = ready.id;
-                let rl = ready.role.clone();
-                let subtask = ready.subtask.clone();
-                let previous_results = ready.previous_results.clone();
-                let ctx_sesh = session.clone();
-                let ctx_parent = parent_task.clone();
-                let ctx_wm = working_memory.clone();
-                let ctx_rc = retrieved_chunks.clone();
-                let project_id = context.session.project_id.clone();
-                let cancel_clone = cancel.clone();
-                let task_artifacts = expected_for_batch
-                    .iter()
-                    .find(|(id, _)| *id == tid)
-                    .map(|(_, a)| a.clone())
-                    .unwrap_or_default();
-                let task_capsule = capsules_for_batch
-                    .iter()
-                    .find(|(id, _)| *id == tid)
-                    .and_then(|(_, c)| c.clone());
-                async move {
-                    let profile = match this.model_selector.select_for_session(
-                        &rl,
-                        None,
-                        tid,
-                        Some(subtask.session_id),
-                    ) {
-                        Ok(p) => p,
-                        Err(e) => return (tid, rl, String::new(), Err(e)),
-                    };
-                    let query = MemoryQuery {
-                        text: subtask.description.clone(),
-                        project_id: project_id.clone(),
-                        namespace: MemoryNamespace::Project(project_id),
-                        top_k: 3,
-                        filters: vec![],
-                    };
-                    let role_chunks = match this
-                        .memory_store
-                        .retrieve_with_evidence(&query, cancel_clone.clone())
-                        .await
-                    {
-                        Ok(chunks) if !chunks.is_empty() => chunks,
-                        Ok(_) | Err(_) => ctx_rc,
-                    };
-                    let agent_ctx = AgentContext {
-                        session: ctx_sesh,
-                        parent_task: Some(ctx_parent),
-                        working_memory: ctx_wm,
-                        retrieved_chunks: role_chunks,
-                        previous_results,
-                        budget_remaining_usd: None,
-                        expected_artifacts: task_artifacts,
-                        workspace_capsule: task_capsule,
-                        workspace_snapshot_digest: this.snapshot_digest(&cancel_clone).await,
-                        environment_manifest_digest: this.environment_manifest_summary(),
-                        run_id: this.run_id.clone(),
-                        workspace_generation: this.snapshot_generation(),
-                        agent_history: AgentHistory::default(),
-                    };
-                    // ADR-35 §8 trigger 1 (stage absence): implement subtasks
-                    // planned for the reserved `coordinator` role are executed
-                    // by the coordinator itself on its planning provider
-                    // through the shared executor. This happens only when no
-                    // implement-stage agent is registered (decompose_task
-                    // selects the coordinator into that role).
-                    if rl.as_str() == "coordinator" {
-                        let result = this
-                            .run_coordinator_self(
-                                &subtask,
-                                agent_ctx,
-                                &profile,
-                                cancel_clone.clone(),
-                            )
-                            .await;
-                        // Issue #5: the coordinator self-executes on the
-                        // resolved `profile`, so record that model — an empty
-                        // string would leave a self-executed task with no
-                        // assignment (the checkpoint's `model_assignments`,
-                        // and therefore a restore's reproducibility, would
-                        // silently lose which model ran it).
-                        return (tid, rl, profile.model_name().to_string(), result);
-                    }
-                    let result: Result<AgentRunResult, concerto_core::OrchestratorError> = this
-                        .runner
-                        .run(rl.clone(), &subtask, agent_ctx, &profile, cancel_clone)
-                        .await;
-                    (tid, rl, profile.model_name().to_string(), result)
+                self.model_dispatch_count = self.model_dispatch_count.saturating_add(1);
+                self.start_worker(&mut workers, ready, claim, agent_context, cancel.clone()).await;
+            }
+            if workers.is_empty() && cancel.is_cancelled() {
+                continue;
+            }
+            // On failure the ladder may transfer the assignment to a sibling.
+            // Drain those owners before attempting an inline takeover.
+            let mut settled = Vec::new();
+            let mut entries = Vec::new();
+            for _ in 0..workers.len() {
+                let (ready, model, result) = workers.settle().await?;
+                let may_take_over = !matches!(&result, Ok(result) if !matches!(result.outcome, AgentOutcome::Failed { .. }));
+                settled.push((ready.id, ready.role.clone(), model, result));
+                entries.push(ready);
+                if settled.len() == 1 && !may_take_over {
+                    break;
                 }
-            });
-
-            let batch_results: Vec<(TaskId, AgentId, String, Result<AgentRunResult, _>)> =
-                join_all(futures).await;
-
-            // ── 2d. Process results sequentially (W3e): settle the dispatched
-            // batch in ONE ordered unit ([`Self::process_batch_results`]) ─────────
+            }
             let cancelled_during_batch = self
                 .process_batch_results(
-                    batch_results,
-                    &batch,
-                    &session,
-                    &parent_task,
-                    &working_memory,
-                    &retrieved_chunks,
+                    settled,
+                    &entries,
+                    &context.session,
+                    &task,
+                    &context.working_memory,
+                    &context.retrieved_chunks,
                     &cancel,
                     &task,
                     &mut graph,
@@ -9608,22 +9535,10 @@ impl CoordinatorAgent {
             );
             self.persist_checkpoint(&mut completed_batch_checkpoint, &model_assignments).await;
 
-            if cancelled_during_batch {
-                // `Cancelled` terminal class (ADR-42 NonRecoverable): the
-                // batch's own dispatch observed the cancel after the prior
-                // checkpoint save — the checkpoint is preserved for resume.
-                return Err(OrchestratorError::Cancelled);
+            interrupted |= cancelled_during_batch;
+            if interrupted || cancel.is_cancelled() || !workers.is_empty() {
+                continue;
             }
-
-            // Audit §3.4: after the current batch is fully processed
-            // (so successful siblings had their `all_files`/`provider_metrics`
-            // updates applied), check whether a non-recoverable subtask
-            // error requested a graceful exit. If so, surface a Partial
-            // AgentOutput — same shape the empty-queue terminal-failure
-            // exit below uses for *recoverable* errors after retries are
-            // exhausted. We do NOT continue dispatching the next ready
-            // batch; that would waste budget on work we already know will
-            // be discarded.
             if let Some((failed_task_id, failed_role, error)) = non_recoverable_exit.take() {
                 // Structural terminal class (ADR-42 NonRecoverable): a
                 // subtask error the recovery/retry machinery declared
@@ -10702,7 +10617,8 @@ impl CoordinatorAgent {
                                 error = %e,
                                 "non-recoverable subtask error; draining batch then surfacing partial AgentOutput",
                             );
-                            *non_recoverable_exit = Some((task_id, role, e));
+                            graph.mark_blocked(&task_id);
+                            non_recoverable_exit.get_or_insert((task_id, role, e));
                             // Skip the success-path processing for this
                             // errored task; the outer loop tail will detect
                             // `non_recoverable_exit` and return the graceful
@@ -12030,6 +11946,9 @@ impl CoordinatorAgent {
                 return None;
             }
             // The hold retry is a real model dispatch (ADR-52): count it.
+            if self.iteration_cap_reached() {
+                return None;
+            }
             self.model_dispatch_count = self.model_dispatch_count.saturating_add(1);
             // Retry the SAME provider/profile: no swap, no demotion. Nested
             // failures observe `planning_recovery_in_progress` and return
@@ -26616,6 +26535,110 @@ mod tests {
             events.push(event.kind.clone());
         }
         (output, events)
+    }
+
+    struct WaitingPeer {
+        id: &'static str,
+        released: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl ExpertAgent for WaitingPeer {
+        fn id(&self) -> AgentId {
+            AgentId::new(self.id)
+        }
+        fn stage(&self) -> Option<AgentStage> {
+            None
+        }
+        fn capabilities(&self) -> concerto_core::types::CapabilitySet {
+            Default::default()
+        }
+
+        async fn run(
+            &self,
+            task: &SubTask,
+            context: AgentContext,
+            _: &str,
+            cancel: CancellationToken,
+        ) -> Result<AgentRunResult, OrchestratorError> {
+            if self.id == "slow" {
+                tokio::select! {
+                    _ = self.released.notified() => (),
+                    _ = cancel.cancelled() => return Err(OrchestratorError::Cancelled),
+                }
+            } else {
+                assert_eq!(task.parent_id, task.dependencies.first().copied());
+                assert_eq!(task.deliverable.as_deref(), Some("report"));
+                assert_eq!(context.previous_results[0].summary, "found");
+                self.released.notify_one();
+            }
+            ok_result(self.id, "done")
+        }
+    }
+
+    #[tokio::test]
+    async fn collaboration_child_starts_before_unrelated_peer_finishes() {
+        let bus = EventBus::new(256);
+        let released = Arc::new(tokio::sync::Notify::new());
+        let mut registry = AgentRegistry::from_mocks(vec![MockExpertAgent::always_succeed(
+            AgentId::new("researcher"),
+            "found",
+        )]);
+        for id in ["slow", "child"] {
+            registry.register(Arc::new(WaitingPeer { id, released: released.clone() }));
+        }
+        let mut coordinator = coordinator_for_ladder_with(
+            bus.clone(),
+            Arc::new(registry),
+            Default::default(),
+            Arc::new(MockProvider::default()),
+            None,
+        );
+        let session = Ulid::new();
+        let (mut graph, parent) = single_pending_graph(session, "researcher");
+        graph.add_root(SubTask::new(session, AgentId::new("slow"), "wait for child"));
+        let mut child = SubTask::new(session, AgentId::new("child"), "assemble");
+        child.parent_id = Some(parent);
+        child.deliverable = Some("report".into());
+        child.dependencies = vec![parent];
+        graph.add_child(child, parent, crate::graph::Dependency::MustFinishBefore);
+        let (output, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_graph_for_test(&mut coordinator, bus, graph, session, HashMap::new()),
+        )
+        .await
+        .expect("a batch barrier deadlocks this graph");
+        assert_eq!(
+            output.completion_status,
+            concerto_core::types::AgentCompletionStatus::Completed
+        );
+        assert_eq!(coordinator.model_dispatch_count, 3);
+    }
+
+    #[tokio::test]
+    async fn collaboration_wide_graph_only_admits_remaining_budget() {
+        let bus = EventBus::new(256);
+        let session = Ulid::new();
+        let mut graph = TaskGraph::new();
+        let mut mocks = Vec::new();
+        for role in ["first", "second", "third"] {
+            graph.add_root(SubTask::new(session, AgentId::new(role), role));
+            mocks.push(MockExpertAgent::always_succeed(AgentId::new(role), "done"));
+        }
+        let mut coordinator = coordinator_for_ladder(
+            bus.clone(),
+            mocks,
+            Default::default(),
+            Arc::new(MockProvider::default()),
+        )
+        .with_max_total_iterations(Some(1));
+        let (output, _) =
+            run_graph_for_test(&mut coordinator, bus, graph, session, HashMap::new()).await;
+        assert_eq!(coordinator.model_dispatch_count, 1);
+        assert_eq!(output.completion_status, concerto_core::types::AgentCompletionStatus::Partial);
+        let cp = checkpoint::GraphCheckpoint::from_json(&output.checkpoint_json.unwrap()).unwrap();
+        let graph = checkpoint::restore_graph(&cp).unwrap();
+        assert_eq!(graph.ready_tasks().len(), 2);
     }
 
     #[tokio::test]

@@ -78,10 +78,12 @@ pub(crate) fn publish_spend_events(
 }
 
 /// Runs an expert agent on a subtask with lifecycle management.
+#[derive(Clone)]
 pub struct AgentRunner {
     registry: Arc<AgentRegistry>,
     bus: EventBus,
     spend_tracker: Arc<SpendTracker>,
+    global_limit: usize,
     global_concurrency: Arc<tokio::sync::Semaphore>,
     provider_concurrency: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>>,
     per_provider_limit: usize,
@@ -105,6 +107,7 @@ impl AgentRunner {
             registry,
             bus,
             spend_tracker,
+            global_limit: 3,
             global_concurrency: Arc::new(tokio::sync::Semaphore::new(3)),
             provider_concurrency: Arc::new(std::sync::Mutex::new(HashMap::new())),
             per_provider_limit: 2,
@@ -128,7 +131,12 @@ impl AgentRunner {
         self
     }
 
+    pub(crate) fn concurrency_limit(&self) -> usize {
+        self.global_limit
+    }
+
     pub fn with_concurrency_limits(mut self, global: usize, per_provider: usize) -> Self {
+        self.global_limit = global.max(1);
         self.global_concurrency = Arc::new(tokio::sync::Semaphore::new(global.max(1)));
         self.per_provider_limit = per_provider.max(1);
         self

@@ -4641,3 +4641,21 @@ configuration writer correctly rejecting a project-sourced profile.
   with 91 unviable, no misses and no timeouts. Merged into dev at
   `11c3ec1`. The native write-version checks passed on Linux, macOS
   and Windows. This platform result applies to #391.
+
+### H71 agent scheduling and ownership
+
+- #392 merged at `b597de8`. The PR and post-merge checks passed.
+- [Collaboration delivery plan](agent-collaboration-plan.md) records the
+  work order and acceptance criteria. Graph workers now release dependents
+  on settlement. Each active specialist owns one history stream. Writers
+  reserve declared artifact paths, including ancestor paths, and an unknown
+  write set excludes other writers. These reservations coordinate tasks.
+  The policy engine and write gate still govern actual tool calls.
+- Admission respects remaining dispatch capacity. Failure drains siblings
+  before a possible takeover. Cancellation, pending steering and terminal
+  errors stop admission while already-started work settles. Restoring a
+  checkpoint resets interrupted workers to pending.
+- Orchestrator library tests passed 2,013 with one ignored. A notification
+  fixture makes one root wait for another root's dependent. A three-root
+  test with a single dispatch checks the restored queue. Path tests cover
+  owner, ancestor, absolute, relative and uncertain claims.
