@@ -4,6 +4,9 @@
 // Other Unix platforms may resolve the real user's directories instead.
 #![cfg(target_os = "linux")]
 
+#[path = "headless_history/cargo_recovery.rs"]
+mod cargo_recovery;
+
 use concerto_core::types::Message;
 use concerto_core::CancellationToken;
 use concerto_sessions::{SessionStore, SqliteSessionStore};
