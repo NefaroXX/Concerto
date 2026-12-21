@@ -527,6 +527,24 @@ may override saved values. See [the capability plan](desktop-cli-parity.md)
 for the interaction checklist and runtime boundaries.
 
 
+## Reading a line range
+
+The agent can ask the `filesystem` tool for a whole file up to 1 MiB or for
+one page of a UTF-8 text file up to 8 MiB. To request lines 20 through 35
+inclusively, use the following arguments.
+
+```json
+{"operation":"read","path":"src/main.rs","start_line":20,"end_line":35}
+```
+
+Line numbers start at one. A page holds up to 400 complete lines and
+64 KiB. If the byte limit would split a line, the page ends earlier.
+A single line too large to fit causes an error. Use `next_start_line`
+to continue when present. The result reports the actual range, total
+line count and whether this was a partial read. Its `content_hash`
+covers the full file, including lines outside this range. Changes between
+pages require starting over if a consistent snapshot matters.
+
 ## Exact text edits
 
 For a small change to an existing file, the agent can use the `filesystem`

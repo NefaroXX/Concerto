@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Read selected lines in the normal and inspection modes. Pages preserve
+  complete lines and report the file revision and continuation position.
+  Whole reads are capped at 1 MiB and paged sources at 8 MiB.
 - Recheck workspace edits and deletions after approval. Create-only writes
   refuse an intervening file, and stale operations preserve the new content.
 - Replace one exact text match with the filesystem tool. Concerto checks

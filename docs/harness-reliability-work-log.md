@@ -4100,3 +4100,35 @@ user workflows in the [harness review](harness-review.md).
   6,317 passing tests, zero failures and 17 ignored, with 65 benchmark cases
   and 13 Python checks. Both supply-chain gates passed. All 68 H28 warnings
   matched the prior run.
+
+## 2026-12-21 — H54, bounded reads and line ranges
+
+- Added inclusive line selections to the normal and inspection filesystem
+  schemas. Complete files have a 1 MiB limit. Page reads cap the source at
+  8 MiB and the response at 400 whole lines and 64 KiB. Byte and line
+  bounds are explicit. The raw revision covers the entire source. A page
+  never enters the ordinary whole-file cache. Reads check both metadata
+  and the actual byte count to bound files that grow during access.
+- All 155 targeted checks passed. Coverage includes CRLF, multibyte text,
+  limits, cancellation, staged changes, a fresh disk read and request
+  isolation. A separate loopback CLI probe selected lines 34,816–34,817
+  from a 1,168,918-byte, 35,817-line file. The provider saw the exact
+  two lines, full hash and next position. Both neighboring markers were
+  absent. The audit showed one allowed, completed read and no writes.
+  See `target/harness-reliability/h54-after.log` and the full `h54-ci` run.
+
+### Project trust investigation
+
+- In a temporary home and project with two fictitious `.invalid` providers,
+  ran `providers list --json` without credentials or network requests.
+  The default changed from the user provider to a project-defined one
+  when `.concerto.toml` appeared. The shared loader applied the project
+  table automatically. Recorded `h57-before.log`. Prioritize this before
+  integrating explicit file attachments.
+
+### H54 verification
+
+- Saved `f5bc727`. All 18 stages passed on 879 verified inputs. Counted
+  6,320 passing tests, zero failures and 17 ignored, with 65 benchmark cases
+  and 13 Python checks. Both supply-chain gates passed. Compared all 68
+  duplicate-version warnings with H53 and found no changes.
