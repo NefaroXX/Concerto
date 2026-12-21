@@ -552,6 +552,22 @@ impl RunSettlement {
         Self { observer, ..Self::default() }
     }
 
+    async fn attach(
+        &self,
+        req: &AgentRunRequest,
+        executor: &ToolExecutor,
+        session_id: Ulid,
+    ) -> Result<Option<Message>, OrchestratorError> {
+        if req.files.is_empty() {
+            return Ok(None);
+        }
+        let (files, message) = crate::attachments::attach(req, executor, session_id).await?;
+        if let Some(progress) = &self.observer {
+            progress.attachments(files);
+        }
+        Ok(Some(message))
+    }
+
     fn recording(
         &self,
         event_log: concerto_core::recording::RecorderOutcome,
@@ -961,6 +977,8 @@ impl StageTracker {
 pub struct AgentRunRequest {
     /// Full user input string.
     pub input: String,
+    /// Explicit project files for the current turn, resolved after authorization.
+    pub files: Vec<crate::attachments::FileSelection>,
     /// Provider ID chosen by the UI (if any).
     pub selected_provider_id: Option<String>,
     /// Model selected for this run. Overrides the selected provider's default.
@@ -2391,6 +2409,14 @@ pub(crate) async fn run_shared_agent(
         .await?;
     let session_id = session.id;
     let settlement = RunSettlement::start(observer, session_id);
+    let attachment = match settlement.attach(&req, &executor, session_id).await {
+        Ok(attachment) => attachment,
+        Err(error) => {
+            let transcript = transcript_recorder.stop().await;
+            settlement.recording(event_recorder.stop().await, transcript);
+            return Err(error);
+        }
+    };
     let session_store = Some(session_store);
 
     if let Some(context) = plugin_context {
@@ -2979,6 +3005,11 @@ pub(crate) async fn run_shared_agent(
     // loop — never by pre-scanning the user's words. `force_single_agent` is
     // the only explicit mode switch.
     if dispatches_to_coordinator(req.force_single_agent) {
+        req.conversation_history = conversation_history_for_run(
+            approved_context.as_ref(),
+            req.conversation_history,
+            attachment,
+        );
         return run_multi_agent(
             &req,
             &services,
@@ -3008,6 +3039,7 @@ pub(crate) async fn run_shared_agent(
     }
 
     // 8. Single-agent execution (explicit `force_single_agent` mode).
+    req.conversation_history.extend(attachment);
     // ADR-65 §3: this pool clone backs the single-agent loop's tool-evidence
     // writer (recorded via `.with_tool_facts` in `execute_agent_loop`).
     let d7_event_pool = gate_log_pool.clone();
@@ -3130,9 +3162,16 @@ pub(crate) async fn run_shared_agent(
 /// `tests::approved_plan_d7`.
 fn conversation_history_for_run(
     approved_plan: Option<&ApprovedPlanContext>,
-    history: &[Message],
-) -> Option<Vec<Message>> {
-    approved_plan.is_none().then(|| history.to_vec())
+    mut history: Vec<Message>,
+    attachment: Option<Message>,
+) -> Vec<Message> {
+    // A verified plan supersedes old rendered prose. Explicit selections
+    // belong to the new turn and are independent of that transcript.
+    if approved_plan.is_some() {
+        history.clear();
+    }
+    history.extend(attachment);
+    history
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3631,16 +3670,9 @@ async fn run_multi_agent(
         current_source_revision(&req.project_dir).await,
     );
     coordinator = coordinator.with_conversation_inbox(services.conversation_inbox.clone());
-    // ADR-60 D7: an approved-plan run injects no conversation transcript — the
-    // whiteboard-verified structured artifact governs instead. Every other run
-    // attaches the persisted messages as typed history, with or without an
-    // interactive inbox: headless one-shot runs have no inbox, and routing them
-    // through clipped task prose lost long and older obligations (H40). A
-    // degraded/legacy plan load yields `approved_plan == None`, which keeps the
-    // documented pre-D7 prose-mode behavior of supplying history.
-    if let Some(history) = conversation_history_for_run(approved_plan, &req.conversation_history) {
-        coordinator = coordinator.with_conversation_history(history);
-    }
+    // The dispatch boundary has already removed historical prose for
+    // approved plans. A user selection is still available for this turn.
+    coordinator = coordinator.with_conversation_history(req.conversation_history.clone());
     // ADR-65 §7: the checkpoint row's own updated_at backs the additive v4
     // backfill for pre-§7 (v3) checkpoints (fail-soft when absent).
     coordinator = coordinator.with_resume_cursor_hint_ms(resume_cursor_hint_ms);

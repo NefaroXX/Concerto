@@ -15,6 +15,7 @@ use crate::session_manager::{
     ProjectSessionManager, SessionManagerConfig, SessionSelection, SessionStart,
 };
 
+pub use crate::attachments::{AttachmentInfo, FileSelection, MAX_FILES};
 use crate::run_progress::RunObserver;
 pub use crate::run_progress::{RunEvidence, RunProgress};
 pub use crate::runtime_runner_impl::{

@@ -27,6 +27,7 @@ use crate::runtime_runner::AgentRunRequest;
 /// - [`build`](RequestBuilder::build) — produces [`AgentRunRequest`].
 pub struct RequestBuilder {
     input: String,
+    files: Vec<crate::attachments::FileSelection>,
     selected_provider_id: Option<String>,
     selected_model: Option<String>,
     force_single_agent: bool,
@@ -43,6 +44,7 @@ impl RequestBuilder {
     pub fn new(input: String, project_dir: PathBuf, cancel_token: CancellationToken) -> Self {
         Self {
             input,
+            files: Vec::new(),
             selected_provider_id: None,
             selected_model: None,
             force_single_agent: true,
@@ -85,6 +87,12 @@ impl RequestBuilder {
         self
     }
 
+    /// Attach project files as ephemeral data for this request.
+    pub fn with_files(mut self, files: Vec<crate::attachments::FileSelection>) -> Self {
+        self.files = files;
+        self
+    }
+
     /// Enable or disable memory (default: enabled).
     pub fn with_memory_enabled(mut self, enabled: bool) -> Self {
         self.memory_enabled = enabled;
@@ -101,6 +109,7 @@ impl RequestBuilder {
     pub fn build(self) -> AgentRunRequest {
         AgentRunRequest {
             input: self.input,
+            files: self.files,
             selected_provider_id: self.selected_provider_id,
             selected_model: self.selected_model,
             force_single_agent: self.force_single_agent,

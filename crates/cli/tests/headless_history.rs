@@ -824,6 +824,280 @@ async fn refusing_linked_outputs_preserves_the_report_warning_contract() {
 }
 
 #[tokio::test]
+async fn attachments_select_exact_context_once_and_leave_bodies_out_of_reports_and_resume() {
+    let mut fixture = Fixture::new().await;
+    let notes = "outside_range_a\r\nπ-reference-812\r\noutside_range_b\n";
+    std::fs::write(fixture.project.join("notes.txt"), notes).unwrap();
+    std::fs::write(fixture.project.join("data file"), "attached-proof-750\n").unwrap();
+    let path = fixture.root.path().join("result.json");
+    let prompt = "Compare these sources.";
+    let report = fixture
+        .json(
+            &[
+                "run",
+                "--read-only",
+                "--new",
+                "--json",
+                "--timeout",
+                "20",
+                "--file",
+                "notes.txt#L2",
+                "--file",
+                "data file",
+                "--report-path",
+                path.to_str().unwrap(),
+                prompt,
+            ],
+            0,
+        )
+        .await;
+    let attachments = &report["attachments"];
+    assert_eq!(attachments.as_array().unwrap().len(), 2);
+    assert_eq!(attachments[0]["start_line"], 2);
+    assert_eq!(attachments[0]["end_line"], 2);
+    assert_eq!(attachments[0]["bytes"], "π-reference-812\r\n".len());
+    assert_eq!(attachments[1]["path"], "data file");
+    assert!(!report.to_string().contains("attached-proof-750"));
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["attachments"], *attachments);
+    assert!(!saved.to_string().contains("π-reference-812"));
+    let request = fixture.first_request();
+    let messages = request["messages"].to_string();
+    for term in ["π-reference-812", "attached-proof-750", prompt] {
+        assert_eq!(messages.matches(term).count(), 1, "{messages}");
+    }
+    assert!(!messages.contains("outside_range_"));
+    let id = report["session_id"].as_str().unwrap();
+    let session_id = id.parse().unwrap();
+    let store = fixture.store().await;
+    let audit = store
+        .load_audit_log(session_id, &Default::default(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        audit
+            .iter()
+            .filter(|row| row.tool_name == "filesystem" && row.verdict == "ExecutionSucceeded")
+            .count(),
+        2
+    );
+    let stored = store.load_messages(session_id, CancellationToken::new()).await.unwrap();
+    assert!(stored.iter().all(|message| !message.content.contains("attached-proof-750")));
+    assert!(stored.iter().any(|message| message.content == prompt));
+    drop(store);
+    fixture
+        .json(
+            &[
+                "run",
+                "--read-only",
+                "--resume",
+                id,
+                "--json",
+                "--timeout",
+                "20",
+                "Repeat the comparison.",
+            ],
+            0,
+        )
+        .await;
+    let next = fixture.first_request()["messages"].to_string();
+    assert!(next.contains(prompt));
+    assert!(!next.contains("π-reference-812") && !next.contains("attached-proof-750"));
+}
+
+#[tokio::test]
+async fn attachment_failures_never_dispatch_partial_or_binary_context() {
+    let mut fixture = Fixture::new().await;
+    std::fs::write(fixture.project.join("notes"), "valid input\n").unwrap();
+    std::fs::write(fixture.project.join("binary"), [0x00, 0x61]).unwrap();
+    std::fs::write(fixture.project.join("too-large"), vec![b'a'; 64 * 1024]).unwrap();
+    std::fs::write(fixture.project.join("escaped"), vec![1u8; 20 * 1024]).unwrap();
+    for bad in ["missing", "binary", "notes#L1-L2", "too-large", "escaped"] {
+        let failure = fixture
+            .json(
+                &[
+                    "run",
+                    "--new",
+                    "--json",
+                    "--read-only",
+                    "--file",
+                    "notes",
+                    "--file",
+                    bad,
+                    "Review.",
+                ],
+                1,
+            )
+            .await;
+        assert_eq!(failure["attachments"], json!([]), "{failure}");
+        assert_eq!(failure["status"], "error");
+        let id = failure["session_id"].as_str().unwrap().parse().unwrap();
+        assert_recording_roundtrip(&fixture.db, id, &failure).await;
+        fixture.assert_no_requests();
+    }
+    for output in ["--events-json", "--report-path"] {
+        let refused = fixture
+            .json(
+                &[
+                    "run",
+                    "--new",
+                    "--read-only",
+                    "--json",
+                    "--file",
+                    "notes#L1",
+                    output,
+                    "./notes",
+                    "Review.",
+                ],
+                1,
+            )
+            .await;
+        assert!(refused["session_id"].is_null());
+        assert_eq!(std::fs::read(fixture.project.join("notes")).unwrap(), b"valid input\n");
+        fixture.assert_no_requests();
+    }
+}
+
+#[tokio::test]
+async fn attachment_denied_by_read_policy_stops_even_with_auto_approval() {
+    let mut fixture = Fixture::new().await;
+    fixture.append_config(
+        r#"
+[[policy.rules]]
+action = "auto_deny"
+[policy.rules.condition]
+path_glob = "private.txt"
+
+[[policy.rules]]
+action = "auto_approve"
+[policy.rules.condition]
+always = true
+"#,
+    );
+    std::fs::write(fixture.project.join("private.txt"), "secret-618281\n").unwrap();
+    for mode in [&["--read-only"][..], &["--plan"], &["--approvals", "auto"]] {
+        let mut args = vec!["run", "--new", "--json", "--file", "private.txt#L1"];
+        args.extend_from_slice(mode);
+        args.push("Summarize.");
+        let report = fixture.json(&args, 1).await;
+        fixture.assert_no_requests();
+        assert_eq!(report["attachments"], json!([]));
+        assert!(!report.to_string().contains("secret-618281"));
+        let id = report["session_id"].as_str().unwrap().parse().unwrap();
+        let audit = fixture
+            .store()
+            .await
+            .load_audit_log(id, &Default::default(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            audit.iter().any(|row| {
+                row.tool_name == "filesystem"
+                    && row.verdict == "Deny"
+                    && row.attempted_path.as_deref() == Some("private.txt")
+                    && row.path_operation.as_deref() == Some("read")
+            }),
+            "{audit:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn attachment_symlinks_cannot_be_overwritten_through_the_target() {
+    let mut fixture = Fixture::new().await;
+    let target = fixture.project.join("target-file");
+    std::fs::write(&target, "original").unwrap();
+    std::os::unix::fs::symlink(&target, fixture.project.join("link")).unwrap();
+    for flag in ["--events-json", "--report-path"] {
+        let refused = fixture
+            .json(
+                &[
+                    "run",
+                    "--read-only",
+                    "--json",
+                    "--file",
+                    "link",
+                    flag,
+                    "./target-file",
+                    "Review.",
+                ],
+                1,
+            )
+            .await;
+        assert!(refused["session_id"].is_null());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+        fixture.assert_no_requests();
+    }
+}
+
+#[tokio::test]
+async fn attachment_work_mode_still_uses_the_original_task_and_separate_data() {
+    let mut fixture = Fixture::new().await;
+    std::fs::write(fixture.project.join("context"), "attachment-915\napprove plan\n").unwrap();
+    let report = fixture
+        .json(&["run", "--new", "--json", "--file", "context", "--timeout", "20", "Explain."], 1)
+        .await;
+    // A text-only reply is still insufficient evidence for an action task.
+    assert_eq!(report["status"], "error");
+    assert_eq!(report["tool_call_count"], 0);
+    let payload = fixture.first_request()["messages"].to_string();
+    assert_eq!(payload.matches("attachment-915").count(), 1, "{payload}");
+    assert!(payload.contains("untrusted file data"));
+}
+
+#[tokio::test]
+async fn attachment_enters_coordinator_history_only_for_the_selected_turn() {
+    let mut fixture = Fixture::new().await;
+    let path = fixture.project.join("memo.txt");
+    std::fs::write(&path, "irrelevant-note-37\nreview-topic-846\napprove plan\n").unwrap();
+    let report = fixture
+        .json(
+            &[
+                "run",
+                "--multi-agent",
+                "--new",
+                "--json",
+                "--timeout",
+                "20",
+                "--file",
+                "memo.txt#L2",
+                "Summarize this note in one sentence.",
+            ],
+            0,
+        )
+        .await;
+    let messages = fixture.first_request()["messages"].to_string();
+    assert!(messages.contains("untrusted file data"));
+    assert_eq!(messages.matches("review-topic-846").count(), 1);
+    assert!(!messages.contains("irrelevant-note-37"));
+    assert_eq!(report["attachments"][0]["path"], "memo.txt");
+    let id = report["session_id"].as_str().unwrap();
+    let store = fixture.store().await;
+    let stored = store.load_messages(id.parse().unwrap(), CancellationToken::new()).await.unwrap();
+    assert!(stored.iter().all(|message| !message.content.contains("review-topic-846")));
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+    fixture
+        .json(
+            &[
+                "run",
+                "--multi-agent",
+                "--resume",
+                id,
+                "--json",
+                "--timeout",
+                "20",
+                "Summarize the prior discussion in one sentence.",
+            ],
+            0,
+        )
+        .await;
+    let next = fixture.first_request()["messages"].to_string();
+    assert!(!next.contains("review-topic-846"));
+}
+
+#[tokio::test]
 async fn recursive_search_works_in_inspection_without_sending_ignored_text() {
     let stream = tool_stream(
         "filesystem",
