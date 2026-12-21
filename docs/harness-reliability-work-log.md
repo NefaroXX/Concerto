@@ -4769,3 +4769,20 @@ six correctly blocked controls, including the supervised failure reason.
 After the correction, all 14 offline cases, 2,019 active orchestrator
 library tests, five worker-process integration tests and workspace Clippy
 passed locally. One orchestrator library test was ignored.
+
+### H78 migration-aware cached builds
+
+The full workspace build reused an older sessions library. All six positive
+team cases produced the right edit and passed Cargo tests, but none delivered
+the peer note. Inspecting the fixture database showed that `agent_mail`
+was absent. The focused inbox test had embedded a separate copy of the SQL
+files and missed the discrepancy.
+
+- Track the migration directories in Cargo for sessions, memory and the
+  orchestrator test and benchmark fixtures. The inbox regression now creates
+  its database through the production session store.
+- Using the same build cache, all 14 CLI cases passed and the database showed
+  version 46 and the delivered note. The file-backed inbox test also passed.
+- An isolated Cargo fixture confirmed that adding a session migration
+  rebuilt sessions and orchestrator, adding a memory migration rebuilt
+  memory, and unchanged rebuilds compiled no libraries.

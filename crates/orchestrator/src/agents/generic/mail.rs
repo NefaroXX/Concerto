@@ -233,12 +233,12 @@ mod tests {
     async fn collaboration_inbox_is_durable_isolated_bounded_and_idempotent(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
-        let options = sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(directory.path().join("mail.db"))
-            .create_if_missing(true)
-            .foreign_keys(true);
+        // Use the same embedded schema as the CLI. Embedding a second copy
+        // here can mask a stale sessions build missing the inbox migration.
+        let path = directory.path().join("mail.db");
+        concerto_sessions::SqliteSessionStore::connect_path(&path).await?.close().await;
+        let options = sqlx::sqlite::SqliteConnectOptions::new().filename(path).foreign_keys(true);
         let pool = sqlx::SqlitePool::connect_with(options.clone()).await?;
-        sqlx::migrate!("../sessions/migrations").run(&pool).await?;
         sqlx::query("INSERT INTO sessions(id,created_at,project_dir,provider,model) VALUES('s',0,'.','mock','mock')").execute(&pool).await?;
         let peers = vec!["author".into(), "review".into(), "docs".into()];
         let review = Mailbox {
