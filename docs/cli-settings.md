@@ -71,6 +71,7 @@ Coordinator is runtime-owned; its supplementary prompt is
 
 ```sh
 concerto providers list
+concerto providers list --json
 concerto providers add work openai https://api.openai.com/v1
 concerto credentials set providers/work/api_key --prompt
 concerto credentials status providers/work/api_key
@@ -195,13 +196,14 @@ an external orchestrator can branch on
 (`crates/cli/src/dispatch/run.rs`). `PROMPT` is one shell-quoted argument
 (several words are joined), `-`, or omitted — the last two read piped stdin;
 a terminal with no prompt exits 1. Options are `-p/--project DIR`,
-`--new` or `--resume ID|active`, `-m/--multi-agent`, `-f/--fast` (skip memory retrieval), `--json`,
+`--new` or `--resume ID|active`, `--provider ID`, `--model MODEL`,
+`-m/--multi-agent`, `-f/--fast` (skip memory retrieval), `--json`,
 `--approvals deny|auto`, `--timeout SECS`, `--run-id LABEL`,
 `--events-json PATH`, and `--report-path FILE`; they must follow `run`.
 
 `--json` prints exactly one compact object on stdout with the keys `mode`
 (`single`/`multi`), `status`, `session_id`, `run_id`, `provider_error_class`,
-`final_message`, `files_modified`, `tool_call_count`, `tokens_in`,
+`provider_metrics`, `recording`, `final_message`, `files_modified`, `tool_call_count`, `tokens_in`,
 `tokens_out`, `cost_usd`; diagnostics go to stderr. `run_id` echoes the
 `--run-id` label (`null` when not supplied). `provider_error_class` is a
 machine-readable class code for provider-family terminal failures (e.g.
@@ -274,6 +276,45 @@ database as the TUI, so they can be inspected afterwards with
 `concerto sessions show SESSION_ID`, `concerto sessions events SESSION_ID`,
 `concerto audit SESSION_ID --json`, and
 `concerto sessions runtime SESSION_ID --json`.
+
+## One-turn provider and model selection
+
+```sh
+concerto providers list --json
+concerto run --provider work --model gpt-4o --json "Fix the failing parser test"
+concerto run --model gpt-4o --multi-agent "Explain the parser changes"
+```
+
+Replace `work` and `gpt-4o` with values from the local listing. Each entry in
+`providers` includes an ID, provider type, primary model and a `models` array.
+The list includes configured, cached and built-in model names. It makes no
+network requests and excludes API keys, keyring names and endpoint URLs.
+`default` contains the resolved provider ID and model, or is null with a
+`default_error` explaining why no configured route resolved. The listing
+does not test credentials or remote model availability.
+
+| Options | Destination for this turn |
+| --- | --- |
+| Both | Require the named provider to offer the requested model. |
+| `--provider ID` | Use its primary model. If unset, require that it offers the global default. |
+| `--model MODEL` | Select the first configured provider offering the model. |
+| Neither | Resolve the global default or, if unset, the first provider's primary model. |
+
+Unknown selections stop before the prompt is sent. Configure a custom
+model as a primary or extra model, or refresh discovery. A selection
+applies to the current turn, including when resuming an older conversation.
+It leaves configuration and the session's original model label unchanged.
+For a key-only environment setup, omit both flags. Plugins use their manifest
+model. The coordinator requires a provider in `model_settings`.
+
+In multi-agent runs these options choose the coordinator and the default
+for unassigned specialists. Separate specialist assignments and the
+configured fallback ladder can use other endpoints. The result and report
+include `provider_metrics`, the runtime's usage records with provider,
+model, agent ID, tokens, cost and latency. A single-agent loop reports
+one aggregate across its requests. The array length is not a request
+count. The array is empty when the runtime returns no records. A null
+agent ID denotes the root.
 
 ## Session selection
 

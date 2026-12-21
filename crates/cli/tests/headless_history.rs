@@ -180,11 +180,27 @@ max_attempts = 1
         camino::Utf8Path::from_path(&self.project).unwrap()
     }
 
+    fn config_path(&self) -> std::path::PathBuf {
+        self.root.path().join("config/concerto/config.toml")
+    }
+
+    // Serve a second route on a distinct listener. A matching model name
+    // alone cannot prove that a private prompt went to the chosen endpoint.
+    fn add_route(&self, destination: &Self) {
+        let config = std::fs::read_to_string(destination.config_path()).unwrap();
+        let (_, tail) = config.split_once("[[model_settings.providers]]").unwrap();
+        let (provider, _) = tail.split_once("[memory]").unwrap();
+        let provider = provider.replace("history-local", "studio").replace("gpt-4o", "studio-chat");
+        self.append_config(&format!(
+            "\n[[model_settings.providers]]{provider}extra_models = [\"studio-extra\", \"gpt-4o\"]\n"
+        ));
+    }
+
     fn append_config(&self, text: &str) {
         use std::io::Write;
         std::fs::OpenOptions::new()
             .append(true)
-            .open(self.root.path().join("config/concerto/config.toml"))
+            .open(self.config_path())
             .unwrap()
             .write_all(text.as_bytes())
             .unwrap();
@@ -306,8 +322,7 @@ fn history_summary(messages: &[Value]) -> String {
         .join("\n")
 }
 
-#[tokio::test]
-async fn native_verification_requires_complete_output_after_a_real_single_agent_write() {
+fn bluebird_stream() -> String {
     let args = json!({"operation":"write","path":"bluebird.txt","content":"Status reviewed."});
     let call = json!({
         "index":0, "id":"call_bluebird", "type":"function",
@@ -318,9 +333,13 @@ async fn native_verification_requires_complete_output_after_a_real_single_agent_
         "choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],
         "usage":{"prompt_tokens":10,"completion_tokens":3}
     });
-    let script = format!("data: {event}\n\ndata: {end}\n\ndata: [DONE]\n\n");
+    format!("data: {event}\n\ndata: {end}\n\ndata: [DONE]\n\n")
+}
+
+#[tokio::test]
+async fn native_verification_requires_complete_output_after_a_real_single_agent_write() {
     for (limit, exit, status) in [(1024, 0, "done"), (4, 4, "blocked")] {
-        let mut fixture = Fixture::scripted(Some(script.clone())).await;
+        let mut fixture = Fixture::scripted(Some(bluebird_stream())).await;
         fixture.append_config(&format!("\n[shell_security]\nmax_output_bytes = {limit}\n"));
         std::fs::write(
             fixture.project.join("Makefile"),
@@ -379,6 +398,165 @@ async fn native_verification_requires_complete_output_after_a_real_single_agent_
             history_summary(messages)
         );
     }
+}
+
+#[tokio::test]
+async fn single_agent_uses_the_chosen_model_for_the_full_tool_loop() {
+    let mut fixture = Fixture::new().await;
+    let mut destination = Fixture::scripted(Some(bluebird_stream())).await;
+    fixture.add_route(&destination);
+    std::fs::write(
+        fixture.project.join("Makefile"),
+        "test:\n\t@grep -Fxq 'Status reviewed.' bluebird.txt\n",
+    )
+    .unwrap();
+    let result = fixture
+        .json(
+            &[
+                "run",
+                "--new",
+                "--provider",
+                "studio",
+                "--model",
+                "studio-extra",
+                "--json",
+                "--approvals",
+                "auto",
+                "--timeout",
+                "30",
+                "Create bluebird.txt containing 'Status reviewed.'",
+            ],
+            0,
+        )
+        .await;
+    assert_eq!(result["status"], "done");
+    assert_eq!(result["files_modified"], json!(["bluebird.txt"]));
+    let mut requests = 0_u64;
+    while let Ok(request) = destination.requests.try_recv() {
+        assert_eq!(request["model"], "studio-extra");
+        requests += 1;
+    }
+    assert!(requests >= 2);
+    let metrics = result["provider_metrics"].as_array().unwrap();
+    // A single loop settles one aggregate. Every scripted completion
+    // reports 10 input tokens and 3 output tokens, including tool calls.
+    assert_eq!(metrics.len(), 1);
+    assert_eq!(metrics[0]["model"], "studio-extra");
+    assert_eq!(metrics[0]["tokens_in"], 10 * requests);
+    assert_eq!(metrics[0]["tokens_out"], 3 * requests);
+    assert_eq!(result["tokens_in"], 10 * requests);
+    assert_eq!(result["tokens_out"], 3 * requests);
+    let store = fixture.store().await;
+    let id = result["session_id"].as_str().unwrap().parse().unwrap();
+    let session = store.load_session(id, CancellationToken::new()).await.unwrap().unwrap();
+    assert_eq!(session.model, "studio-extra");
+    assert_eq!(session.total_tokens_in, 10 * requests);
+    assert_eq!(session.total_tokens_out, 3 * requests);
+    let messages = store.load_messages(id, CancellationToken::new()).await.unwrap();
+    let assistant = messages
+        .iter()
+        .filter(|m| m.role == concerto_core::types::Role::Assistant)
+        .collect::<Vec<_>>();
+    assert_eq!(assistant.len() as u64, requests);
+    assert!(assistant.iter().all(|m| m.tokens_in == Some(10) && m.tokens_out == Some(3)));
+    fixture.assert_no_requests();
+}
+
+#[tokio::test]
+async fn chosen_model_reaches_only_the_selected_endpoint_and_does_not_persist_as_default() {
+    let mut fixture = Fixture::new().await;
+    let mut destination = Fixture::new().await;
+    fixture.add_route(&destination);
+    // A stale coordinator roster entry must not build an alternate connector.
+    fixture.append_config(concat!(
+        "\n[[model_settings.agent_assignments]]\n",
+        "agent_role = \"coordinator\"\n",
+        "provider_config_id = \"history-local\"\n",
+        "model_override = \"stale\"\n",
+    ));
+    let config = std::fs::read(fixture.config_path()).unwrap();
+    let providers = fixture.json(&["providers", "list", "--json"], 0).await;
+    assert_eq!(providers["default"]["provider_id"], "history-local");
+    assert_eq!(providers["providers"][1]["id"], "studio");
+    assert!(providers["providers"][1]["models"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("studio-extra")));
+    let text = providers.to_string();
+    for private in ["keyring", "127.0.0.1", "history-fixture-", "concerto-loopback-test-only"] {
+        assert!(!text.contains(private), "unexpected private field in provider list");
+    }
+
+    for (flags, expected) in [
+        (vec!["--provider", "studio"], "studio-chat"),
+        (vec!["--model", "studio-extra"], "studio-extra"),
+        (vec!["--provider", "studio", "--model", "gpt-4o"], "gpt-4o"),
+    ] {
+        let mut args = vec!["run", "--new", "--multi-agent", "--json", "--timeout", "20"];
+        args.extend(flags);
+        args.push("Summarize the prior discussion in one sentence.");
+        let report = fixture.json(&args, 0).await;
+        assert_eq!(destination.first_request()["model"], expected);
+        fixture.assert_no_requests();
+        let metrics = report["provider_metrics"].as_array().unwrap();
+        assert!(!metrics.is_empty(), "{report}");
+        assert!(metrics.iter().all(|metric| metric["model"] == expected), "{report}");
+        let id = report["session_id"].as_str().unwrap().parse().unwrap();
+        let session = fixture
+            .store()
+            .await
+            .load_session(id, CancellationToken::new())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.model, expected);
+    }
+    let _ = fixture.json(&["run", "--new", "--multi-agent", "--json", "Summarize."], 0).await;
+    assert_eq!(fixture.first_request()["model"], "gpt-4o");
+    destination.assert_no_requests();
+    assert_eq!(std::fs::read(fixture.config_path()).unwrap(), config);
+}
+
+#[tokio::test]
+async fn invalid_model_selection_never_sends_a_prompt_or_creates_a_session() {
+    let mut fixture = Fixture::new().await;
+    let mut destination = Fixture::new().await;
+    fixture.add_route(&destination);
+    for (flags, expected) in [
+        (vec!["--provider", "missing"], "missing"),
+        (vec!["--model", "missing-model"], "missing-model"),
+        (vec!["--provider", "history-local", "--model", "studio-extra"], "studio-extra"),
+    ] {
+        for multi in [false, true] {
+            let mut args = vec!["run", "--json", "--timeout", "5"];
+            args.extend_from_slice(&flags);
+            if multi {
+                args.push("--multi-agent");
+            }
+            args.push("Private project prompt.");
+            let report = fixture.json(&args, 1).await;
+            assert!(report["session_id"].is_null(), "{report}");
+            assert!(report["final_message"].as_str().unwrap().contains(expected), "{report}");
+            fixture.assert_no_requests();
+            destination.assert_no_requests();
+        }
+    }
+    let sessions = fixture.json(&["sessions", "list", "--json"], 0).await;
+    assert_eq!(sessions["sessions"], json!([]));
+    assert_eq!(sessions["active_session_id"], Value::Null);
+}
+
+#[tokio::test]
+async fn unoffered_global_default_stops_before_single_agent_inference() {
+    let mut fixture = Fixture::new().await;
+    let path = fixture.config_path();
+    let config = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(path, config.replacen("gpt-4o", "missing-model", 1)).unwrap();
+    let report = fixture.json(&["run", "--json", "--timeout", "15", "Explain."], 1).await;
+    fixture.assert_no_requests();
+    assert!(report["final_message"].as_str().unwrap().contains("missing-model"), "{report}");
+    let sessions = fixture.json(&["sessions", "list", "--json"], 0).await;
+    assert_eq!(sessions["sessions"], json!([]));
 }
 
 #[tokio::test]
