@@ -20,7 +20,7 @@ tasks. They supply no evidence about relative quality or speed.
 | Workflow | What a user must be able to verify | Evidence so far |
 | --- | --- | --- |
 | Start and continue | Start independently, select a prior conversation by ID, recover typed history exactly once, reject the wrong project and leave unrelated sessions alone. | H40, H43, H44 and H45 |
-| Choose a model | Select a configured provider and model for one run, see what actually ran, reject an invalid selection before sending any prompt. | H47. Two loopback listeners verify destination, model, accounting and rejection of invalid choices. |
+| Choose a model | Select a configured provider and model for one run, see what actually ran, reject an invalid selection before sending any prompt. | H47, H57. Two loopback listeners verify routing and accounting. An offline checkout probe covers project overrides, revision review, stale approvals and revocation. |
 | Use automation | Pipe input, bound runtime, stop a run, consume progress and get an unambiguous terminal result including spend and affected files. | H01, H05, H12, H50, H51, R4–R6. Real CLI probes cover accepted and denied edits, interrupts, private exports and colliding paths. |
 | Supply context | Attach chosen source ranges, apply trusted local instructions in scope, understand omissions and stay within a bounded context. | H08, H09, H40. Check nested workspaces and sensitive paths. |
 | Inspect and plan | Explore a codebase and review a change with an enforceable read-only boundary. Make any later writes separately reviewable. | H48. Check single-request answers, plans, command and write refusals, checkpoint preservation and bounded retries in headless work. |

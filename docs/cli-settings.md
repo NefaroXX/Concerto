@@ -41,6 +41,50 @@ arrays to add/remove/reorder records, or use the lifecycle commands below.
 to effective values; writes default to global; `--project-scope` writes only
 the selected project's `.concerto.toml`. Inspection/dry runs redact env values.
 
+## Project settings and trust
+
+A checkout can supply a `.concerto.toml`. That file could route your source
+and conversation to another provider or configure a process to run. Review
+it in a local editor before using the project, including API destinations,
+credential references, paths, command arguments and spending limits.
+
+```sh
+concerto --project ./checkout workspace trust status --json
+# Read ./checkout/.concerto.toml and check the reported revision again.
+concerto --project ./checkout workspace trust approve REVISION
+concerto --project ./checkout workspace trust revoke
+```
+
+Replace `REVISION` with the reviewed BLAKE3 digest from `status`. Only
+approve settings you understand. Status returns the canonical directory,
+revision, approval and the names of guarded sections. It omits setting
+values. With no project file the revision is null. A file with an empty
+`guarded_keys` list needs no approval. The file must be a regular UTF-8
+document of at most 2 MiB. Links and special files are refused.
+
+- Most project settings require approval. These include providers, agents,
+  policies, plugins, MCP servers, skills, instruction loading, telemetry,
+  relationships and higher limits. A change to any byte, including a
+  comment, changes the revision. Review a changed file before retrying.
+- Ordinary display and conversation context preferences, disabling memory,
+  setting a positive spend cap within your limit and lowering concurrency
+  can apply automatically. The project cannot grant itself trust or set
+  your shell profile or shell security. Orchestration, custom agents and
+  model pins remain global.
+- Grants live in your user configuration. A grant is specific to one
+  directory and revision. Restoring those exact bytes there restores a
+  matching grant until you revoke or replace it. Revoke also works after
+  the project file is removed or damaged. Changing settings during a turn
+  can block follow-ups. Stop active work separately when revoking.
+- You can use `config show --global` and `workspace trust status` before
+  approval. Editing guarded project settings with `--project-scope` does
+  not approve them. In a script, stop if a revision is unapproved. Never
+  pipe an unchecked revision directly into the approval command.
+
+Approval covers the configuration document. Referenced programs, remote
+providers and file contents can change independently. Keep normal tool
+approvals, credential boundaries and operating-system protections in place.
+
 ## Agents and advisory blueprints
 
 ```sh

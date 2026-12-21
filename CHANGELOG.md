@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Require explicit approval of a project's `.concerto.toml` before it
+  can select providers, enable extensions, raise spending limits or
+  change tool permissions. Inspect a checkout with
+  `concerto workspace trust status`. Changes to approved project settings
+  require a new review. Failed switches preserve the active session.
 - Require Wasmtime 36.0.25 on the existing 36 LTS line and serde_json 1.0.157
   to include the December 2026 security fixes. Retain the minimal
   Cranelift/async feature set and disabled memory64 configuration. Replace

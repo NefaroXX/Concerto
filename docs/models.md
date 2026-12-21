@@ -42,8 +42,10 @@ may be copied to the other.
 
 The global file is the platform Concerto configuration file (normally
 `~/.config/concerto/config.toml` on Linux). A project-root `.concerto.toml` can
-override project-specific settings. `CONCERTO_*` environment configuration is
-also supported and is the only recognized environment prefix.
+select providers only after [approval of that settings revision](cli-settings.md#project-settings-and-trust).
+An unapproved change blocks provider selection. Recheck API destinations
+and keyring references before approving an update. `CONCERTO_*` is the
+only recognized environment prefix.
 
 ## Provider list and default
 

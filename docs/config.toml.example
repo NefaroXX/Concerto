@@ -7,6 +7,9 @@
 #   ~/.config/concerto/config.toml        (Linux)
 # Project override:
 #   <project>/.concerto.toml
+# Run `concerto workspace trust status` to inspect which project sections
+# require approval. Review the file before using `workspace trust approve`.
+# Never copy a user profile or a project approval table into a repository.
 #
 # API keys are not stored here. `keyring_key` names an entry in the operating-
 # system credential store. Set credentials through Concerto Settings.
