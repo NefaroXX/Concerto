@@ -376,7 +376,7 @@ impl ConversationTurn {
                 }
             };
             session_id = Some(id);
-            services.session_manager = Some(manager.clone());
+            services.session_manager = Some(manager);
             services.conversation_inbox = Some(self.inbox.clone());
             let mut input = self.input;
             let mut checkpoint = self.checkpoint_json;
@@ -384,14 +384,12 @@ impl ConversationTurn {
             // loop. A graph batch or a finishing run can yield at a later
             // boundary; continue those messages here using the same session.
             for continuation in 0..=MAX_PENDING_MESSAGES {
-                let history = manager
-                    .load_recent_messages(id, self.cancel.clone())
-                    .await
-                    .map_err(|error| OrchestratorError::AgentLoopError(error.to_string()))?;
+                // The shared runner validates project ownership before it
+                // loads and compacts the durable history for this exact ID.
                 let request =
                     RequestBuilder::new(input, options.project_dir.clone(), self.cancel.clone())
                         .with_provider_model(options.provider_id.clone(), options.model.clone())
-                        .with_session(id, history)
+                        .with_session(id, Vec::new())
                         .with_single_agent(false)
                         .with_memory_enabled(memory_enabled(
                             options.fast,

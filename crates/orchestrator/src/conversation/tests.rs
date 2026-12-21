@@ -34,6 +34,54 @@ fn completion(turn: &ConversationTurn, session_id: Ulid) -> ConversationCompleti
 }
 
 #[tokio::test]
+async fn interactive_turn_rejects_a_foreign_session_before_loading_history() {
+    use crate::harness_service::DenyApprovalSink;
+    use crate::services::ServicesBuilder;
+    use concerto_sessions::SqliteSessionStore;
+
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let db = root.path().join("test.db");
+    let store = Arc::new(SqliteSessionStore::connect_path(&db).await.unwrap());
+    let dir = camino::Utf8Path::from_path(root.path()).unwrap();
+    let token = CancellationToken::new();
+    let foreign = store.create_session(dir, "test", "model", token.clone()).await.unwrap();
+    // Broken history makes the order observable. A read before validation
+    // would report a serialization failure instead of a project mismatch.
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&db);
+    let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+    sqlx::query(
+        "INSERT INTO messages (id, session_id, sequence_num, role, content, tool_calls)
+         VALUES (?, ?, 1, 'assistant', 'unrelated', 'invalid json')",
+    )
+    .bind(Ulid::new().to_string())
+    .bind(foreign.id.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    assert!(store.load_messages(foreign.id, token).await.is_err());
+    let services =
+        ServicesBuilder::new(EventBus::new(32), Default::default(), Arc::new(DenyApprovalSink))
+            .with_session_manager(Arc::new(ProjectSessionManager::from_store(store)))
+            .build();
+    let mut controller = ConversationController::default();
+    controller.select_session(Some(foreign.id));
+    let turn = start(&mut controller, "Continue");
+    let options = ConversationOptions {
+        project_dir: project.clone(),
+        provider_id: None,
+        model: None,
+        fast: true,
+    };
+    let completion = turn.execute(options, services).await;
+    let failure = completion.result.unwrap_err();
+    assert!(failure.dev_details.contains("different project"), "{failure:?}");
+    assert!(!project.join(".git").exists());
+}
+
+#[tokio::test]
 async fn conversation_accepts_followups_without_starting_another_run() {
     let mut controller = ConversationController::default();
     let turn = start(&mut controller, "Fix the bug");

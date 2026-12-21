@@ -14,6 +14,28 @@ use concerto_core::types::{Message, ProviderMetrics};
 use concerto_sessions::{Session, SessionError, SessionStore, SessionSummary, SqliteSessionStore};
 use concerto_tools::git_init::{ensure_git_repo, GitInitOutcome};
 
+/// How a run chooses its conversation. Only the default may implicitly
+/// create and activate a conversation on an empty project.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SessionSelection {
+    #[default]
+    ProjectDefault,
+    /// Start a persistent conversation without changing the active mapping.
+    New,
+    /// Require an existing active conversation.
+    Active,
+    /// Continue one specific conversation without changing the active mapping.
+    Resume(Ulid),
+}
+
+/// Pin the selected conversation before context assembly. Defer creating a
+/// new one until provider resolution succeeds and we know its model.
+#[derive(Debug)]
+pub(crate) enum SessionStart {
+    Existing(Session),
+    Create { project_dir: Utf8PathBuf, activate: bool },
+}
+
 /// A resolved active session for a project.
 #[derive(Debug, Clone)]
 pub struct ActiveProjectSession {
@@ -76,10 +98,65 @@ impl ProjectSessionManager {
         model: &str,
         cancel: CancellationToken,
     ) -> Result<ActiveProjectSession, SessionError> {
-        // Ensure a brand-new project directory is a git repository before the
-        // agent starts writing files (opt-out via `[tool_settings] git_auto_init`,
-        // default on). Never fails session setup: git absence or a failed
-        // `git init` is logged and ignored — repos stay the user's domain.
+        let start =
+            self.prepare(project_dir, SessionSelection::ProjectDefault, cancel.clone()).await?;
+        let session = self.start(start, provider, model, cancel).await?;
+        Ok(session.into())
+    }
+
+    pub(crate) async fn prepare(
+        &self,
+        project_dir: &Utf8Path,
+        selection: SessionSelection,
+        cancel: CancellationToken,
+    ) -> Result<SessionStart, SessionError> {
+        if cancel.is_cancelled() {
+            return Err(SessionError::Database("session selection cancelled".into()));
+        }
+        let candidate = match selection {
+            SessionSelection::Resume(id) => Some(id),
+            SessionSelection::New => None,
+            SessionSelection::ProjectDefault | SessionSelection::Active => {
+                self.store.get_active_session_for_project(project_dir, cancel.clone()).await?
+            }
+        };
+        if let Some(id) = candidate {
+            let session = self
+                .store
+                .load_session(id, cancel)
+                .await?
+                .ok_or_else(|| SessionError::NotFound(id.to_string()))?;
+            if !session.belongs_to(project_dir) {
+                return Err(SessionError::Validation(format!(
+                    "session {id} belongs to a different project"
+                )));
+            }
+            return Ok(SessionStart::Existing(session));
+        }
+        if selection == SessionSelection::Active {
+            return Err(SessionError::NotFound("no active session for this project".into()));
+        }
+        Ok(SessionStart::Create {
+            project_dir: project_dir.to_owned(),
+            activate: selection == SessionSelection::ProjectDefault,
+        })
+    }
+
+    pub(crate) async fn start(
+        &self,
+        start: SessionStart,
+        provider: &str,
+        model: &str,
+        cancel: CancellationToken,
+    ) -> Result<Session, SessionError> {
+        if cancel.is_cancelled() {
+            return Err(SessionError::Database("session start cancelled".into()));
+        }
+        let project_dir = match &start {
+            SessionStart::Existing(session) => &session.project_dir,
+            SessionStart::Create { project_dir, .. } => project_dir,
+        };
+        // Git initialization is best effort and must follow project validation.
         match ensure_git_repo(project_dir, self.config.git_auto_init) {
             GitInitOutcome::Initialized => {
                 tracing::info!(%project_dir, "initialized git repository for project");
@@ -93,21 +170,21 @@ impl ProjectSessionManager {
             GitInitOutcome::Disabled | GitInitOutcome::AlreadyInRepo => {}
         }
 
-        if let Some(id) =
-            self.store.get_active_session_for_project(project_dir, cancel.clone()).await?
-        {
-            if let Some(session) = self.store.load_session(id, cancel.clone()).await? {
-                return Ok(ActiveProjectSession {
-                    session_id: session.id,
-                    project_dir: session.project_dir,
-                    provider: session.provider,
-                    model: session.model,
-                });
+        match start {
+            SessionStart::Existing(session) => Ok(session),
+            SessionStart::Create { project_dir, activate } => {
+                let session = self
+                    .store
+                    .create_session(&project_dir, provider, model, cancel.clone())
+                    .await?;
+                if activate {
+                    self.store
+                        .set_active_session_for_project(&project_dir, session.id, cancel)
+                        .await?;
+                }
+                Ok(session)
             }
         }
-
-        // No active mapping, or the mapped session is gone — create a fresh one.
-        self.create_new_session(project_dir, provider, model, cancel).await
     }
 
     /// Always create a new session and make it the active one for the project.
@@ -118,15 +195,8 @@ impl ProjectSessionManager {
         model: &str,
         cancel: CancellationToken,
     ) -> Result<ActiveProjectSession, SessionError> {
-        let session =
-            self.store.create_session(project_dir, provider, model, cancel.clone()).await?;
-        self.store.set_active_session_for_project(project_dir, session.id, cancel).await?;
-        Ok(ActiveProjectSession {
-            session_id: session.id,
-            project_dir: session.project_dir,
-            provider: session.provider,
-            model: session.model,
-        })
+        let start = SessionStart::Create { project_dir: project_dir.to_owned(), activate: true };
+        self.start(start, provider, model, cancel).await.map(Into::into)
     }
 
     /// Load a session by id.
@@ -201,6 +271,17 @@ impl ProjectSessionManager {
     }
 }
 
+impl From<Session> for ActiveProjectSession {
+    fn from(session: Session) -> Self {
+        Self {
+            session_id: session.id,
+            project_dir: session.project_dir,
+            provider: session.provider,
+            model: session.model,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,6 +336,53 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(active.session_id, c.session_id);
+    }
+
+    #[tokio::test]
+    async fn active_mapping_switch_cannot_redirect_a_prepared_turn() {
+        let mgr = in_memory_manager().await;
+        let project = unique_project_dir();
+        let token = CancellationToken::new();
+        let first = mgr.create_new_session(&project, "a", "model", token.clone()).await.unwrap();
+        let pinned =
+            mgr.prepare(&project, SessionSelection::ProjectDefault, token.clone()).await.unwrap();
+        let second = mgr.create_new_session(&project, "b", "model", token.clone()).await.unwrap();
+        let started = mgr.start(pinned, "a", "model", token.clone()).await.unwrap();
+        assert_eq!(started.id, first.session_id);
+        assert_eq!(
+            mgr.store.get_active_session_for_project(&project, token).await.unwrap(),
+            Some(second.session_id)
+        );
+    }
+
+    #[tokio::test]
+    async fn strict_selection_never_creates_or_redirects_a_session() {
+        let mgr = in_memory_manager().await;
+        let project = unique_project_dir();
+        let other = unique_project_dir();
+        let token = CancellationToken::new();
+        let foreign = mgr.create_new_session(&other, "a", "model", token.clone()).await.unwrap();
+        for selection in [
+            SessionSelection::Active,
+            SessionSelection::Resume(Ulid::new()),
+            SessionSelection::Resume(foreign.session_id),
+        ] {
+            assert!(mgr.prepare(&project, selection, token.clone()).await.is_err());
+        }
+        assert!(mgr.list_project_sessions(&project, 10, token.clone()).await.unwrap().is_empty());
+        let new = mgr.prepare(&project, SessionSelection::New, token.clone()).await.unwrap();
+        let detached = mgr.start(new, "a", "model", token.clone()).await.unwrap();
+        assert!(mgr
+            .store
+            .get_active_session_for_project(&project, token.clone())
+            .await
+            .unwrap()
+            .is_none());
+        let selected = mgr
+            .prepare(&project, SessionSelection::Resume(detached.id), token.clone())
+            .await
+            .unwrap();
+        assert_eq!(mgr.start(selected, "b", "model", token).await.unwrap().id, detached.id);
     }
 
     #[tokio::test]

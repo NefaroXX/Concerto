@@ -16,7 +16,7 @@ use crate::plan_approval::{
     rehydrate_durable_binding, ApprovedPlanContext, PlanBinding, PlanLedger,
 };
 use crate::registry::AgentRegistry;
-use crate::session_manager::{ProjectSessionManager, SessionManagerConfig};
+use crate::session_manager::{ProjectSessionManager, SessionStart};
 use crate::{AgentRelationship, CollaborationRule};
 
 use concerto_config::AppConfig;
@@ -1440,101 +1440,42 @@ pub(crate) async fn setup_policy_and_audit(
     Ok((executor, spend_tracker, policy, gate_pool))
 }
 
-/// Create or resolve a session, start the event recorder, and refresh context.
-///
-/// Returns the resolved session ID, an optional session store reference, an
-/// `EventRecorderGuard`, and a `TranscriptRecorderGuard` (ADR-36) that must be
-/// stopped when the run completes.
-#[allow(clippy::too_many_arguments)]
+/// Materialize the selection pinned before tooling startup. The caller owns
+/// both recorders until the run settles.
 async fn create_session_and_recorder(
     services: &SharedServices,
-    project_dir: &std::path::Path,
+    start: SessionStart,
     provider_name: &str,
     model: &str,
-    session_id: Option<Ulid>,
-    bus: &EventBus,
-    conversation_history: &mut Vec<Message>,
     cancel: CancellationToken,
 ) -> Result<
-    (Ulid, Option<Arc<dyn SessionStore>>, EventRecorderGuard, TranscriptRecorderGuard),
+    (
+        concerto_sessions::Session,
+        Arc<dyn SessionStore>,
+        EventRecorderGuard,
+        TranscriptRecorderGuard,
+    ),
     OrchestratorError,
 > {
-    let session_manager = match &services.session_manager {
-        Some(manager) => manager.clone(),
-        None => {
-            let config = SessionManagerConfig {
-                git_auto_init: services
-                    .config
-                    .tool_settings
-                    .as_ref()
-                    .map(|settings| settings.git_auto_init)
-                    .unwrap_or(true),
-            };
-            Arc::new(ProjectSessionManager::connect_with_config(config).await.map_err(|error| {
-                OrchestratorError::AgentLoopError(format!("session store unavailable: {error}"))
-            })?)
-        }
-    };
-    let session_store = Some(session_manager.store());
-    let resolved_session_id = match session_id {
-        Some(id) => {
-            if session_manager
-                .load_session(id, cancel.clone())
-                .await
-                .map_err(|error| {
-                    OrchestratorError::AgentLoopError(format!("session lookup failed: {error}"))
-                })?
-                .is_none()
-            {
-                return Err(OrchestratorError::AgentLoopError(format!(
-                    "session {id} does not exist"
-                )));
-            }
-            id
-        }
-        None => {
-            let project =
-                camino::Utf8PathBuf::from_path_buf(project_dir.to_path_buf()).map_err(|path| {
-                    OrchestratorError::AgentLoopError(format!(
-                        "project path is not valid UTF-8: {}",
-                        path.display()
-                    ))
-                })?;
-            session_manager
-                .get_or_create_active_session(&project, provider_name, model, cancel.clone())
-                .await
-                .map_err(|error| {
-                    OrchestratorError::AgentLoopError(format!("session creation failed: {error}"))
-                })?
-                .session_id
-        }
-    };
-    match crate::context_engine::ContextEngine::from_config(services.config.context.as_ref())
-        .assemble(
-            session_manager.store(),
-            resolved_session_id,
-            conversation_history,
-            cancel.clone(),
-            Some(bus),
-        )
-        .await
-    {
-        Ok(history) => *conversation_history = history,
-        Err(error) => tracing::warn!(
-            %error,
-            %resolved_session_id,
-            "failed to refresh durable context checkpoints"
-        ),
-    }
-    let event_recorder = start_event_recorder(bus, session_manager.store(), resolved_session_id);
+    let session_manager = services
+        .session_manager
+        .as_ref()
+        .ok_or_else(|| OrchestratorError::AgentLoopError("session manager unavailable".into()))?;
+    let session =
+        session_manager.start(start, provider_name, model, cancel).await.map_err(|error| {
+            OrchestratorError::AgentLoopError(format!("session start failed: {error}"))
+        })?;
+    let bus = &services.bus;
+    let session_store = session_manager.store();
+    let event_recorder = start_event_recorder(bus, session_store.clone(), session.id);
     // ADR-58 P2+P3 (F8): the review/validate gate labels for transcript
     // activity entries come from the resolved blueprint's stage definitions.
     // The default `standard` blueprint produces the generic
     // "Review"/"Validate" gate labels (never role ids).
     let gate_labels = gate_labels_for_resolved(services.config.resolved_blueprint.as_deref());
     let transcript_recorder =
-        start_transcript_recorder(bus, session_manager.store(), resolved_session_id, gate_labels);
-    Ok((resolved_session_id, session_store, event_recorder, transcript_recorder))
+        start_transcript_recorder(bus, session_store.clone(), session.id, gate_labels);
+    Ok((session, session_store, event_recorder, transcript_recorder))
 }
 
 /// ADR-82 slice 6 + single-agent parity: the run's environment-manifest
@@ -2554,9 +2495,10 @@ async fn resolve_run_memory(
 ///
 /// For multi-agent runs the function delegates to `run_multi_agent` after the
 /// shared setup phases are complete.
-pub async fn run_shared_agent(
+pub(crate) async fn run_shared_agent(
     mut req: AgentRunRequest,
     services: SharedServices,
+    start: SessionStart,
 ) -> Result<AgentOutput, OrchestratorError> {
     // W2d: P1-P3b (registry + audit sink, plugin/MCP tool loading, and
     // provider/model resolution) in one ordered call. The returned stack feeds
@@ -2621,18 +2563,17 @@ pub async fn run_shared_agent(
     }
 
     // 6. Session creation and event recording
-    let (session_id, session_store, event_recorder, transcript_recorder) =
+    let (session, session_store, event_recorder, transcript_recorder) =
         create_session_and_recorder(
             &services,
-            &req.project_dir,
+            start,
             provider.provider_name(),
             &model,
-            req.session_id,
-            &services.bus,
-            &mut req.conversation_history,
             req.cancel_token.clone(),
         )
         .await?;
+    let session_id = session.id;
+    let session_store = Some(session_store);
 
     if let Some(context) = plugin_context {
         if let Ok(mut context) = context.write() {
@@ -2655,16 +2596,9 @@ pub async fn run_shared_agent(
     // the approval sink. Grants remain per-run and non-durable (ADR-55 §5).
     let plan_objective_hash = blake3::hash(req.input.as_bytes()).to_hex().to_string();
 
-    // Carry forward previous session spend so the cap looks at cumulative
-    // cost.
+    // The same validated session supplies both history and cumulative spend.
     let session_manager = services.session_manager.clone();
-    if let Some(ref session_manager) = session_manager {
-        if let Ok(Some(session)) =
-            session_manager.load_session(session_id, req.cancel_token.clone()).await
-        {
-            spend_tracker.record(session.total_cost_usd);
-        }
-    }
+    spend_tracker.record(session.total_cost_usd);
 
     // ADR-55 §4 (plan→Execute auto-Apply): a stored plan binding for
     // THIS exact objective executes the persisted plan outright — hash-verified,
