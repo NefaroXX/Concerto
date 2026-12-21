@@ -98,6 +98,27 @@ pub enum ConfigError {
     InvalidValue(String),
 }
 
+/// A provider closed a turn without authorizing use of its output.
+/// Keep the wire value out of diagnostics. Compatible endpoints may send
+/// arbitrary text where a documented stop code belongs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum IncompleteReason {
+    #[error("The provider reached its output limit. Try a smaller task or more response budget.")]
+    OutputLimit,
+    #[error("The provider filtered or refused this response.")]
+    Filtered,
+    #[error("The provider paused this turn before completion.")]
+    Paused,
+    #[error("The provider could not complete a valid tool call.")]
+    InvalidToolCall,
+    #[error("The provider reported a failure before completing its response.")]
+    Failed,
+    #[error("The provider returned a malformed response.")]
+    Malformed,
+    #[error("The provider returned an unrecognized completion reason.")]
+    Unknown,
+}
+
 /// LLM provider communication and execution errors.
 ///
 /// These errors occur when interacting with LLM providers (OpenAI, Anthropic, etc.).
@@ -219,6 +240,14 @@ pub enum ProviderError {
     #[error("serialization error: {0}")]
     Serialization(String),
 
+    /// Explicitly incomplete responses must not be retried or executed.
+    /// Usage may arrive in a separate event after the stop reason.
+    #[error("{reason}")]
+    IncompleteResponse {
+        reason: IncompleteReason,
+        usage: Option<Box<crate::types::CompletionUsage>>,
+    },
+
     /// Invalid or unexpected response from the provider.
     ///
     /// The provider returned a response that doesn't match the expected format.
@@ -315,6 +344,20 @@ pub enum ProviderError {
 }
 
 impl ProviderError {
+    pub fn incomplete_response(
+        reason: IncompleteReason,
+        usage: Option<crate::types::CompletionUsage>,
+    ) -> Self {
+        Self::IncompleteResponse { reason, usage: usage.map(Box::new) }
+    }
+
+    pub fn reported_usage(&self) -> Option<crate::types::CompletionUsage> {
+        match self {
+            Self::IncompleteResponse { usage, .. } => usage.as_deref().copied(),
+            _ => None,
+        }
+    }
+
     /// Classify a provider error as transient (retryable) or permanent.
     ///
     /// Transient errors (rate limits, network failures, timeouts, 5xx, and
@@ -335,7 +378,7 @@ impl ProviderError {
             // Generic catch-all — assume transient to avoid false fatal
             ProviderError::Other(_) => true,
             // Serialization errors are typically code bugs, not transient
-            ProviderError::Serialization(_) => false,
+            ProviderError::Serialization(_) | ProviderError::IncompleteResponse { .. } => false,
             // RetryExhausted is already a terminal retry signal
             ProviderError::RetryExhausted { .. } => false,
             // A capability refusal is a permanent wire-path fact — retrying

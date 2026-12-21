@@ -72,6 +72,12 @@ impl AttemptRecorder {
         }
     }
 
+    pub(crate) fn observe_error(&mut self, error: &concerto_core::error::ProviderError) {
+        if let Some(usage) = error.reported_usage() {
+            self.record.usage = Some(usage);
+        }
+    }
+
     pub(crate) fn finish(
         &mut self,
         status: &str,

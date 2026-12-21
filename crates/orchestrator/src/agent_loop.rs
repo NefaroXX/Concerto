@@ -1808,7 +1808,7 @@ impl AgentLoop {
             },
         );
         let started = std::time::Instant::now();
-        match crate::prompts::complete_provider_request(
+        let result = crate::prompts::complete_provider_request(
             &self.provider,
             request,
             &self.retry_policy,
@@ -1817,12 +1817,12 @@ impl AgentLoop {
             task_id,
             cancel,
         )
-        .await
-        {
-            Ok(turn) => {
-                self.record_completed_usage(request, &turn, started.elapsed(), session_id, task_id);
-                Ok(turn)
-            }
+        .await;
+        if let Some((input, output)) = crate::provider_budget::terminal_tokens(request, &result) {
+            self.record_completed_usage(input, output, started.elapsed(), session_id, task_id);
+        }
+        match result {
+            Ok(turn) => Ok(turn),
             Err(OrchestratorError::Provider(ProviderError::CapabilityRefused {
                 provider,
                 model,
@@ -1852,27 +1852,16 @@ impl AgentLoop {
         }
     }
 
-    /// Account at the completed request boundary, including repair attempts
-    /// that precede a later error. Each persisted assistant keeps its own usage.
+    /// Account for paid requests before handling the outcome. A truncated
+    /// response carries metrics without entering executable history.
     fn record_completed_usage(
         &mut self,
-        request: &CompletionRequest,
-        turn: &CompletedTurn,
+        tokens_in: u64,
+        tokens_out: u64,
         latency: std::time::Duration,
         session_id: Ulid,
         task_id: TaskId,
     ) {
-        let call_bytes = serde_json::to_vec(&turn.tool_calls).map_or(0, |value| value.len() as u64);
-        let estimated_output = (turn.text.len() as u64).saturating_add(call_bytes).div_ceil(4);
-        let tokens_in =
-            turn.usage.as_ref().and_then(|usage| usage.prompt_tokens).unwrap_or_else(|| {
-                concerto_providers::context_guard::estimate_request_tokens(request)
-            });
-        let tokens_out = turn
-            .usage
-            .as_ref()
-            .and_then(|usage| usage.completion_tokens)
-            .unwrap_or(estimated_output);
         self.usage_tokens_in = self.usage_tokens_in.saturating_add(tokens_in);
         self.usage_tokens_out = self.usage_tokens_out.saturating_add(tokens_out);
         let cost = self.provider.approximate_cost(tokens_in, tokens_out);

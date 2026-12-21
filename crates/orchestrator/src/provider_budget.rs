@@ -8,6 +8,26 @@ use concerto_core::types::CompletionRequest;
 use concerto_core::OrchestratorError;
 use concerto_providers::context_guard::estimate_request_tokens;
 
+/// Successful and explicitly incomplete turns can both carry usage.
+/// Only successful turns retain content for the output fallback. Provider
+/// errors without any terminal report are never billed as completions.
+pub(crate) fn terminal_tokens(
+    request: &CompletionRequest,
+    result: &Result<crate::prompts::CompletedTurn, OrchestratorError>,
+) -> Option<(u64, u64)> {
+    let (usage, estimated_out) = match result {
+        Ok(turn) => {
+            let calls = serde_json::to_vec(&turn.tool_calls).map_or(0, |v| v.len() as u64);
+            let output = (turn.text.len() as u64).saturating_add(calls).div_ceil(4);
+            (turn.usage.unwrap_or_default(), output)
+        }
+        Err(OrchestratorError::Provider(error)) => (error.reported_usage()?, 0),
+        Err(_) => return None,
+    };
+    let input = usage.prompt_tokens.unwrap_or_else(|| estimate_request_tokens(request));
+    Some((input, usage.completion_tokens.unwrap_or(estimated_out)))
+}
+
 fn blocked(reason: String) -> OrchestratorError {
     OrchestratorError::SpendLimit { reason }
 }

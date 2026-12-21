@@ -54,20 +54,19 @@
 //! so a name merely *containing* `muse` (`some-muse-model`, `amuse-v2`) never
 //! routes to Responses.
 
-use async_stream::stream;
 use async_trait::async_trait;
-use concerto_core::error::{describe_error_chain, ProviderError};
+use concerto_core::error::{describe_error_chain, IncompleteReason, ProviderError};
 use concerto_core::traits::{CompletionStream, LlmProvider};
-use concerto_core::types::{CompletionChunk, CompletionRequest, ModelInfo, TokenBudget, ToolCall};
+use concerto_core::types::{
+    CompletionChunk, CompletionRequest, CompletionUsage, ModelInfo, TokenBudget, ToolCall,
+};
 use concerto_core::CancellationToken;
 use concerto_core::SecretString;
-use futures::stream::StreamExt;
 use reqwest::header::CONTENT_TYPE;
 use std::collections::{HashMap, VecDeque};
 
 use crate::adapters::{AnthropicChatDialect, Dialect, ReasoningEcho};
 use crate::openai::OpenAiProvider;
-use crate::sse::BufferedSseParser;
 use crate::sse_state::AnthropicStreamState;
 
 /// Default OpenCode **Zen** relay base URL — the `opencode` provider's target.
@@ -877,50 +876,11 @@ impl OpenCodeZenProvider {
             } => result,
         }?;
 
-        let state = ResponsesStreamState::new();
-        let cancel = cancel.clone();
-
-        let s = stream! {
-            let mut state = state;
-            let mut byte_stream = response.bytes_stream();
-            while let Some(chunk) = byte_stream.next().await {
-                if cancel.is_cancelled() {
-                    yield Err(ProviderError::Cancelled);
-                    break;
-                }
-                let items = match chunk {
-                    Ok(bytes) => {
-                        let events = state.parser.push_bytes(&bytes);
-                        for event in events {
-                            state.handle_event(event);
-                        }
-                        let mut items = Vec::new();
-                        while let Some(item) = state.pending.pop_front() {
-                            items.push(item);
-                        }
-                        items
-                    }
-                    // Stream-retry: a transport fault
-                    // mid-stream is retriable (tools execute only
-                    // post-assembly — re-issue is side-effect-free within
-                    // the bounded attempt budget); framing/parse failures
-                    // inside a healthy stream stay fatal.
-                    Err(e) => vec![Err(ProviderError::StreamTransport(format!(
-                        "connection dropped mid-stream: {}",
-                        describe_error_chain(&e)
-                    )))]
-                };
-                for item in items {
-                    yield item;
-                }
-            }
-            while let Some(item) = state.pending.pop_front() {
-                yield item;
-            }
-        }
-        .boxed();
-
-        Ok(s)
+        let mut state = ResponsesStreamState::new();
+        Ok(crate::sse_state::decode_sse(response.bytes_stream(), cancel, move |event| {
+            state.handle_event(event);
+            std::mem::take(&mut state.pending)
+        }))
     }
 
     /// Stream a completion using the Anthropic Messages API dialect.
@@ -999,52 +959,8 @@ impl OpenCodeZenProvider {
         }?;
 
         let mut state = AnthropicStreamState::new();
-        if tool_adapted {
-            state.tool_adapted = true;
-        }
-        let cancel = cancel.clone();
-
-        let s = stream! {
-            let mut state = state;
-            let mut byte_stream = response.bytes_stream();
-            while let Some(chunk) = byte_stream.next().await {
-                if cancel.is_cancelled() {
-                    yield Err(ProviderError::Cancelled);
-                    break;
-                }
-                let items = match chunk {
-                    Ok(bytes) => {
-                        let events = state.parser.push_bytes(&bytes);
-                        for event in events {
-                            state.handle_event(event);
-                        }
-                        let mut items = Vec::new();
-                        while let Some(item) = state.pending.pop_front() {
-                            items.push(item);
-                        }
-                        items
-                    }
-                    // Stream-retry: a transport fault
-                    // mid-stream is retriable (tools execute only
-                    // post-assembly — re-issue is side-effect-free within
-                    // the bounded attempt budget); framing/parse failures
-                    // inside a healthy stream stay fatal.
-                    Err(e) => vec![Err(ProviderError::StreamTransport(format!(
-                        "connection dropped mid-stream: {}",
-                        describe_error_chain(&e)
-                    )))]
-                };
-                for item in items {
-                    yield item;
-                }
-            }
-            while let Some(item) = state.pending.pop_front() {
-                yield item;
-            }
-        }
-        .boxed();
-
-        Ok(s)
+        state.tool_adapted = tool_adapted;
+        Ok(state.into_stream(response, cancel))
     }
 }
 
@@ -1119,235 +1035,228 @@ impl LlmProvider for OpenCodeZenProvider {
     }
 }
 
-/// One in-flight function-call item in a Responses SSE stream.
-///
-/// Accumulates the metadata from `response.output_item.added`/`.done` and the
-/// argument fragments from `response.function_call_arguments.delta`, then
-/// produces exactly one [`ToolCall`] chunk.
-#[derive(Default, Clone)]
+/// An item-level completion never authorizes a tool call. Keep its complete
+/// arguments until the response-level verdict and usage are available.
+#[derive(Default)]
 struct ResponsesToolAccum {
+    order: usize,
     name: String,
     call_id: String,
     arguments: String,
-    /// Whether a `ToolCall` chunk was already emitted for this item, so the
-    /// two event shapes (`output_item.done` AND
-    /// `function_call_arguments.done`) cannot double-emit the same call.
-    emitted: bool,
+    complete: bool,
 }
 
-/// Responses-dialect SSE state.
-///
-/// Handles text streaming (`response.output_text.delta`), function-call
-/// items (`response.output_item.added`/`.done`) and their streamed arguments
-/// (`response.function_call_arguments.delta`/`.done`), and the terminal
-/// `response.completed`/`response.done`. Text-only streams see no tool events
-/// and behave byte-identically to before.
+impl ResponsesToolAccum {
+    fn into_chunk(self, key: String) -> Result<CompletionChunk, IncompleteReason> {
+        if !self.complete || self.name.trim().is_empty() {
+            return Err(IncompleteReason::InvalidToolCall);
+        }
+        let parsed = crate::tool_args::parse_tool_arguments(&self.arguments)
+            .map_err(|_| IncompleteReason::InvalidToolCall)?;
+        let value = match parsed {
+            crate::tool_args::ToolArgumentParse::Value(value) => value,
+            crate::tool_args::ToolArgumentParse::Empty => serde_json::Value::Null,
+        };
+        Ok(CompletionChunk {
+            tool_call: Some(ToolCall {
+                id: if self.call_id.is_empty() { key } else { self.call_id },
+                name: self.name,
+                arguments: crate::protocol::ensure_arguments_object(value),
+                ..Default::default()
+            }),
+            ..CompletionChunk::keepalive()
+        })
+    }
+}
+
+#[derive(Default)]
 struct ResponsesStreamState {
-    parser: BufferedSseParser,
     pending: VecDeque<Result<CompletionChunk, ProviderError>>,
-    /// In-flight function-call items, keyed by the item id (falling back to
-    /// the stream's `output_index` or `item_id` when an id is absent).
     tool_acc: HashMap<String, ResponsesToolAccum>,
-    /// Set when a completed function-call item carried unrepairable
-    /// arguments. The typed error is deferred to the terminal event so the
-    /// stream fails loudly instead of emitting a tool call with empty
-    /// arguments (which the executor would run as `{}`).
-    tool_parse_error: Option<ProviderError>,
+    refused: bool,
+    terminal: bool,
+}
+
+fn response_usage(response: &serde_json::Value) -> Option<CompletionUsage> {
+    let usage = &response["usage"];
+    let prompt_tokens = usage["input_tokens"].as_u64();
+    let cache_read_tokens = usage["input_tokens_details"]["cached_tokens"].as_u64();
+    let normalized = CompletionUsage {
+        prompt_tokens,
+        completion_tokens: usage["output_tokens"].as_u64(),
+        cache_read_tokens,
+        uncached_prompt_tokens: prompt_tokens
+            .zip(cache_read_tokens)
+            .and_then(|(total, cached)| total.checked_sub(cached)),
+        reasoning_tokens: usage["output_tokens_details"]["reasoning_tokens"].as_u64(),
+        ..CompletionUsage::default()
+    };
+    normalized.has_measurements().then_some(normalized)
 }
 
 impl ResponsesStreamState {
     fn new() -> Self {
-        Self {
-            parser: BufferedSseParser::new(),
-            pending: VecDeque::new(),
-            tool_acc: HashMap::new(),
-            tool_parse_error: None,
-        }
-    }
-
-    /// A stable per-item key: the item id when present, else the event's
-    /// `item_id`, else the `output_index` (the three identifiers OpenAI
-    /// Responses events use to correlate a call with its argument deltas).
-    fn item_key(data: &serde_json::Value, item: Option<&serde_json::Value>) -> String {
-        if let Some(id) = item.and_then(|item| item["id"].as_str()).filter(|id| !id.is_empty()) {
-            return id.to_string();
-        }
-        if let Some(id) = data["item_id"].as_str().filter(|id| !id.is_empty()) {
-            return id.to_string();
-        }
-        if let Some(index) = data["output_index"].as_i64() {
-            return format!("index:{index}");
-        }
-        "function_call".to_string()
+        Self::default()
     }
 
     fn handle_event(&mut self, event: crate::sse::SseEvent) {
-        if event.keepalive {
-            self.pending.push_back(Ok(CompletionChunk {
-                gemini_replay: None,
-                reasoning: None,
-                delta: String::new(),
-                tool_call: None,
-                is_final: false,
-                usage: None,
-            }));
+        if self.terminal {
             return;
         }
-
-        let Some(data) = event.data else { return };
-        let Ok(data) = serde_json::from_str::<serde_json::Value>(&data) else { return };
-        match event.event.as_deref().unwrap_or("") {
+        if event.keepalive {
+            self.pending.push_back(Ok(CompletionChunk::keepalive()));
+            return;
+        }
+        let Some(payload) = event.data else { return };
+        if payload.trim().is_empty() || payload == "[DONE]" {
+            // A transport sentinel cannot certify a Responses completion.
+            return;
+        }
+        let data = match serde_json::from_str::<serde_json::Value>(&payload) {
+            Ok(data) if data.is_object() => data,
+            _ => return self.fail(IncompleteReason::Malformed, None),
+        };
+        let kind = data["type"].as_str().or(event.event.as_deref()).unwrap_or_default();
+        match kind {
             "response.output_text.delta" => {
-                if let Some(delta) = data.get("delta").and_then(serde_json::Value::as_str) {
+                if let Some(text) = data["delta"].as_str() {
                     self.pending.push_back(Ok(CompletionChunk {
-                        gemini_replay: None,
-                        reasoning: None,
-                        delta: delta.to_owned(),
-                        tool_call: None,
-                        is_final: false,
-                        usage: None,
+                        delta: text.to_owned(),
+                        ..CompletionChunk::keepalive()
                     }));
                 }
             }
-            "response.output_item.added" => self.capture_item(&data, false),
-            "response.output_item.done" => self.capture_item(&data, true),
-            "response.function_call_arguments.delta" => self.append_arguments_delta(&data),
-            "response.function_call_arguments.done" => self.finish_arguments(&data),
-            "response.completed" | "response.done" => self.finish(),
+            "response.refusal.delta" | "response.refusal.done" => self.refused = true,
+            "response.output_item.added" | "response.output_item.done" => {
+                self.capture_item(
+                    &data["item"],
+                    data["output_index"].as_u64(),
+                    kind.ends_with(".done"),
+                );
+            }
+            "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
+                let key = Self::item_key(data["item_id"].as_str(), data["output_index"].as_u64());
+                let entry = self.entry(key);
+                if let Some(name) = data["name"].as_str().filter(|name| !name.is_empty()) {
+                    entry.name = name.into();
+                }
+                if kind.ends_with(".done") {
+                    if let Some(complete) = data["arguments"].as_str() {
+                        entry.arguments = complete.to_owned();
+                    }
+                    entry.complete = true;
+                } else if !entry.complete {
+                    if let Some(delta) = data["delta"].as_str() {
+                        entry.arguments.push_str(delta);
+                    }
+                }
+            }
+            "response.completed"
+            | "response.done"
+            | "response.failed"
+            | "response.incomplete"
+            | "response.cancelled"
+            | "error" => self.finish(kind, &data["response"]),
             _ => {}
         }
     }
 
-    /// Capture a `function_call` item from `response.output_item.added` or
-    /// `.done`. On `.done` the full arguments are authoritative, so the
-    /// accumulated fragments are replaced before emitting.
-    fn capture_item(&mut self, data: &serde_json::Value, done: bool) {
-        let item = &data["item"];
-        if item["type"].as_str() != Some("function_call") {
+    fn item_key(id: Option<&str>, index: Option<u64>) -> String {
+        id.filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("index:{}", index.unwrap_or(0)))
+    }
+
+    fn entry(&mut self, key: String) -> &mut ResponsesToolAccum {
+        let order = self.tool_acc.len();
+        self.tool_acc
+            .entry(key)
+            .or_insert_with(|| ResponsesToolAccum { order, ..Default::default() })
+    }
+
+    fn capture_item(&mut self, item: &serde_json::Value, index: Option<u64>, done: bool) {
+        if item["type"] != "function_call" {
+            self.refused |= item["content"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|part| part["type"] == "refusal"));
             return;
         }
-        let key = Self::item_key(data, Some(item));
-        let entry = self.tool_acc.entry(key.clone()).or_default();
+        let key = Self::item_key(item["id"].as_str(), index);
+        let entry = self.entry(key);
         if let Some(name) = item["name"].as_str().filter(|name| !name.is_empty()) {
-            entry.name = name.to_string();
+            entry.name = name.into();
         }
         if let Some(call_id) = item["call_id"].as_str().filter(|id| !id.is_empty()) {
-            entry.call_id = call_id.to_string();
+            entry.call_id = call_id.into();
         }
         if let Some(arguments) = item["arguments"].as_str() {
             if done || entry.arguments.is_empty() {
-                entry.arguments = arguments.to_string();
+                entry.arguments = arguments.to_owned();
             }
         }
         if done {
-            self.emit_tool_call(&key);
+            entry.complete = item["status"].is_null() || item["status"] == "completed";
         }
     }
 
-    /// Append a `response.function_call_arguments.delta` fragment.
-    fn append_arguments_delta(&mut self, data: &serde_json::Value) {
-        let key = Self::item_key(data, None);
-        let entry = self.tool_acc.entry(key).or_default();
-        if let Some(delta) = data["delta"].as_str() {
-            entry.arguments.push_str(delta);
-        }
+    fn fail(&mut self, reason: IncompleteReason, usage: Option<CompletionUsage>) {
+        self.terminal = true;
+        self.tool_acc.clear();
+        self.pending.push_back(Err(ProviderError::incomplete_response(reason, usage)));
     }
 
-    /// Handle `response.function_call_arguments.done`: its `arguments` field
-    /// is the complete JSON, so it replaces the accumulated fragments, then
-    /// the call is emitted. This is also the emit point for providers that
-    /// send argument deltas without an `output_item.done`.
-    fn finish_arguments(&mut self, data: &serde_json::Value) {
-        let key = Self::item_key(data, None);
-        let entry = self.tool_acc.entry(key.clone()).or_default();
-        if let Some(arguments) = data["arguments"].as_str() {
-            entry.arguments = arguments.to_string();
+    fn finish(&mut self, kind: &str, response: &serde_json::Value) {
+        let usage = response_usage(response);
+        if (!response["status"].is_null() && !response["status"].is_string())
+            || (!response["output"].is_null() && !response["output"].is_array())
+            || (!response["incomplete_details"].is_null()
+                && !response["incomplete_details"]["reason"].is_string())
+        {
+            return self.fail(IncompleteReason::Malformed, usage);
         }
-        if let Some(name) = data["name"].as_str().filter(|name| !name.is_empty()) {
-            entry.name = name.to_string();
+        let status = response["status"].as_str();
+        let incomplete = response["incomplete_details"]["reason"].as_str();
+        if kind == "response.incomplete" || status == Some("incomplete") || incomplete.is_some() {
+            let reason = match incomplete {
+                Some("max_output_tokens") => IncompleteReason::OutputLimit,
+                Some("content_filter") => IncompleteReason::Filtered,
+                Some("steered") => IncompleteReason::Paused,
+                _ => IncompleteReason::Unknown,
+            };
+            return self.fail(reason, usage);
         }
-        self.emit_tool_call(&key);
-    }
-
-    /// Emit exactly one [`ToolCall`] chunk for `key`, if the accumulated
-    /// arguments can be parsed (directly or after repair). Unrepairable
-    /// arguments set [`Self::tool_parse_error`] and are surfaced as a typed
-    /// error on the terminal event — never a silent `Value::Null` tool call.
-    fn emit_tool_call(&mut self, key: &str) {
-        let Some(entry) = self.tool_acc.get(key) else { return };
-        if entry.emitted || entry.name.is_empty() {
-            return;
+        if !matches!(kind, "response.completed" | "response.done")
+            || !matches!(status, Some("completed") | None)
+            || !response["error"].is_null()
+        {
+            return self.fail(IncompleteReason::Failed, usage);
         }
-        let name = entry.name.clone();
-        let id = if entry.call_id.is_empty() { key.to_string() } else { entry.call_id.clone() };
-        let arguments = entry.arguments.clone();
-        let outcome = crate::tool_args::parse_tool_arguments(&arguments);
-        if let Some(entry) = self.tool_acc.get_mut(key) {
-            entry.emitted = true;
-        }
-        match outcome {
-            Ok(crate::tool_args::ToolArgumentParse::Value(value)) => {
-                let arguments = crate::protocol::ensure_arguments_object(value);
-                self.pending.push_back(Ok(CompletionChunk {
-                    gemini_replay: None,
-                    reasoning: None,
-                    delta: String::new(),
-                    tool_call: Some(ToolCall { id, name, arguments, ..Default::default() }),
-                    is_final: false,
-                    usage: None,
-                }));
-            }
-            Ok(crate::tool_args::ToolArgumentParse::Empty) => {
-                // Argument-less tool call: coerce to `{}` as the executor
-                // contract requires (never `Null`).
-                let arguments = crate::protocol::ensure_arguments_object(serde_json::Value::Null);
-                self.pending.push_back(Ok(CompletionChunk {
-                    gemini_replay: None,
-                    reasoning: None,
-                    delta: String::new(),
-                    tool_call: Some(ToolCall { id, name, arguments, ..Default::default() }),
-                    is_final: false,
-                    usage: None,
-                }));
-            }
-            Err(error) => {
-                tracing::warn!(
-                    tool_name = %name,
-                    raw_len = error.raw_len,
-                    parse_error = %error,
-                    "tool args unrepairable; failing the stream loudly"
-                );
-                self.tool_parse_error = Some(ProviderError::InvalidResponse(format!(
-                    "provider returned unparseable tool-call arguments for '{name}': {error}"
-                )));
+        if let Some(items) = response["output"].as_array() {
+            for (index, item) in items.iter().enumerate() {
+                self.capture_item(item, Some(index as u64), true);
             }
         }
-    }
+        if self.refused {
+            return self.fail(IncompleteReason::Filtered, usage);
+        }
 
-    /// Flush any remaining function-call items (a stream that only sent
-    /// `output_item.added`), then emit the terminal chunk — or the deferred
-    /// typed error if an argument object was unrepairable.
-    fn finish(&mut self) {
-        let unemitted: Vec<String> = self
-            .tool_acc
-            .iter()
-            .filter(|(_, entry)| !entry.emitted && !entry.name.is_empty())
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in unemitted {
-            self.emit_tool_call(&key);
+        // Preserve stream order across calls, including parallel items. Validate
+        // the entire batch before exposing any single tool to the consumer.
+        let mut entries: Vec<_> = self.tool_acc.drain().collect();
+        entries.sort_by_key(|(_, entry)| entry.order);
+        let calls = entries
+            .into_iter()
+            .map(|(key, entry)| entry.into_chunk(key))
+            .collect::<Result<Vec<_>, _>>();
+        match calls {
+            Err(reason) => return self.fail(reason, usage),
+            Ok(chunks) => self.pending.extend(chunks.into_iter().map(Ok)),
         }
-        if let Some(error) = self.tool_parse_error.take() {
-            self.pending.push_back(Err(error));
-            return;
-        }
+        self.terminal = true;
         self.pending.push_back(Ok(CompletionChunk {
-            gemini_replay: None,
-            reasoning: None,
-            delta: String::new(),
-            tool_call: None,
             is_final: true,
-            usage: None,
+            usage,
+            ..CompletionChunk::keepalive()
         }));
     }
 }
@@ -1826,6 +1735,11 @@ mod tests {
             "response.function_call_arguments.done",
             r#"{"type":"response.function_call_arguments.done","item_id":"fc_2","arguments":"{\"path\":\"a.txt\",\"content\":\"hi\"}"}"#,
         ));
+        assert!(state.pending.is_empty(), "individual items cannot finish the turn");
+        state.handle_event(responses_event(
+            "response.completed",
+            r#"{"type":"response.completed"}"#,
+        ));
 
         let chunks: Vec<CompletionChunk> = state.pending.drain(..).map(|r| r.unwrap()).collect();
         let call = chunks[0].tool_call.as_ref().unwrap();
@@ -1845,6 +1759,11 @@ mod tests {
             "response.output_item.done",
             r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_3","call_id":"call_3","name":"shell","arguments":"{\"command\":\"cargo te"}}"#,
         ));
+        assert!(state.pending.is_empty(), "individual items cannot finish the turn");
+        state.handle_event(responses_event(
+            "response.completed",
+            r#"{"type":"response.completed"}"#,
+        ));
 
         let chunks: Vec<CompletionChunk> = state.pending.drain(..).map(|r| r.unwrap()).collect();
         let call = chunks[0].tool_call.as_ref().unwrap();
@@ -1852,7 +1771,7 @@ mod tests {
         assert_eq!(call.arguments, serde_json::json!({"command": "cargo te"}));
     }
 
-    /// Unrepairable arguments surface as `ProviderError::InvalidResponse` on
+    /// Unrepairable arguments surface as a typed incomplete response on
     /// the terminal event — never a tool call with silently-empty arguments.
     #[test]
     fn responses_stream_unrepairable_arguments_fail_loudly() {
@@ -1876,7 +1795,13 @@ mod tests {
             "no tool call may be emitted from unparseable arguments: {chunks:?}"
         );
         let error = chunks.last().unwrap().as_ref().expect_err("terminal chunk is an error");
-        assert!(matches!(error, ProviderError::InvalidResponse(_)), "got: {error:?}");
+        assert!(
+            matches!(
+                error,
+                ProviderError::IncompleteResponse { reason: IncompleteReason::InvalidToolCall, .. }
+            ),
+            "got: {error:?}"
+        );
     }
 
     /// The two event shapes describing the same call (`function_call_arguments
@@ -1896,10 +1821,120 @@ mod tests {
             "response.output_item.done",
             r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_5","call_id":"call_5","name":"shell","arguments":"{\"command\":\"ls\"}"}}"#,
         ));
+        assert!(state.pending.is_empty(), "individual items cannot finish the turn");
+        state.handle_event(responses_event(
+            "response.completed",
+            r#"{"type":"response.completed"}"#,
+        ));
 
         let tool_calls: Vec<_> =
             state.pending.iter().flatten().filter(|chunk| chunk.tool_call.is_some()).collect();
         assert_eq!(tool_calls.len(), 1, "the same call must be emitted exactly once");
+    }
+
+    #[test]
+    fn incomplete_response_discards_responses_calls_and_accounts_terminal_usage() {
+        for (kind, status, detail, expected) in [
+            (
+                "response.incomplete",
+                "incomplete",
+                "max_output_tokens",
+                IncompleteReason::OutputLimit,
+            ),
+            ("response.done", "incomplete", "content_filter", IncompleteReason::Filtered),
+            ("response.failed", "failed", "", IncompleteReason::Failed),
+            ("error", "failed", "", IncompleteReason::Failed),
+            ("response.incomplete", "incomplete", "private", IncompleteReason::Unknown),
+        ] {
+            let mut state = ResponsesStreamState::new();
+            state.handle_event(responses_event("response.output_item.done",
+                r#"{"item":{"type":"function_call","id":"fc","call_id":"c","name":"write","arguments":"{}"}}"#));
+            assert!(state.pending.is_empty());
+            let data = serde_json::json!({
+                "type": kind, "response": {
+                    "status": status,
+                    "incomplete_details": if detail.is_empty() { serde_json::Value::Null } else { serde_json::json!({"reason":detail}) },
+                    "usage":{"input_tokens":17, "output_tokens":5,"input_tokens_details":{"cached_tokens":8},
+                             "output_tokens_details":{"reasoning_tokens":2}}
+                }
+            });
+            state.handle_event(responses_event(kind, &data.to_string()));
+            state.handle_event(responses_event("response.completed", "{}"));
+            assert_eq!(state.pending.len(), 1);
+            let error = state.pending[0].as_ref().unwrap_err();
+            assert!(
+                matches!(error, ProviderError::IncompleteResponse { reason, .. } if *reason == expected)
+            );
+            assert!(!error.to_string().contains("private"));
+            let usage = error.reported_usage().unwrap();
+            assert_eq!((usage.prompt_tokens, usage.completion_tokens), (Some(17), Some(5)));
+            assert_eq!(
+                (usage.cache_read_tokens, usage.uncached_prompt_tokens, usage.reasoning_tokens),
+                (Some(8), Some(9), Some(2))
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_responses_terminal_cannot_release_a_completed_item() {
+        for mut wire in [
+            serde_json::json!({"status":true}),
+            serde_json::json!({"output":{}}),
+            serde_json::json!({"incomplete_details":{"reason":false}}),
+        ] {
+            let mut state = ResponsesStreamState::new();
+            state.handle_event(responses_event(
+                "response.output_item.done",
+                r#"{"item":{"type":"function_call","id":"fc","name":"write","arguments":"{}"}}"#,
+            ));
+            wire["usage"] = serde_json::json!({"output_tokens":7});
+            state.finish("response.completed", &wire);
+            assert_eq!(state.pending.len(), 1);
+            let error = state.pending[0].as_ref().unwrap_err();
+            assert!(matches!(
+                error,
+                ProviderError::IncompleteResponse { reason: IncompleteReason::Malformed, .. }
+            ));
+            assert_eq!(error.reported_usage().unwrap().completion_tokens, Some(7));
+        }
+    }
+
+    #[test]
+    fn responses_terminal_validates_the_whole_batch_before_releasing_calls() {
+        for (kind, last, expected) in [
+            ("message", "refusal", Some(IncompleteReason::Filtered)),
+            ("function_call", "broken", Some(IncompleteReason::InvalidToolCall)),
+            ("function_call", "valid", None),
+        ] {
+            let mut state = ResponsesStreamState::new();
+            let first = serde_json::json!({"type":"function_call","id":"z","call_id":"first","name":"read","arguments":"{}"});
+            let second = serde_json::json!({
+                "type":kind,"content":[{"type":last}],"id":"a","call_id":"second","name":"write",
+                "arguments": if last == "broken" { "nonsense" } else { "{}" }
+            });
+            state.handle_event(responses_event(
+                "response.output_item.done",
+                &serde_json::json!({"item":first}).to_string(),
+            ));
+            let event = serde_json::json!({"type":"response.completed","response":{
+                "status":"completed","output":[first, second],"usage":{"input_tokens":0,"output_tokens":8}
+            }});
+            state.handle_event(responses_event("response.completed", &event.to_string()));
+            state.handle_event(responses_event("response.completed", &event.to_string()));
+            if let Some(expected) = expected {
+                assert_eq!(state.pending.len(), 1);
+                assert!(
+                    matches!(state.pending[0], Err(ProviderError::IncompleteResponse {reason, ..}) if reason == expected)
+                );
+            } else {
+                let chunks = state.pending.into_iter().collect::<Result<Vec<_>, _>>().unwrap();
+                assert_eq!(chunks.len(), 3);
+                assert_eq!(chunks[0].tool_call.as_ref().unwrap().id, "first");
+                assert_eq!(chunks[1].tool_call.as_ref().unwrap().id, "second");
+                assert!(chunks[2].is_final);
+                assert_eq!(chunks[2].usage.unwrap().prompt_tokens, Some(0));
+            }
+        }
     }
 
     /// Text-only Responses streaming is unchanged: text deltas pass through

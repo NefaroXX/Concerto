@@ -75,8 +75,9 @@ async fn write_response(
     let (content_type, body) = if stream {
         ("text/event-stream", first_stream.unwrap_or(STREAM_BODY))
     } else {
-        assert!(first_stream.is_none(), "expected a streamed tool request");
-        ("application/json", JSON_BODY)
+        let body = first_stream.unwrap_or(JSON_BODY);
+        assert!(serde_json::from_str::<Value>(body).is_ok(), "expected a JSON response body");
+        ("application/json", body)
     };
     let response = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -1020,6 +1021,104 @@ fn metered_answer() -> String {
         "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":20000,\"completion_tokens\":100}}\n\n",
         "data: [DONE]\n\n"
     ).to_owned()
+}
+
+#[tokio::test]
+async fn incomplete_response_never_executes_paid_tool_calls_or_retries() {
+    for (stop, expected) in [
+        (json!("length"), "PROVIDER_OUTPUT_LIMIT"),
+        (json!("content_filter"), "PROVIDER_RESPONSE_FILTERED"),
+        (json!("internal-stop-marker"), "PROVIDER_INCOMPLETE_RESPONSE"),
+        (json!(false), "PROVIDER_MALFORMED_RESPONSE"),
+    ] {
+        let first_delta = bluebird_stream().lines().next().unwrap().to_owned();
+        let incomplete = json!({"choices":[{"index":0,"delta":{},"finish_reason":stop}]});
+        let usage = json!({"choices":[],"usage":{"prompt_tokens":20_000,"completion_tokens":100}});
+        let stream =
+            format!("{first_delta}\n\ndata: {incomplete}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
+        let mut fixture = Fixture::scripted(Some(stream)).await;
+        let path = fixture.config_path();
+        let config = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(path, config.replace("max_attempts = 1", "max_attempts = 3")).unwrap();
+        let report = fixture
+            .json(&["run", "--new", "--json", "--approvals", "auto", "Create bluebird.txt."], 1)
+            .await;
+        assert_eq!(report["status"], "error");
+        assert_eq!(report["provider_error_class"], expected);
+        assert!(!report.to_string().contains("internal-stop-marker"));
+        assert_eq!(report["files_modified"], json!([]));
+        assert_eq!(report["tool_call_count"], 0);
+        assert!(!fixture.project.join("bluebird.txt").exists());
+        assert_eq!(report["tokens_in"], 20_000);
+        assert_eq!(report["tokens_out"], 100);
+        let id = report["session_id"].as_str().unwrap().parse().unwrap();
+        let store = fixture.store().await;
+        let session = store.load_session(id, CancellationToken::new()).await.unwrap().unwrap();
+        assert!((session.total_cost_usd - 0.051).abs() < 1e-10);
+        let messages = store.load_messages(id, CancellationToken::new()).await.unwrap();
+        assert!(!serde_json::to_string(&messages).unwrap().contains("call_bluebird"));
+        fixture.requests.try_recv().unwrap();
+        fixture.assert_no_requests();
+        drop(store);
+        if expected == "PROVIDER_OUTPUT_LIMIT" {
+            let resumed = fixture
+                .json(
+                    &[
+                        "run",
+                        "--resume",
+                        &id.to_string(),
+                        "--read-only",
+                        "--json",
+                        "What is still pending?",
+                    ],
+                    0,
+                )
+                .await;
+            assert_eq!(resumed["session_id"], report["session_id"]);
+            assert_eq!(resumed["tool_call_count"], 0);
+            let sent = fixture.first_request()["messages"].to_string();
+            assert!(sent.contains("Create bluebird.txt."), "{sent}");
+            assert!(!sent.contains("call_bluebird"));
+            assert!(!fixture.project.join("bluebird.txt").exists());
+        }
+    }
+}
+
+#[tokio::test]
+async fn incomplete_response_suppresses_partial_text_in_inspection() {
+    let answer = metered_answer().replace("\"stop\"", "\"length\"");
+    let mut fixture = Fixture::scripted(Some(answer)).await;
+    let report = fixture.json(&["run", "--new", "--json", "--read-only", "Review."], 1).await;
+    assert_eq!(report["provider_error_class"], "PROVIDER_OUTPUT_LIMIT");
+    assert!(!report.to_string().contains("Status reviewed."));
+    assert_eq!(report["tokens_in"], 20_000);
+    assert_eq!(report["tokens_out"], 100);
+    fixture.requests.try_recv().unwrap();
+    fixture.assert_no_requests();
+}
+
+#[tokio::test]
+async fn incomplete_response_keeps_coordinator_usage_without_dispatch_or_retry() {
+    let body = json!({
+        "choices":[{"index":0,"message":{"role":"assistant","content":"Partial decision"},
+            "finish_reason":"length"}],
+        "usage":{"prompt_tokens":20_000,"completion_tokens":100}
+    });
+    let mut fixture = Fixture::scripted(Some(body.to_string())).await;
+    let report = fixture
+        .json(&["run", "--new", "--multi-agent", "--json", "--timeout", "20", "Summarize."], 1)
+        .await;
+    assert_eq!(report["provider_error_class"], "PROVIDER_OUTPUT_LIMIT");
+    assert!(!report.to_string().contains("Partial decision"));
+    assert_eq!(report["tool_call_count"], 0);
+    assert_eq!(report["tokens_in"], 20_000);
+    assert_eq!(report["tokens_out"], 100);
+    let id = report["session_id"].as_str().unwrap().parse().unwrap();
+    let session =
+        fixture.store().await.load_session(id, CancellationToken::new()).await.unwrap().unwrap();
+    assert!((session.total_cost_usd - 0.051).abs() < 1e-10);
+    fixture.requests.try_recv().unwrap();
+    fixture.assert_no_requests();
 }
 
 fn cap_session(fixture: &Fixture, amount: f64) {

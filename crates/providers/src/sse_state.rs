@@ -1,4 +1,4 @@
-//! Shared Anthropic-dialect SSE stream state machine.
+//! Shared cancellable SSE transport and Anthropic Messages decoder.
 //!
 //! [`AnthropicStreamState`] turns the buffered [`BufferedSseParser`] events of
 //! the Anthropic Messages wire dialect into [`CompletionChunk`]s, handling the
@@ -21,10 +21,68 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use concerto_core::error::ProviderError;
+use concerto_core::error::{IncompleteReason, ProviderError};
+use concerto_core::traits::CompletionStream;
 use concerto_core::types::{CompletionChunk, CompletionUsage, ToolCall};
+use concerto_core::CancellationToken;
 
 use crate::sse::BufferedSseParser;
+
+/// Read one completion, including connections kept open after the final
+/// event. Stop polling immediately at cancellation, failure or the first
+/// terminal chunk. EOF alone cannot certify a complete response.
+pub(crate) fn decode_sse<S, B, E, F>(
+    bytes: S,
+    cancel: CancellationToken,
+    mut reduce: F,
+) -> CompletionStream
+where
+    S: futures::Stream<Item = Result<B, E>> + Send + 'static,
+    B: AsRef<[u8]> + Send + 'static,
+    E: std::error::Error + Send + 'static,
+    F: FnMut(crate::sse::SseEvent) -> VecDeque<Result<CompletionChunk, ProviderError>>
+        + Send
+        + 'static,
+{
+    use futures::StreamExt;
+    async_stream::stream! {
+        let mut parser = BufferedSseParser::new();
+        let mut bytes = Box::pin(bytes);
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => { yield Err(ProviderError::Cancelled); return; }
+                chunk = bytes.next() => chunk,
+            };
+            let data = match chunk {
+                Some(Ok(data)) => data,
+                Some(Err(error)) => {
+                    yield Err(ProviderError::StreamTransport(format!(
+                        "connection dropped mid-stream: {}",
+                        concerto_core::error::describe_error_chain(&error)
+                    )));
+                    return;
+                }
+                None => {
+                    yield Err(ProviderError::StreamTransport(
+                        "completion stream ended before its terminal event".into()
+                    ));
+                    return;
+                }
+            };
+            for event in parser.push_bytes(data.as_ref()) {
+                for item in reduce(event) {
+                    let terminal = match &item { Ok(chunk) => chunk.is_final, Err(_) => true };
+                    yield item;
+                    if terminal {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    .boxed()
+}
 
 #[derive(Default)]
 struct AnthropicParseState {
@@ -32,15 +90,10 @@ struct AnthropicParseState {
     tool_acc: HashMap<usize, (String, String, String)>,
 }
 
-/// The Anthropic-dialect SSE state machine (see the module docs).
-///
-/// `parser`, `pending`, and `tool_adapted` are crate-visible because each
-/// connector drives them from its own streaming loop; everything else is
-/// internal to this module.
+/// The shared Messages decoder for Anthropic and OpenCode.
 pub(crate) struct AnthropicStreamState {
-    pub(crate) parser: BufferedSseParser,
     parse: AnthropicParseState,
-    pub(crate) pending: VecDeque<Result<CompletionChunk, ProviderError>>,
+    pending: VecDeque<Result<CompletionChunk, ProviderError>>,
     /// Whether the request that produced this stream was rendered with
     /// loose (weak-model) tool schemas. When set, emitted tool-call
     /// arguments are re-nested from dot-notation back into the tools'
@@ -55,18 +108,23 @@ pub(crate) struct AnthropicStreamState {
     /// The typed error is deferred to `message_stop` so the stream still
     /// terminates with a real error instead of silently emitting a tool call
     /// with empty arguments (which the executor would run as `{}`).
-    tool_parse_error: Option<ProviderError>,
+    tool_parse_error: bool,
+    tool_required: bool,
+    pending_calls: Vec<CompletionChunk>,
+    terminal_emitted: bool,
 }
 
 impl AnthropicStreamState {
     pub(crate) fn new() -> Self {
         Self {
-            parser: BufferedSseParser::new(),
             parse: AnthropicParseState::default(),
             pending: VecDeque::new(),
             tool_adapted: false,
             usage: None,
-            tool_parse_error: None,
+            tool_parse_error: false,
+            tool_required: false,
+            pending_calls: Vec::new(),
+            terminal_emitted: false,
         }
     }
 
@@ -131,7 +189,27 @@ impl AnthropicStreamState {
         }
     }
 
-    pub(crate) fn handle_event(&mut self, event: crate::sse::SseEvent) {
+    pub(crate) fn into_stream(
+        mut self,
+        response: reqwest::Response,
+        cancel: CancellationToken,
+    ) -> CompletionStream {
+        decode_sse(response.bytes_stream(), cancel, move |event| {
+            self.handle_event(event);
+            std::mem::take(&mut self.pending)
+        })
+    }
+
+    fn fail(&mut self, reason: IncompleteReason) {
+        self.terminal_emitted = true;
+        self.pending_calls.clear();
+        self.pending.push_back(Err(ProviderError::incomplete_response(reason, self.usage.take())));
+    }
+
+    fn handle_event(&mut self, event: crate::sse::SseEvent) {
+        if self.terminal_emitted {
+            return;
+        }
         if event.keepalive {
             // Liveness signal (SSE comment line): emit an empty chunk so the
             // stream stays active and the orchestrator idle timeout does not
@@ -151,13 +229,31 @@ impl AnthropicStreamState {
             None => return,
         };
 
-        let data: serde_json::Value = match serde_json::from_str(&data_str) {
-            Ok(v) => v,
-            Err(_) => return,
+        if data_str.trim().is_empty() || event.event.as_deref() == Some("ping") {
+            return;
+        }
+        let data = match serde_json::from_str::<serde_json::Value>(&data_str) {
+            Ok(v) if v.is_object() => v,
+            _ => return self.fail(IncompleteReason::Malformed),
         };
         self.capture_usage(&data);
 
-        let event_type = event.event.as_deref().unwrap_or("");
+        let event_type = event.event.as_deref().or_else(|| data["type"].as_str()).unwrap_or("");
+        if event_type == "error" || !data["error"].is_null() {
+            return self.fail(IncompleteReason::Failed);
+        }
+        // A complete tool block can be followed by an explicit refusal
+        // or token limit. Only message_stop commits a successful turn.
+        for value in [&data["delta"]["stop_reason"], &data["stop_reason"]] {
+            let code = match crate::termination::stop_code(value) {
+                Ok(code) => code,
+                Err(reason) => return self.fail(reason),
+            };
+            self.tool_required |= code == Some("tool_use");
+            if let Some(reason) = code.and_then(crate::termination::anthropic) {
+                return self.fail(reason);
+            }
+        }
 
         match event_type {
             "content_block_start" => {
@@ -215,38 +311,42 @@ impl AnthropicStreamState {
                                     &mut args_json,
                                 );
                             }
-                            self.pending.push_back(Ok(CompletionChunk {
-                                gemini_replay: None,
-                                reasoning: None,
-                                delta: String::new(),
+                            self.pending_calls.push(CompletionChunk {
                                 tool_call: Some(ToolCall {
                                     id,
                                     name,
                                     arguments: args_json,
                                     ..Default::default()
                                 }),
-                                is_final: false,
-                                usage: None,
-                            }));
+                                ..CompletionChunk::keepalive()
+                            });
                         }
                         Err(error) => {
                             tracing::warn!(
-                                tool_name = %name,
-                                raw_len = error.raw_len,
-                                parse_error = %error,
-                                "tool args unrepairable; failing the stream loudly"
-                            );
-                            self.tool_parse_error = Some(ProviderError::InvalidResponse(format!(
-                                "provider returned unparseable tool-call arguments for '{name}': {error}"
-                            )));
+                                    tool_name = %name,
+                                    raw_len = error.raw_len,
+                            parse_error = %error.source,
+                                    "tool arguments could not be parsed"
+                                );
+                            self.tool_parse_error = true;
                         }
                     }
                 }
             }
             "message_stop" => {
-                if let Some(error) = self.tool_parse_error.take() {
-                    self.pending.push_back(Err(error));
+                self.terminal_emitted = true;
+                if self.tool_parse_error
+                    || !self.parse.tool_acc.is_empty()
+                    || self.pending_calls.iter().any(|chunk| {
+                        chunk.tool_call.as_ref().is_some_and(|call| call.name.trim().is_empty())
+                    })
+                    || (self.pending_calls.is_empty() && self.tool_required)
+                {
+                    self.fail(IncompleteReason::InvalidToolCall);
+                } else if !self.parse.text_acc.is_empty() {
+                    self.fail(IncompleteReason::Malformed);
                 } else {
+                    self.pending.extend(self.pending_calls.drain(..).map(Ok));
                     self.pending.push_back(Ok(CompletionChunk {
                         gemini_replay: None,
                         reasoning: None,
@@ -271,6 +371,108 @@ impl AnthropicStreamState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_anthropic_arguments_retain_late_usage_without_echoing_the_payload() {
+        let mut state = AnthropicStreamState::new();
+        for (name, body) in [
+            (
+                "content_block_start",
+                r#"{"index":0,"content_block":{"type":"tool_use","id":"t","name":"write"}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"index":0,"delta":{"partial_json":"private-malformed-input"}}"#,
+            ),
+            ("content_block_stop", r#"{"index":0}"#),
+            (
+                "message_delta",
+                r#"{"delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}}"#,
+            ),
+            ("message_stop", "{}"),
+        ] {
+            state.handle_event(crate::sse::SseEvent {
+                event: Some(name.into()),
+                data: Some(body.into()),
+                id: None,
+                keepalive: false,
+            });
+        }
+        assert_eq!(state.pending.len(), 1);
+        let error = state.pending[0].as_ref().unwrap_err();
+        assert!(matches!(
+            error,
+            ProviderError::IncompleteResponse { reason: IncompleteReason::InvalidToolCall, .. }
+        ));
+        assert_eq!(error.reported_usage().unwrap().completion_tokens, Some(7));
+        assert!(!error.to_string().contains("private"));
+    }
+
+    #[test]
+    fn incomplete_response_anthropic_rejects_broken_frames_and_missing_blocks() {
+        for (event, data, expected) in [
+            ("error", r#"{"error":{"message":"private"}}"#, IncompleteReason::Failed),
+            ("message_delta", r#"{"delta":{"stop_reason":false}}"#, IncompleteReason::Malformed),
+            ("content_block_delta", "{", IncompleteReason::Malformed),
+            (
+                "message_delta",
+                r#"{"delta":{"stop_reason":"tool_use"}}"#,
+                IncompleteReason::InvalidToolCall,
+            ),
+            (
+                "content_block_start",
+                r#"{"index":0,"content_block":{"type":"text"}}"#,
+                IncompleteReason::Malformed,
+            ),
+        ] {
+            let mut state = AnthropicStreamState::new();
+            for (name, body) in [(event, data), ("message_stop", "{}"), ("message_stop", "{}")] {
+                state.handle_event(crate::sse::SseEvent {
+                    event: Some(name.into()),
+                    data: Some(body.into()),
+                    id: None,
+                    keepalive: false,
+                });
+            }
+            assert_eq!(state.pending.len(), 1, "{event}");
+            let error = state.pending[0].as_ref().unwrap_err();
+            assert!(
+                matches!(error, ProviderError::IncompleteResponse {reason, ..} if *reason == expected)
+            );
+            assert!(!error.to_string().contains("private"));
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_sse_transport_handles_eof_idle_cancellation_and_open_terminal() {
+        use futures::StreamExt;
+        type Frame = Result<&'static [u8], std::io::Error>;
+        let decode = |event: crate::sse::SseEvent| {
+            let mut chunk = CompletionChunk::keepalive();
+            chunk.is_final = event.data.as_deref() == Some("end");
+            VecDeque::from([Ok(chunk)])
+        };
+        let mut empty =
+            decode_sse(futures::stream::empty::<Frame>(), CancellationToken::new(), decode);
+        assert!(matches!(empty.next().await, Some(Err(ProviderError::StreamTransport(_)))));
+        assert!(empty.next().await.is_none());
+
+        let cancel = CancellationToken::new();
+        let mut idle = decode_sse(futures::stream::pending::<Frame>(), cancel.clone(), decode);
+        assert!(futures::poll!(idle.next()).is_pending());
+        cancel.cancel();
+        assert!(matches!(
+            futures::poll!(idle.next()),
+            std::task::Poll::Ready(Some(Err(ProviderError::Cancelled)))
+        ));
+        let complete: Frame = Ok(b"data: end\n\ndata: late\n\n");
+        let bytes = futures::stream::iter([complete]).chain(futures::stream::pending());
+        let mut done = decode_sse(bytes, CancellationToken::new(), decode);
+        assert!(
+            matches!(futures::poll!(done.next()), std::task::Poll::Ready(Some(Ok(chunk))) if chunk.is_final)
+        );
+        assert!(matches!(futures::poll!(done.next()), std::task::Poll::Ready(None)));
+    }
 
     #[test]
     fn cached_input_is_inclusive_and_snapshots_do_not_double_count() {
@@ -355,6 +557,52 @@ mod tests {
         assert_eq!(chunks[0].delta, "Hello world");
         assert!(!chunks[0].is_final);
         assert!(chunks[1].is_final);
+    }
+
+    #[test]
+    fn incomplete_response_discards_even_closed_tool_blocks_after_a_stop() {
+        use concerto_core::error::IncompleteReason;
+        let event = |kind: &str, data: serde_json::Value| crate::sse::SseEvent {
+            event: Some(kind.into()),
+            data: Some(data.to_string()),
+            id: None,
+            keepalive: false,
+        };
+        for (code, expected) in [
+            ("max_tokens", IncompleteReason::OutputLimit),
+            ("refusal", IncompleteReason::Filtered),
+            ("pause_turn", IncompleteReason::Paused),
+        ] {
+            let mut state = AnthropicStreamState::new();
+            state.handle_event(event(
+                "message_start",
+                serde_json::json!({
+                    "message":{"usage":{"input_tokens":13}}
+                }),
+            ));
+            state.handle_event(event(
+                "content_block_start",
+                serde_json::json!({
+                    "index":0, "content_block":{"type":"tool_use","id":"partial","name":"read"}
+                }),
+            ));
+            state.handle_event(event("content_block_stop", serde_json::json!({"index":0})));
+            assert!(state.pending.is_empty());
+            state.handle_event(event(
+                "message_delta",
+                serde_json::json!({
+                    "delta":{"stop_reason":code},"usage":{"output_tokens":7}
+                }),
+            ));
+            state.handle_event(event("message_stop", serde_json::json!({})));
+            assert_eq!(state.pending.len(), 1);
+            let error = state.pending[0].as_ref().unwrap_err();
+            assert!(matches!(error, ProviderError::IncompleteResponse {
+                reason, ..
+            } if *reason == expected));
+            let usage = error.reported_usage().unwrap();
+            assert_eq!((usage.prompt_tokens, usage.completion_tokens), (Some(13), Some(7)));
+        }
     }
 
     #[test]

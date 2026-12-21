@@ -895,7 +895,10 @@ pub async fn complete_provider_request(
             let status = match &result {
                 Ok(_) => "completed",
                 Err(ProviderError::Cancelled) => "cancelled",
-                Err(_) => "error",
+                Err(error) => {
+                    recorder.observe_error(error);
+                    "error"
+                }
             };
             recorder.finish(status, provider.as_ref());
             result

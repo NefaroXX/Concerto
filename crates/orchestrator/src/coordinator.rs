@@ -10312,6 +10312,17 @@ impl CoordinatorAgent {
                     &self.planning_produced_files,
                 );
                 let produced_count = produced_files.len();
+                // With no files to report, preserve the terminal provider
+                // failure. The runtime settles these metrics on its error
+                // path. A later failure must still return earlier artifacts.
+                if produced_count == 0
+                    && matches!(
+                        &e,
+                        OrchestratorError::Provider(ProviderError::IncompleteResponse { .. })
+                    )
+                {
+                    return Err(e);
+                }
                 let note_suffix = note.map(|note| format!(" — {note}")).unwrap_or_default();
                 let final_message = if produced_count > 0 {
                     format!(
@@ -10323,6 +10334,8 @@ impl CoordinatorAgent {
                 } else {
                     format!("Automation paused: could not produce a valid plan. {e}{note_suffix}")
                 };
+                let provider_error_class = matches!(&e, OrchestratorError::Provider(_))
+                    .then(|| concerto_core::failures::ClassifiedFailure::from(e).code);
                 return Ok(AgentOutput {
                     task_id: task.id,
                     session_id: task.session_id,
@@ -10334,9 +10347,9 @@ impl CoordinatorAgent {
                     verification: vec![],
                     project_root: None,
                     completion_status: concerto_core::types::AgentCompletionStatus::Partial,
-                    provider_metrics: vec![],
+                    provider_metrics: self.settled_metrics.clone(),
                     checkpoint_json: None,
-                    provider_error_class: None,
+                    provider_error_class,
                     recording_integrity: None,
                 });
             }
@@ -10372,7 +10385,7 @@ impl CoordinatorAgent {
                 verification: vec![],
                 project_root: None,
                 completion_status: concerto_core::types::AgentCompletionStatus::Completed,
-                provider_metrics: vec![],
+                provider_metrics: self.settled_metrics.clone(),
                 checkpoint_json: None,
                 provider_error_class: None,
                 recording_integrity: None,
@@ -13565,32 +13578,20 @@ impl CoordinatorAgent {
         )
         .map_err(|_| OrchestratorError::NoBudgetForDelegation)?;
         let request_started = std::time::Instant::now();
-        let CompletedTurn { text, reasoning, tool_calls, usage, gemini_replay } =
-            crate::prompts::complete_provider_request(
-                &self.planning_provider,
-                &request,
-                &self.retry_policy,
-                &self.bus,
-                task.session_id,
-                task.id,
-                cancel,
-            )
-            .await?; // provider-class errors classify at the decompose level
-                     // The decision loop's own model turns are real spend: record each
-                     // turn on the ledger (and the settled mirror) so a zero-dispatch
-                     // conversational close still carries provider metrics instead of
-                     // reporting tokens 0/0 with an empty metric list.
+        let result = crate::prompts::complete_provider_request(
+            &self.planning_provider,
+            &request,
+            &self.retry_policy,
+            &self.bus,
+            task.session_id,
+            task.id,
+            cancel,
+        )
+        .await;
+        // Preserve billed usage even if a stop reason prevents all dispatch.
+        if let Some((tokens_in, tokens_out)) =
+            crate::provider_budget::terminal_tokens(&request, &result)
         {
-            let measured_in = usage.as_ref().and_then(|u| u.prompt_tokens);
-            let measured_out = usage.as_ref().and_then(|u| u.completion_tokens);
-            let tool_chars = serde_json::to_string(&tool_calls)
-                .map(|value| value.len() as u64)
-                .unwrap_or_default();
-            let estimated_out = (text.len() as u64).saturating_add(tool_chars).div_ceil(4);
-            let tokens_in = measured_in.unwrap_or_else(|| {
-                concerto_providers::context_guard::estimate_request_tokens(&request)
-            });
-            let tokens_out = measured_out.unwrap_or(estimated_out);
             let cost = self.planning_provider.approximate_cost(tokens_in, tokens_out);
             self.spend_tracker.record(cost);
             crate::agent_runner::publish_spend_events(
@@ -13612,7 +13613,7 @@ impl CoordinatorAgent {
             self.settled_metrics.push(settled);
             ledger.total_cost += cost;
         }
-        Ok(CompletedTurn { text, reasoning, tool_calls, usage, gemini_replay })
+        result
     }
 
     /// Same-role dispatch cap — the bound on the repeat-dispatch path beside

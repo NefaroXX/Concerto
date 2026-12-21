@@ -58,9 +58,13 @@ impl LlmProvider for MeteredProvider {
                     Ok(chunk) => {
                         let token_count = count_tokens(&chunk.delta, &model).count;
                         recorder.record_tokens_out(token_count);
+                        if chunk.is_final {
+                            recorder.settle_usage(chunk.usage);
+                        }
                         yield Ok(chunk);
                     }
                     Err(e) => {
+                        recorder.settle_usage(e.reported_usage());
                         let cost = recorder.tokens_in() as f64 * rate_per_input_token
                             + recorder.tokens_out() as f64 * rate_per_output_token;
                         recorder.set_cost(cost);
@@ -68,7 +72,7 @@ impl LlmProvider for MeteredProvider {
                             *lm = Some(recorder.finish());
                         }
                         yield Err(e);
-                        break;
+                        return;
                     }
                 }
             }
@@ -103,6 +107,30 @@ mod tests {
     use crate::tokenizer::count_tokens;
     use concerto_core::types::{CompletionChunk, CompletionRequest};
     use futures::StreamExt;
+
+    #[test]
+    fn incomplete_response_usage_overrides_estimates_and_preserves_missing_counts() {
+        let mut recorder = MetricsRecorder::new("provider", "model");
+        recorder.record_tokens_out(12);
+        let error = ProviderError::incomplete_response(
+            concerto_core::error::IncompleteReason::OutputLimit,
+            Some(concerto_core::types::CompletionUsage {
+                prompt_tokens: Some(10),
+                ..Default::default()
+            }),
+        );
+        assert!(!error.is_transient());
+        assert!(!crate::retry::classify_provider_error(&error).retryable);
+        recorder.settle_usage(error.reported_usage());
+        assert_eq!(recorder.tokens_in(), 10);
+        assert_eq!(recorder.tokens_out(), 12);
+        recorder.settle_usage(Some(concerto_core::types::CompletionUsage {
+            completion_tokens: Some(0),
+            ..Default::default()
+        }));
+        assert_eq!(recorder.tokens_in(), 10);
+        assert_eq!(recorder.tokens_out(), 0);
+    }
 
     #[tokio::test]
     async fn test_metered_provider_records_metrics_on_success() {
