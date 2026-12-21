@@ -167,6 +167,31 @@ blank for no cap. Invalid input or a write failure keeps the settings
 draft open. Correct the value and save again, or discard all changes,
 including hidden sections. Theme and font changes apply immediately.
 
+## Session spending
+
+Use `concerto config set session_spend_cap_usd 5.0` to set a five-dollar
+estimate for a session. Omit the setting for unlimited spending. For
+multi-agent work the default `[multi_agent]` value of
+`spend_cap_multiplier = 3.0` makes that limit $15. Set the multiplier to
+`1.0` to keep the same cap across modes. Questions and plans use the
+single-agent cap. Switching modes keeps the session's accumulated cost.
+
+A session at or above its effective limit stops before another request.
+Concerto estimates the cost of the full prompt, including history and
+tool schemas, before single-agent requests and coordinator decisions.
+It can lower the requested output limit to fit the remaining amount.
+If even one output token would be too expensive, try less context or a
+cheaper model. A blocked headless run exits with code 4 and returns
+`status = "blocked"`. The report covers usage in this invocation.
+A refusal before any provider call has empty provider metrics.
+
+Treat this as a local estimate. Provider tokenization, pricing and
+reported usage can differ, and the response in progress can exceed the
+cap. An interrupted call may have no reported usage. Resuming depends on
+saved usage and separate processes do not reserve a shared balance.
+Specialists have their own reservation checks. Set any hard billing
+limit at the provider.
+
 ## Structured TUI settings
 
 F1/Ctrl+P → **Manage providers, agents and policy** (or command-mode `o`)

@@ -219,6 +219,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Check estimated spending before single-agent requests, response repairs
+  and coordinator decisions. Include earlier calls and saved usage on
+  resume. A blocked first request reports zero spend and no provider call.
 - Keep project provider rows out of global desktop saves. Restore budgets,
   policy and extension toggles on discard. Keep the draft and show an error
   if validation or publication fails. Spending caps must be positive and
