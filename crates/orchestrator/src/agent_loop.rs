@@ -1360,6 +1360,10 @@ impl AgentLoop {
             self.state = AgentState::Evaluating;
             self.run_evaluation(&files_modified, cancel.clone()).await
         };
+        merge_verification(&mut verification, &eval_verification);
+        if let Some(observer) = &self.run_observer {
+            observer.verification(&verification);
+        }
         if cancel.is_cancelled() {
             self.state = AgentState::Cancelled;
             return Err(OrchestratorError::Cancelled);
@@ -1386,8 +1390,10 @@ impl AgentLoop {
             )
             .await;
             merge_verification(&mut verification, &sweep_verification);
+            if let Some(observer) = &self.run_observer {
+                observer.verification(&verification);
+            }
         }
-        merge_verification(&mut verification, &eval_verification);
         if cancel.is_cancelled() {
             self.state = AgentState::Cancelled;
             return Err(OrchestratorError::Cancelled);

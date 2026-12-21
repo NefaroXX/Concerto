@@ -181,6 +181,8 @@ fn usage() -> String {
     \x20   \x20(plain-string event); {{\"seq\",\"ts\",\"run_id\",\"event\":\"run_finished\",\n\
     \x20   \"status\":...,\"exit_code\":...,\"session_id\":...}}\x20\n\
     \x20   ends the file — nothing follows; a hard kill may truncate it.\n\
+         \x20   JSON includes verification outcomes and exit codes when observed.\n\
+         \x20   A null verification value means no check snapshot was available.\n\
          \x20   `--report-path` writes the stdout JSON object plus a `tool_calls`\n\
          \x20   array of observed single-agent attempts, even on errors or cancellation.\n\
          \x20   Use `--events-json` for multi-agent tool traces.\n\
@@ -1000,6 +1002,7 @@ fn build_json(
         "session_id": session_id.map(|id| id.to_string()),
         "run_id": run_id,
         "provider_error_class": provider_error_class,
+        "verification": output.and_then(|result| result.verification.as_deref()),
         "provider_metrics": output.map(|result| result.provider_metrics.as_slice()).unwrap_or_default(),
         "recording": {
             "status": recording_status,
@@ -1809,6 +1812,7 @@ mod tests {
         assert_eq!(outcome.json["provider_error_class"], Value::Null);
         assert_eq!(outcome.report_json["tool_calls"], json!([]));
         assert_eq!(outcome.json["recording"]["status"], "unknown");
+        assert_eq!(outcome.json.get("verification"), Some(&Value::Null));
         assert!(
             outcome.json["final_message"].as_str().is_some_and(|m| m.contains("no LLM provider")),
             "error message missing: {}",

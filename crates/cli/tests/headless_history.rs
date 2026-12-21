@@ -137,7 +137,12 @@ impl Fixture {
         Self::serve(first_stream, false).await
     }
 
-    async fn serve(mut first_stream: Option<String>, stall_after_first: bool) -> Self {
+    async fn serve(first_stream: Option<String>, stall_after_first: bool) -> Self {
+        Self::sequence(vec![first_stream], stall_after_first).await
+    }
+
+    async fn sequence(responses: Vec<Option<String>>, mut stall_after_first: bool) -> Self {
+        let mut responses = responses.into_iter();
         let fixture = tempfile::tempdir().unwrap();
         let project = fixture.path().join("project");
         let config = fixture.path().join("config/concerto");
@@ -175,13 +180,14 @@ max_attempts = 1
             while let Ok((mut socket, _)) = listener.accept().await {
                 let request = read_request(&mut socket).await;
                 tx.try_send(request.clone()).expect("fixture exceeded its request bound");
-                if stall_after_first && first_stream.is_none() {
+                if stall_after_first && responses.len() == 0 {
+                    stall_after_first = false;
                     let mut byte = [0; 1];
                     let _ =
                         tokio::time::timeout(Duration::from_secs(35), socket.read(&mut byte)).await;
                     continue;
                 }
-                write_response(&mut socket, &request, first_stream.take().as_deref()).await;
+                write_response(&mut socket, &request, responses.next().flatten().as_deref()).await;
             }
         });
         Self { root: fixture, project, db: data.join("sessions.db"), requests, server }
@@ -847,6 +853,33 @@ async fn stop_after_write_attempt(signal: Option<&str>, code: i32, status: &str,
     assert_eq!(session.total_tokens_in, 10);
     assert_eq!(session.total_tokens_out, 3);
     fixture.assert_no_requests();
+    drop(store);
+    if written && signal == Some("-INT") {
+        // Continue in a new process after an external edit. The historical
+        // tool result must be in context exactly once, never replayed.
+        let path = fixture.project.join("bluebird.txt");
+        std::fs::write(&path, "outside change").unwrap();
+        let resumed = fixture
+            .json(
+                &[
+                    "run",
+                    "--resume",
+                    &id.to_string(),
+                    "--json",
+                    "--read-only",
+                    "Review the interrupted work without editing.",
+                ],
+                0,
+            )
+            .await;
+        assert_eq!(resumed["session_id"], result["session_id"]);
+        assert_eq!(resumed["tool_call_count"], 0);
+        let sent = fixture.first_request();
+        let messages = sent["messages"].as_array().unwrap();
+        let results = messages.iter().filter(|m| m["tool_call_id"] == "call_bluebird").count();
+        assert_eq!(results, 1, "{messages:?}");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "outside change");
+    }
 }
 
 fn assert_finished_event(path: &std::path::Path, result: &Value, code: i32) {
@@ -862,6 +895,87 @@ fn assert_finished_event(path: &std::path::Path, result: &Value, code: i32) {
     assert_eq!(finish["session_id"], result["session_id"]);
     assert_eq!(finish["run_id"], result["run_id"]);
     assert_eq!(finish["exit_code"], code);
+}
+
+#[tokio::test]
+async fn recover_after_hard_kill_and_fork_at_an_unknown_tool_outcome() {
+    let mut fixture = Fixture::serve(Some(bluebird_stream()), true).await;
+    let mut child = fixture
+        .cli(&[
+            "run",
+            "--new",
+            "--json",
+            "--timeout",
+            "30",
+            "--approvals",
+            "auto",
+            "Create bluebird.txt with the requested status.",
+        ])
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    // The second request is a deterministic barrier after the tool result
+    // was persisted. SIGKILL prevents normal settlement and recorder drains.
+    for _ in 0..2 {
+        tokio::time::timeout(Duration::from_secs(12), fixture.requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    child.kill().await.unwrap();
+    let path = fixture.project.join("bluebird.txt");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "Status reviewed.");
+    std::fs::write(&path, "external edit").unwrap();
+    let listed = fixture.json(&["sessions", "list", "--json"], 0).await;
+    let source = listed["sessions"][0]["session_id"].as_str().unwrap();
+    let store = fixture.store().await;
+    let original =
+        store.load_messages(source.parse().unwrap(), CancellationToken::new()).await.unwrap();
+    let through = original
+        .iter()
+        .position(|message| {
+            message
+                .tool_calls
+                .as_ref()
+                .is_some_and(|calls| calls.iter().any(|c| c.id == "call_bluebird"))
+        })
+        .unwrap()
+        + 1;
+    let fork = fixture
+        .json(&["sessions", "fork", source, "--through", &through.to_string(), "--json"], 0)
+        .await;
+    let fork_id = fork["session_id"].as_str().unwrap();
+
+    for (id, unknown) in [(fork_id, true), (source, false)] {
+        let result = fixture
+            .json(
+                &[
+                    "run",
+                    "--resume",
+                    id,
+                    "--read-only",
+                    "--json",
+                    "Review the last attempted operation.",
+                ],
+                0,
+            )
+            .await;
+        assert_eq!(result["session_id"], id);
+        assert_eq!(result["tool_call_count"], 0);
+        let request = fixture.first_request();
+        let results: Vec<_> = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["tool_call_id"] == "call_bluebird")
+            .collect();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["content"].to_string().contains("outcome_unknown"), unknown);
+        let saved =
+            store.load_messages(id.parse().unwrap(), CancellationToken::new()).await.unwrap();
+        assert!(!serde_json::to_string(&saved).unwrap().contains("outcome_unknown"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "external edit");
+    }
 }
 
 #[tokio::test]
@@ -1503,6 +1617,73 @@ async fn exact_edit_routes_a_single_change_through_the_real_tool_loop() {
 }
 
 #[tokio::test]
+async fn failed_project_test_can_be_repaired_on_resume_without_losing_local_edits() {
+    let edit = |old: &str, new: &str, id: &str| {
+        let args = json!({
+            "operation":"write", "path":"answer.txt", "old_string":old, "new_string":new
+        });
+        Some(tool_stream("filesystem", args).replace("call_bluebird", id))
+    };
+    let mut fixture = Fixture::sequence(
+        vec![edit("original", "wrong", "first_edit"), None, edit("wrong", "fixed", "repair_edit")],
+        false,
+    )
+    .await;
+    let file = fixture.project.join("answer.txt");
+    std::fs::write(&file, "original\n").unwrap();
+    std::fs::write(
+        fixture.project.join("Makefile"),
+        concat!(
+            ".PHONY: test\ntest:\n",
+            "\t@printf x >> test-runs\n",
+            "\t@printf 'private-output-782\\n'\n",
+            "\t@grep -Fxq fixed answer.txt\n",
+        ),
+    )
+    .unwrap();
+    let failed = fixture
+        .json(
+            &["run", "--new", "--json", "--approvals", "auto", "Update the answer and run tests."],
+            4,
+        )
+        .await;
+    assert_eq!(failed["status"], "blocked");
+    let check = project_check(&failed);
+    assert_eq!(check["outcome"], "failed");
+    assert_ne!(check["exit_code"].as_i64().unwrap(), 0);
+    assert_eq!(check["incomplete"], false);
+    assert!(!failed.to_string().contains("private-output-782"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "wrong\n");
+    fixture.first_request();
+    let id = failed["session_id"].as_str().unwrap();
+    std::fs::write(&file, "wrong\nkeep my local edit\n").unwrap();
+    let fixed = fixture
+        .json(
+            &["run", "--resume", id, "--json", "--approvals", "auto", "Repair the failing check."],
+            0,
+        )
+        .await;
+    assert_eq!(fixed["session_id"], id);
+    assert_eq!(fixed["status"], "done");
+    assert_eq!(fixed["tool_call_count"], 1);
+    assert_eq!(project_check(&fixed)["outcome"], "passed");
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "fixed\nkeep my local edit\n");
+    assert_eq!(std::fs::read(fixture.project.join("test-runs")).unwrap(), b"xx");
+    let sent = fixture.first_request()["messages"].to_string();
+    assert!(sent.contains("concerto-eval-harness") && sent.contains("failed"), "{sent}");
+    assert!(!sent.contains("private-output-782"));
+}
+
+fn project_check(report: &Value) -> &Value {
+    report["verification"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["verifier"] == "concerto-eval-harness")
+        .unwrap()
+}
+
+#[tokio::test]
 async fn native_verification_requires_complete_output_after_a_real_single_agent_write() {
     for (limit, exit, status) in [(1024, 0, "done"), (4, 4, "blocked")] {
         let mut fixture = Fixture::scripted(Some(bluebird_stream())).await;
@@ -1533,6 +1714,13 @@ async fn native_verification_requires_complete_output_after_a_real_single_agent_
             )
             .await;
         assert_eq!(report["status"], status, "{report}");
+        let eval = project_check(&report);
+        assert_eq!(eval["command"], "eval");
+        assert_eq!(eval["exit_code"], 0);
+        assert_eq!(eval["outcome"], if exit == 0 { "passed" } else { "failed" });
+        assert_eq!(eval["incomplete"], exit != 0);
+        assert_eq!(eval["inconsistent"], false);
+        assert!(!report["verification"].to_string().contains("verification succeeded"));
         assert_eq!(report["files_modified"], json!(["bluebird.txt"]));
         assert_eq!(std::fs::read(fixture.project.join("verified.marker")).unwrap(), b"verified");
         let id = report["session_id"].as_str().unwrap();
@@ -1793,6 +1981,73 @@ async fn session_fork_resumes_only_the_selected_prefix_and_preserves_active_hist
     assert!(fork_row["message_count"].as_u64().unwrap() >= 4);
     assert!(fork_row["cost_usd"].as_f64().unwrap() > 0.0);
     assert!(!fixture.root.path().join("data/concerto/projects.json").exists());
+}
+
+#[tokio::test]
+async fn fork_requires_a_fresh_read_to_replace_a_file_changed_outside_the_session() {
+    let read = tool_stream("filesystem", json!({"operation":"read","path":"note.txt"}));
+    let write = tool_stream(
+        "filesystem",
+        json!({"operation":"write","path":"note.txt","content":"replacement"}),
+    );
+    let fixture = Fixture::sequence(
+        vec![
+            Some(read.replace("call_bluebird", "source_read")),
+            None,
+            Some(write.replace("call_bluebird", "stale_write")),
+        ],
+        false,
+    )
+    .await;
+    let path = fixture.project.join("note.txt");
+    std::fs::write(&path, "original").unwrap();
+    let source =
+        fixture.json(&["run", "--new", "--json", "--read-only", "Read note.txt."], 0).await;
+    assert_eq!(source["tool_call_count"], 1);
+    let id = source["session_id"].as_str().unwrap();
+    let before = fixture.json(&["sessions", "show", id, "--json"], 0).await;
+    let fork = fixture.json(&["sessions", "fork", id, "--json"], 0).await;
+    let child = fork["session_id"].as_str().unwrap();
+    std::fs::write(&path, "outside edit").unwrap();
+    let blocked = fixture
+        .json(&["run", "--resume", child, "--json", "--approvals", "auto", "Replace note.txt."], 4)
+        .await;
+    assert_eq!(blocked["status"], "blocked");
+    assert_eq!(blocked["tool_call_count"], 1);
+    assert!(blocked["final_message"].as_str().unwrap().contains("workspace.conflict"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "outside edit");
+
+    // Start a fresh script independently of how many corrective prompts
+    // the previous run used. Keep the same provider, project and database.
+    let recovery = Fixture::sequence(
+        vec![
+            Some(read.replace("call_bluebird", "fresh_read")),
+            Some(write.replace("call_bluebird", "fresh_write")),
+        ],
+        false,
+    )
+    .await;
+    std::fs::copy(recovery.config_path(), fixture.config_path()).unwrap();
+    std::fs::write(fixture.project.join("Makefile"), "test:\n\t@grep -Fxq replacement note.txt\n")
+        .unwrap();
+    let completed = fixture
+        .json(
+            &[
+                "run",
+                "--resume",
+                child,
+                "--json",
+                "--approvals",
+                "auto",
+                "Read the current file and replace it with 'replacement'.",
+            ],
+            0,
+        )
+        .await;
+    assert_eq!(completed["tool_call_count"], 2);
+    assert_eq!(project_check(&completed)["outcome"], "passed");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "replacement");
+    assert_eq!(fixture.json(&["sessions", "show", id, "--json"], 0).await, before);
 }
 
 #[tokio::test]

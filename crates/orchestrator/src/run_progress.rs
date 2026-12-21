@@ -7,7 +7,39 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use camino::Utf8PathBuf;
 use concerto_core::ids::Ulid;
 use concerto_core::recording::RecordingIntegrity;
-use concerto_core::types::{AgentOutput, ProviderMetrics, ToolExecutionSummary};
+use concerto_core::types::{
+    AgentOutput, ProviderMetrics, ToolExecutionSummary, VerificationOutcome, VerificationSummary,
+};
+
+/// Public check metadata. Do not serialize verifier output, captured test
+/// logs, absolute project roots or raw harness arguments in automation JSON.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct VerificationCheck {
+    pub verifier: String,
+    pub command: String,
+    pub path: Option<Utf8PathBuf>,
+    pub outcome: Option<VerificationOutcome>,
+    pub inconsistent: bool,
+    pub exit_code: Option<i32>,
+    pub duration_ms: Option<u64>,
+    pub incomplete: Option<bool>,
+}
+
+impl From<&VerificationSummary> for VerificationCheck {
+    fn from(check: &VerificationSummary) -> Self {
+        Self {
+            verifier: check.verifier.clone(),
+            command: check.command.clone(),
+            path: check.path.is_relative().then(|| check.path.clone()),
+            // A legacy display flag cannot establish a typed pass.
+            outcome: check.outcome,
+            inconsistent: check.computed_inconsistent(),
+            exit_code: check.exit_code,
+            duration_ms: check.duration_ms,
+            incomplete: check.detail.as_ref().map(|result| result.incomplete),
+        }
+    }
+}
 
 /// Facts observed for this invocation only. A missing session means startup
 /// never returned one. Cancellation can leave an in-flight effect unknown.
@@ -18,6 +50,9 @@ pub struct RunEvidence {
     pub files_modified: Vec<Utf8PathBuf>,
     pub tool_call_count: u32,
     pub tool_events: Vec<ToolExecutionSummary>,
+    /// None until a verification snapshot is available. An empty snapshot
+    /// means the returned output contained no checks.
+    pub verification: Option<Vec<VerificationCheck>>,
     pub provider_metrics: Vec<ProviderMetrics>,
     pub recording_integrity: Option<RecordingIntegrity>,
 }
@@ -30,6 +65,7 @@ impl From<AgentOutput> for RunEvidence {
             files_modified: output.files_modified,
             tool_call_count: output.tool_call_count,
             tool_events: output.tool_events,
+            verification: Some(output.verification.iter().map(VerificationCheck::from).collect()),
             provider_metrics: output.provider_metrics,
             recording_integrity: output.recording_integrity,
         }
@@ -81,6 +117,11 @@ impl RunObserver {
         self.state().provider_metrics = metrics.to_vec();
     }
 
+    pub(crate) fn verification(&self, checks: &[VerificationSummary]) {
+        let checks = checks.iter().map(VerificationCheck::from).collect();
+        self.state().verification = Some(checks);
+    }
+
     pub(crate) fn recording(&self, health: RecordingIntegrity) {
         self.state().recording_integrity = Some(health);
     }
@@ -100,6 +141,25 @@ impl RunObserver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verification_snapshot_drops_output_and_preserves_unknown_outcomes() {
+        let mut progress = RunProgress::default();
+        let run = progress.begin();
+        assert!(run.state().verification.is_none());
+        let mut check = VerificationSummary::passed(
+            std::env::current_dir().unwrap().to_string_lossy().as_ref(),
+            "eval",
+            "private result",
+        );
+        check.outcome = None;
+        run.verification(&[check]);
+        let saved = serde_json::to_value(progress.into_evidence().verification).unwrap();
+        assert_eq!(saved.as_array().unwrap().len(), 1);
+        assert!(saved[0]["outcome"].is_null());
+        assert!(saved[0]["path"].is_null());
+        assert!(!saved.to_string().contains("private"));
+    }
 
     #[test]
     fn progress_carries_only_the_current_invocation_across_rounds() {

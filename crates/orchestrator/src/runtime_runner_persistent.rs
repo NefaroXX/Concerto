@@ -17,7 +17,7 @@ use crate::session_manager::{
 
 pub use crate::attachments::{AttachmentInfo, FileSelection, MAX_FILES};
 use crate::run_progress::RunObserver;
-pub use crate::run_progress::{RunEvidence, RunProgress};
+pub use crate::run_progress::{RunEvidence, RunProgress, VerificationCheck};
 pub use crate::runtime_runner_impl::{
     init_memory_system, memory_enabled, ActiveMemoryServices, AgentRunRequest, InspectionMode,
     SharedServices,
