@@ -3982,3 +3982,38 @@ user workflows in the [harness review](harness-review.md).
   6,287 tests, with zero failures and 17 ignored. Rechecked all 873 inputs,
   the 65 benchmark cases and 13 Python tests. Deny, audit and the complete
   audit validator passed. The 68 H28 warnings matched the prior scan.
+
+## 2026-12-21 — H50, interruption and error reporting
+
+- Submitted inspection as [PR #388](https://github.com/NefaroXX/Concerto/pull/388)
+  at `c759766`. Started the interruption work on a separate branch.
+- In an isolated project a loopback model made one paid call, requested
+  a file write and then stalled. The CLI timed out with exit 6. The file
+  existed and SQLite held 10 input and 3 output tokens. Stdout reported
+  no session, usage, tool calls or edits. The terminal event had no ID.
+  Repeated with a denied write. The default shell security gate requested
+  approval for that ordinary write, contrary to the CLI documentation.
+- Added an invocation-scoped observer. It records the session once started,
+  cumulative provider usage, recorder outcomes and single-agent tool
+  attempts and edits. Errors share the same evidence rendering as normal
+  outcomes. A pre-session rejection still has no session. Recorded totals
+  belong to this turn even if a separate conversation is active.
+- Replaced the detached timer with a cancellation-aware wait that owns the
+  invocation until it returns or the ten-second cleanup grace expires.
+  Ctrl+C and Unix SIGTERM report `cancelled` and exit 130 and 143.
+  Paused-clock tests cover a stalled runner, a late success, an immediate
+  signal and a finished run with no lingering timer.
+- All 51 targeted checks passed. Real CLI tests stop a second request after
+  a first confirmed or refused edit. Verified the signal status, stdout,
+  ordered tool summaries, terminal event, recorder results and session
+  totals. Repeated both manual probes with the rebuilt binary. Both showed
+  10 input and 3 output tokens, one attempt and the right session. Only the
+  accepted edit appeared in modified files. The logs use
+  `target/harness-reliability/h50-before-*` and `h50-after-*`.
+  Started all 18 stages as `h50-ci`.
+- Saved the observer in `e4f66b0` and the CLI lifecycle in `28a4777`.
+  The complete rerun passed all 18 stages. Checked 875 inputs, 6,294
+  passing tests with zero failures and 17 ignored, 65 benchmark cases,
+  13 Python tests and both supply-chain gates. The same 68 H28 duplicate
+  warnings remained. Pushed a separate topic branch based on the reviewed
+  #388 tip while its hosted checks were running.
