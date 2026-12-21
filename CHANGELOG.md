@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Preserve observed session IDs, usage, recording results and single-agent
+  tool activity when `run` fails or times out. Ctrl+C and Unix SIGTERM
+  now request cancellation during execution and produce terminal reports.
 - Ask questions with `run --read-only` or request an advisory implementation
   plan with `run --plan`. Both modes limit tools to filesystem reads and
   skip project commands. Ordinary work now stops after one correction for
@@ -34,7 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   drops, failed writes, worker failures and failed outcome persistence produce
   an incomplete recording warning without rewriting the model's reply or task
   status. Headless JSON and reports expose `recording`; responses without a
-  runtime output explicitly report `unknown`.
+  recording results explicitly report `unknown`.
 - **Accurate specialist request accounting.** Paid text-tool repair requests
   remain charged when repair fails or exhausts its budget. Reused or cloned
   fallback contexts reset attempt-local usage, preventing a later dispatch
@@ -97,13 +100,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   external orchestrators (`crates/cli/src/dispatch/run.rs`): the prompt comes
   from an argument, `-`, or piped stdin — a terminal with no prompt fails fast
   — with `-p/--project DIR`, `-m/--multi-agent`, `-f/--fast`,
-  `--timeout SECS`, and `--approvals deny|auto`. The default `deny` posture is
-  fail-closed: any policy-gated action is refused and the run reports
-  `awaiting_approval` (under the single-agent authority model ordinary local
-  mutations are auto-allowed, so only Consequential actions — network egress,
-  destructive filesystem/shell operations, secrets, installs — reach the
-  gate), while `auto` is an explicit opt-in that still flows through the
-  policy engine and the audit log. `--json` emits exactly one compact object
+  `--timeout SECS`, and `--approvals deny|auto`. The default `deny` posture
+  refuses actions that need approval. This can include local edits under
+  shell security. The `auto` setting is an explicit opt-in and still
+  uses policy and the audit log. `--json` emits one compact object
   on stdout (`mode`, `status`, `session_id`, `final_message`,
   `files_modified`, `tool_call_count`, `tokens_in`, `tokens_out`, `cost_usd`)
   with diagnostics on stderr; argument-parse errors are the one path that
@@ -126,7 +126,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `tool_calls` is `[]` for multi-agent runs. `--report-path FILE` writes, at
   the end of every outcome (done/error/needs_user/awaiting_approval/blocked/
   iteration_cap/timeout), the stdout object plus an ordered `tool_calls`
-  array (`[]` for multi-agent, error and timeout outcomes) to a
+  array (`[]` for multi-agent runs) to a
   truncate-created mode-`0600` file; a failed report write warns on stderr
   and does not change the outcome or exit code. The stdout JSON additionally
   always carries `run_id` and `provider_error_class` (`null` when not

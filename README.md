@@ -369,8 +369,12 @@ for specialist assignments and fallback behavior.
   bad `--timeout`, or a missing `--project` directory — which reports on
   stderr and exits 1. Text mode prints the final message on stdout and
   `status: … (exit N)` plus the session/files summary on stderr.
-- **Exit codes:** `0` done, `1` error, `2` needs_user, `3` awaiting_approval,
-  `4` blocked, `5` iteration_cap, `6` timeout.
+- **Exit codes** are `0` done, `1` error, `2` needs_user, `3` awaiting_approval,
+  `4` blocked, `5` iteration_cap and `6` timeout. During execution, Ctrl+C
+  exits `130` and Unix SIGTERM exits `143`. Both report `cancelled`.
+  [Interrupted runs](docs/cli-settings.md#interrupted-runs) retain the session
+  ID once available and report observed usage and single-agent edits.
+  Inspect the workspace before retrying an interrupted action.
 - **Observability for orchestrators.** Three opt-in, file-based side channels —
   stdout stays reserved for the single result object. A value starting with
   `-` is rejected for all three (mid-form missing-value guard), and
@@ -390,19 +394,16 @@ for specialist assignments and fallback behavior.
     `run_finished`. Multi-agent tool activity is visible here even though the
     report's `tool_calls` is `[]` for multi-agent runs.
   - `--report-path FILE` — at the end of *every* run outcome
-    (done/error/needs_user/awaiting_approval/blocked/iteration_cap/timeout) a
-    JSON report: the stdout object plus an ordered `tool_calls` array
-    (per-tool-call trace; `[]` for multi-agent, error, and timeout outcomes).
+    it writes the stdout object plus an ordered `tool_calls` array.
+    This includes observed single-agent attempts on errors and interruptions.
+    Multi-agent traces are available through `--events-json`.
     Truncate-created mode `0600` (unix). A failed report write warns on
     stderr and does not change the run outcome or the exit code.
-- **Approvals.** The default `--approvals deny` is fail-closed: any
-  policy-gated action is refused and the run surfaces as `awaiting_approval`
-  (exit 3). Under the single-agent authority model ordinary local mutations
-  are already auto-allowed; only Consequential actions (network egress,
-  destructive filesystem/shell operations, secrets, installs) still reach this
-  gate. `--approvals auto` is the explicit opt-in for trusted non-interactive
-  environments: it warns on stderr and still flows through the policy engine
-  and the audit log.
+- **Approvals.** With the default `--approvals deny`, a request for
+  approval is refused. This can include ordinary file writes under the
+  configured shell security settings. A run that stops for approval reports
+  `awaiting_approval` (exit 3). Use `--approvals auto` only in trusted
+  environments. Explicit policy denials still apply.
 - **Configuration.** Providers and settings come from the normal layered
   configuration (see [Configuration](#configuration)) — no headless-specific
   setup, and no config editing. Runs persist to the same sessions/audit

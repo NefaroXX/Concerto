@@ -216,11 +216,10 @@ that object: the message goes to stderr and the exit code is 1. Text mode
 prints the final message on stdout and `status: … (exit N)` plus the
 session/files summary on stderr.
 
-Exit codes: `0` done · `1` error · `2` needs_user · `3` awaiting_approval ·
-`4` blocked · `5` iteration_cap · `6` timeout. `--timeout SECS` bounds the
-agent loop after startup: on expiry the process exits with code 6 shortly
-after, but total wall time can exceed the value by startup plus teardown
-(worst on a cold memory / fastembed model cache).
+Exit codes are `0` done, `1` error, `2` needs_user, `3` awaiting_approval,
+`4` blocked, `5` iteration_cap and `6` timeout. Ctrl+C exits `130` and
+Unix SIGTERM exits `143` during execution. See
+[interrupted runs](#interrupted-runs) for cancellation and cleanup.
 
 The three observability flags are opt-in, file-based side channels — stdout
 stays reserved for the single result object. A value starting with `-` is
@@ -242,10 +241,10 @@ rejected with a dedicated message.
   path is a normal error outcome (exit 1) reported through the usual JSON
   contract.
 - **`--report-path FILE`** — at the end of *every* run outcome
-  (done/error/needs_user/awaiting_approval/blocked/iteration_cap/timeout),
-  writes a JSON report: the stdout object plus an ordered `tool_calls` array
-  (per-tool-call trace of the single-agent run; `[]` for multi-agent, error
-  and timeout outcomes). Truncate-created mode `0600` (unix). A failed report
+  it writes the stdout object plus an ordered `tool_calls` array. This
+  includes single-agent attempts observed before an error, timeout or
+  cancellation. Multi-agent runs report `[]`. Output is truncate-created
+  with mode `0600` on Unix. A failed report
   write warns on stderr and does not change the run outcome or the exit code.
 
 The stdout JSON and report carry `recording.status` independently of the task's
@@ -256,26 +255,42 @@ integrity status was saved. A successful task keeps its execution status and
 exit code even when recording is incomplete; its human summary includes a
 warning. Require both `status == "done"` and `recording.status == "complete"`
 when automation needs completed work with both recordings intact. Separate
-provider-history, spend and policy-audit writes are outside this status. Error and
-timeout responses report recording as `unknown`; inspect the session's
-`RecordingFinished` events for any terminal recorder reports saved during cleanup.
-The optional event export is a separate subscriber and cannot certify session
-recording integrity.
+provider-history, spend and policy-audit writes are outside this status.
+Error and timeout responses include the recorder results when cleanup
+completed. Missing results are `unknown`. Inspect the session's
+`RecordingFinished` events for saved recorder reports. The optional event
+export is a separate subscriber and cannot certify session recording integrity.
 
-The default `--approvals deny` is fail-closed: any action that reaches the
-approval gate is refused and the run reports `awaiting_approval` (exit 3).
-Under the single-agent authority model ordinary local mutations are already
-auto-allowed, so only Consequential actions — network egress, destructive
-filesystem/shell operations, secrets, installs — reach that gate.
-`--approvals auto` is the explicit opt-in for trusted non-interactive
-environments: it warns on stderr and still flows through the policy engine
-and the audit log.
+The default `--approvals deny` refuses actions that need approval. The
+shell security settings can require approval for an ordinary file write.
+When approval blocks completion, the run reports `awaiting_approval`
+(exit 3). A timeout, signal or runtime error can still stop the run.
+`--approvals auto` consents to approval requests in trusted environments.
+It warns on stderr and leaves explicit policy denials in force.
 
 Runs read the layered configuration and write to the same sessions/audit
 database as the TUI, so they can be inspected afterwards with
 `concerto sessions show SESSION_ID`, `concerto sessions events SESSION_ID`,
 `concerto audit SESSION_ID --json`, and
 `concerto sessions runtime SESSION_ID --json`.
+
+## Interrupted runs
+
+`--timeout SECS` starts after CLI setup. Expiry reports `timeout` (exit 6).
+While the agent is running, Ctrl+C or Unix SIGTERM reports `cancelled` (exit
+130 or 143). The CLI requests cancellation and gives the runner up to ten
+seconds to settle usage, flush history and close the recorders. The stop
+reason wins even if the runner finishes during cleanup. Startup, blocking
+system calls and final output can add wall time.
+
+Use the returned `session_id` to inspect the correct conversation with
+`concerto sessions show ID --json`. The ID stays null if startup did not
+return a session. Single-agent output includes completed provider usage
+and observed tool attempts, including refused actions. A refused write
+does not add a modified file. The coordinator can supply settled metrics
+on an error. An interrupted action may have an unknown result, especially
+if cleanup ran out of time. Check files and history before retrying.
+Cancellation leaves completed edits in place.
 
 ## Inspection and planning
 

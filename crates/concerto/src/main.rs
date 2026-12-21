@@ -124,7 +124,7 @@ DEFAULT BEHAVIOR:
 CLI SUBCOMMANDS:
     concerto --cli projects <list|current|use>
     concerto --cli sessions <list|show|events|cache|runtime|resume|prune>
-    concerto --cli providers list
+    concerto --cli providers list [--json]
     concerto --cli logs <path|show>
     concerto --cli config <show|get|keys|set|unset|path|init|doctor|help>
     concerto --cli agents <list|show|import|set|clone|remove>
@@ -140,7 +140,9 @@ CLI SUBCOMMANDS:
     concerto run [PROMPT] [OPTIONS]
         Run one agent task headlessly (PROMPT or `-` reads stdin) and exit
         with a status code 0 done | 1 error | 2 needs_user |
-        3 awaiting_approval | 4 blocked | 5 iteration_cap | 6 timeout.
+        3 awaiting_approval | 4 blocked | 5 iteration_cap | 6 timeout |
+        130 interrupted | 143 terminated (Unix).
+        Use --read-only for questions or --plan for an advisory proposal.
         See `concerto run --help`.
 
 CLI commands automatically select CLI mode when the 'cli' feature is enabled.
