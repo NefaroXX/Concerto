@@ -43,6 +43,9 @@ use futures::future::BoxFuture;
 use serde_json::{json, Value};
 use time::format_description::well_known::Rfc3339;
 
+// Keep teardown bounded even if a database operation or model download stalls.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+
 /// Heartbeat cadence for the `--events-json` progress file (fixed contract
 /// constant: one heartbeat line every 10s while the run is active).
 const EVENTS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
@@ -260,14 +263,9 @@ fn run_request(request: RunRequest) -> anyhow::Result<RunOutcome> {
     };
     let rt = tokio::runtime::Runtime::new()?;
     let outcome = rt.block_on(execute(options));
-    // Memory (fastembed) initialization runs on a `spawn_blocking` worker that
-    // can park indefinitely on a stalled model download. Dropping the runtime
-    // here would join that worker and hang the process after a `--timeout`
-    // fire, so report writing / emit / exit would never run. The outcome is
-    // already captured; shut the runtime down in the background (no join) so
-    // the timeout contract always reaches the caller. This is the only runtime
-    // created on the `run_request` path.
-    rt.shutdown_background();
+    // Allow workers to finish, but never join a stalled fastembed download
+    // indefinitely after an interruption.
+    rt.shutdown_timeout(SHUTDOWN_GRACE);
     outcome
 }
 
@@ -609,19 +607,31 @@ impl ApprovalSink for DenyRecordingSink {
 async fn execute(options: RunOptions) -> anyhow::Result<RunOutcome> {
     let config_path = concerto_config::default_config_path();
     let config = concerto_config::load_config(config_path.as_ref(), Some(&options.project))?;
-    let session_manager = Arc::new(
-        ProjectSessionManager::connect_with_config(SessionManagerConfig {
+    let store = Arc::new(
+        concerto_sessions::SqliteSessionStore::connect()
+            .await
+            .map_err(|error| anyhow::anyhow!("could not open session database: {error}"))?,
+    );
+    let session_manager = Arc::new(ProjectSessionManager::new(
+        store.clone(),
+        SessionManagerConfig {
             git_auto_init: config
                 .tool_settings
                 .as_ref()
                 .is_none_or(|settings| settings.git_auto_init),
-        })
-        .await
-        .map_err(|error| anyhow::anyhow!("could not open session database: {error}"))?,
-    );
+        },
+    ));
     let runner =
         Arc::new(SharedAgentRunner { selection: options.session, inspection: options.inspection });
-    Ok(execute_with_signal(options, runner, config, Some(session_manager), control::signal()).await)
+    let mut outcome =
+        execute_with_signal(options, runner, config, Some(session_manager), control::signal())
+            .await;
+    // A pool drop only requests shutdown. Keep the data lock and the runtime
+    // alive while SQLite closes, including on failed session selection.
+    if tokio::time::timeout(SHUTDOWN_GRACE, store.close()).await.is_err() {
+        outcome.stderr.push("warning: timed out closing the session database".into());
+    }
+    Ok(outcome)
 }
 
 /// Testable core: build the request/services around an injected runner and map

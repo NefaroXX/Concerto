@@ -24,11 +24,18 @@ tasks. They supply no evidence about relative quality or speed.
 | Use automation | Pipe input, bound runtime, stop a run, consume progress and get an unambiguous terminal result including spend and affected files. | H01, H05, H12, H50, H51, R4–R6. Real CLI probes cover accepted and denied edits, interrupts, private exports and colliding paths. |
 | Supply context | Attach chosen source ranges, apply trusted local instructions in scope, understand omissions and stay within a bounded context. | H08, H09, H40. Check nested workspaces and sensitive paths. |
 | Inspect and plan | Explore a codebase and review a change with an enforceable read-only boundary. Make any later writes separately reviewable. | H48. Check single-request answers, plans, command and write refusals, checkpoint preservation and bounded retries in headless work. |
-| Edit and verify | Search, read and precisely modify existing files, handle ambiguity, preserve unrelated edits and run meaningful verification. | H02–H07, H15–H17, H46, H49, H52, H53. Git, Makefile and exact-edit probes cover preservation, approval, ambiguity, concurrent draft changes, replay and verification. Check large-file navigation and project search. |
+| Edit and verify | Search, read and precisely modify existing files, handle ambiguity, preserve unrelated edits and run meaningful verification. | H02–H07, H15–H17, H46, H49, H52–H55. Git, Makefile and exact-edit probes cover preservation, approval, ambiguity, concurrent draft changes, replay and verification. Tests cover scoped reads on a 35,817-line file, recursive search, policy and incomplete results. |
 | Recover and inspect | Find past work, inspect and independently continue a checkpoint, see durable failure information and avoid replaying an unknown effect. | ADR-87, R5. Check discovery and recovery after crashes. |
 | Work across interfaces | Get consistent behavior from desktop, terminal and automation for selection, instructions, permissions, cancellation and evidence. | ADR-84. Check each entry point for bypasses. |
 | Extend and delegate | Use tools, plugins, skills, MCP and specialist agents under the same project, budget and cancellation boundaries. | H42–H43. Check failures during startup, handoff and cleanup. |
 | Measure success | Reproduce outcomes on isolated fixtures, account for failures and skipped tests, distinguish offline checks from live model quality. | H10–H11, H16. Check representative user tasks and the evaluation runner. |
+
+The H64 policy review found that two different patterns could share a
+cache key, changing whether a protected read was denied. Separate indexes
+and explicit rejection of invalid patterns now cover both rule orders.
+The tests also exercise unresolved links, permission decisions, time
+windows, rate limits, reservations and cancellation. Keep mutation coverage
+beside functional tests when changing these rules.
 
 Prioritize incorrect side effects and context loss, then missing controls,
 then time and cost. Use isolated projects, real SQLite stores and loopback

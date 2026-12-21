@@ -14,9 +14,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Cranelift/async feature set and disabled memory64 configuration. Replace
   yanked owned_ttf_parser and pin-project-lite lockfile versions with 0.25.3
   and 0.2.19, respectively, with ab_glyph 0.2.33 for parser compatibility.
+- Keep path globs separate from regular expressions in policy rules.
+  Refuse invalid rules, check links again after a missing path returns
+  to an existing directory, and honor cancellation before rate or
+  shell permission checks.
 
 ### Added
 
+- Search project text or paths recursively under the user's file policy.
+  The CLI also supports provider-free recursive search and line selection.
+  Results report skipped files and incomplete searches.
+- Read selected lines in the normal and inspection modes. Pages preserve
+  complete lines and report the file revision and continuation position.
+  Whole reads are capped at 1 MiB and paged sources at 8 MiB.
 - Recheck workspace edits and deletions after approval. Create-only writes
   refuse an intervening file, and stale operations preserve the new content.
 - Replace one exact text match with the filesystem tool. Concerto checks
@@ -197,6 +207,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rows still accumulate.
 
 ### Fixed
+
+- Prevent an intermittent Linux CLI crash after printing a session error.
+  Headless runs now drain the session database before runtime shutdown,
+  with bounded waits for stalled workers.
 
 - Reject missing or incompatible provider selections before inference.
   Single-agent and coordinator runs use the same model selection, including

@@ -82,7 +82,7 @@ jobs:
         working-directory: repo
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           path: repo
 
@@ -135,7 +135,7 @@ jobs:
 
       - name: Upload harness session (case logs and per-case reports)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: mutation-gate-fixtures-session
           if-no-files-found: warn
@@ -161,7 +161,7 @@ jobs:
         working-directory: repo
     steps:
       - name: Checkout repository (full history, merge ref)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           path: repo
           # The runner diffs merge-base(<base>, HEAD): the PR base commit must
@@ -263,6 +263,11 @@ jobs:
       - name: Run the mutation gate (budgeted, diff-scoped)
         env:
           BASE_REF: ${{ steps.base.outputs.base }}
+          # Each mutation changes one expression. Reuse compilation only in
+          # this worker's private scratch copy, with debug assertions intact.
+          CARGO_INCREMENTAL: "1"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
         run: |
           set -euo pipefail
           report_dir="$GITHUB_WORKSPACE/mutation-gate/report"
@@ -344,7 +349,7 @@ jobs:
       # deliberately excluded because it can be gigabytes of build output.
       - name: Upload gate report, logs and raw outcomes
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: mutation-gate-pilot-report
           if-no-files-found: warn

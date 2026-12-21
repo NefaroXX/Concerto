@@ -123,6 +123,37 @@ impl HarnessService {
         Ok(())
     }
 
+    /// A text excerpt carries its full-file hash and line metadata. Keep it
+    /// separate from editable documents to prevent accidental partial saves.
+    pub async fn workspace_lines(
+        &self,
+        path: &str,
+        first: usize,
+        last: usize,
+        cancel: CancellationToken,
+    ) -> Result<Value, HarnessServiceError> {
+        let input = json!({
+            "operation": "read", "path": path, "start_line": first, "end_line": last,
+        });
+        Ok(self.invoke_executor("filesystem", input, cancel).await?.data)
+    }
+
+    /// Search a project-relative directory using the same governed reads
+    /// and bounded results that the agent sees.
+    pub async fn workspace_search_tree(
+        &self,
+        path: &str,
+        query: &str,
+        paths_only: bool,
+        cancel: CancellationToken,
+    ) -> Result<Value, HarnessServiceError> {
+        let input = json!({
+            "operation": "search", "path": path, "query": query,
+            "search_in": if paths_only { "paths" } else { "content" },
+        });
+        Ok(self.invoke_executor("filesystem", input, cancel).await?.data)
+    }
+
     /// Literal, case-sensitive search over explicitly selected files. Failed
     /// reads remain errors: an inaccessible file cannot masquerade as no matches.
     pub async fn workspace_search(

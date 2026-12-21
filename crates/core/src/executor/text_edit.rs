@@ -48,6 +48,11 @@ fn replace_once(text: &str, old: &str, new: &str) -> Result<String, ToolError> {
 /// Validate caller-supplied preconditions before audit, approval and WAL
 /// capture. Tool implementations check again when invoked directly.
 pub fn validate_text_mutation(input: &Value) -> Result<(), ToolError> {
+    if input["operation"] != "read"
+        && (!input["start_line"].is_null() || !input["end_line"].is_null())
+    {
+        return Err(invalid("start_line and end_line only apply to reads"));
+    }
     let create_only = match &input["create_only"] {
         Value::Bool(value) => *value,
         Value::Null => false,

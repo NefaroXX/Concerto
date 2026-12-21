@@ -736,6 +736,76 @@ async fn refusing_linked_outputs_preserves_the_report_warning_contract() {
 }
 
 #[tokio::test]
+async fn recursive_search_works_in_inspection_without_sending_ignored_text() {
+    let stream = tool_stream(
+        "filesystem",
+        json!({
+            "operation":"search","path":".","query":"search-target"
+        }),
+    );
+    let mut fixture = Fixture::scripted(Some(stream)).await;
+    let src = fixture.project.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join(".gitignore"), "secret.txt\n").unwrap();
+    std::fs::write(src.join("file.rs"), "unrelated-line\nsearch-target expected-proof\n").unwrap();
+    std::fs::write(src.join("secret.txt"), "search-target ignored-proof").unwrap();
+    let report = fixture
+        .json(
+            &["run", "--new", "--read-only", "--json", "--timeout", "20", "Find search-target."],
+            0,
+        )
+        .await;
+    assert_eq!(report["tool_call_count"], 1);
+    let first = fixture.requests.try_recv().unwrap();
+    assert!(first["tools"].to_string().contains("search_in"));
+    let second = fixture.requests.try_recv().unwrap();
+    let messages = second["messages"].to_string();
+    assert!(messages.contains("expected-proof") && messages.contains("src/file.rs"), "{messages}");
+    assert!(!messages.contains("ignored-proof") && !messages.contains("unrelated-line"));
+    assert_eq!(report["files_modified"], json!([]));
+}
+
+#[tokio::test]
+async fn read_page_delivers_only_the_requested_lines_in_inspection_mode() {
+    let stream = tool_stream(
+        "filesystem",
+        json!({
+            "operation":"read","path":"notes.txt","start_line":2,"end_line":2
+        }),
+    );
+    let mut fixture = Fixture::scripted(Some(stream)).await;
+    let original = "neighbor-alpha\r\nselected-line\r\nneighbor-omega";
+    let file = fixture.project.join("notes.txt");
+    std::fs::write(&file, original).unwrap();
+    let report = fixture
+        .json(
+            &[
+                "run",
+                "--new",
+                "--read-only",
+                "--json",
+                "--timeout",
+                "20",
+                "Explain line 2 of notes.txt.",
+            ],
+            0,
+        )
+        .await;
+    assert_eq!(report["tool_call_count"], 1);
+    let first = fixture.requests.try_recv().unwrap();
+    let tools = first["tools"].to_string();
+    assert!(tools.contains("start_line") && tools.contains("end_line"));
+    let second = fixture.requests.try_recv().unwrap();
+    let messages = second["messages"].to_string();
+    assert!(
+        messages.contains("selected-line") && messages.contains("next_start_line"),
+        "{messages}"
+    );
+    assert!(!messages.contains("neighbor-"), "{messages}");
+    assert_eq!(std::fs::read(&file).unwrap(), original.as_bytes());
+}
+
+#[tokio::test]
 async fn exact_edit_routes_a_single_change_through_the_real_tool_loop() {
     let stream = tool_stream(
         "filesystem",
@@ -1084,6 +1154,28 @@ async fn detached_run_resumes_by_id_without_steering_another_conversation() {
     assert!(active_wire.contains(OBLIGATION));
     assert!(!active_wire.contains(FIRST));
     assert!(!fixture.root.path().join("data/concerto/projects.json").exists());
+}
+
+// A valid JSON error can still be followed by a signal during native
+// teardown. Require the actual exit status and an immediately reusable DB.
+#[tokio::test]
+async fn rejected_runs_exit_cleanly_and_leave_the_database_reusable() {
+    let mut fixture = Fixture::new().await;
+    let missing = ulid::Ulid::new().to_string();
+    for selector in [missing.as_str(), "active", missing.as_str()] {
+        let result = fixture
+            .command(&["run", "--resume", selector, "--json", "--timeout", "5", "Continue"], 1)
+            .await;
+        let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["status"], "error");
+        assert!(report["session_id"].is_null());
+        assert!(report["final_message"].as_str().unwrap().contains("session not found"));
+        assert!(result.stderr.is_empty(), "{}", String::from_utf8_lossy(&result.stderr));
+    }
+    fixture.assert_no_requests();
+    let id = fixture.seed(&[history_message("User", OBLIGATION.into())]).await;
+    let state = fixture.json(&["sessions", "list", "--json"], 0).await;
+    assert_eq!(state["active_session_id"], id.to_string());
 }
 
 #[tokio::test]

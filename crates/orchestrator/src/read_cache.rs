@@ -178,6 +178,11 @@ mod tests {
             None,
             "extra keys (range/options/glob/recursive) force fresh execution"
         );
+        for field in ["start_line", "end_line"] {
+            let mut page = read_args("read", "a.md");
+            page[field] = serde_json::json!(1);
+            assert!(plain_single_path_read("filesystem", &page).is_none());
+        }
         assert_eq!(
             plain_single_path_read("filesystem", &read_args("read", "")),
             None,

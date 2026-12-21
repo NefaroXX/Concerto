@@ -160,7 +160,7 @@ pub(crate) fn is_filesystem_read(action: &PolicyAction<'_>) -> bool {
     }
     matches!(
         action.input.get("operation").and_then(serde_json::Value::as_str),
-        Some("read") | Some("list") | Some("exists")
+        Some("read") | Some("list") | Some("exists") | Some("search")
     )
 }
 

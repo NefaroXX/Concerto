@@ -4100,3 +4100,176 @@ user workflows in the [harness review](harness-review.md).
   6,317 passing tests, zero failures and 17 ignored, with 65 benchmark cases
   and 13 Python checks. Both supply-chain gates passed. All 68 H28 warnings
   matched the prior run.
+
+## 2026-12-21 — H54, bounded reads and line ranges
+
+- Added inclusive line selections to the normal and inspection filesystem
+  schemas. Complete files have a 1 MiB limit. Page reads cap the source at
+  8 MiB and the response at 400 whole lines and 64 KiB. Byte and line
+  bounds are explicit. The raw revision covers the entire source. A page
+  never enters the ordinary whole-file cache. Reads check both metadata
+  and the actual byte count to bound files that grow during access.
+- All 155 targeted checks passed. Coverage includes CRLF, multibyte text,
+  limits, cancellation, staged changes, a fresh disk read and request
+  isolation. A separate loopback CLI probe selected lines 34,816–34,817
+  from a 1,168,918-byte, 35,817-line file. The provider saw the exact
+  two lines, full hash and next position. Both neighboring markers were
+  absent. The audit showed one allowed, completed read and no writes.
+  See `target/harness-reliability/h54-after.log` and the full `h54-ci` run.
+
+### Project trust investigation
+
+- In a temporary home and project with two fictitious `.invalid` providers,
+  ran `providers list --json` without credentials or network requests.
+  The default changed from the user provider to a project-defined one
+  when `.concerto.toml` appeared. The shared loader applied the project
+  table automatically. Recorded `h57-before.log`. Prioritize this before
+  integrating explicit file attachments.
+
+### H54 verification
+
+- Saved `f5bc727`. All 18 stages passed on 879 verified inputs. Counted
+  6,320 passing tests, zero failures and 17 ignored, with 65 benchmark cases
+  and 13 Python checks. Both supply-chain gates passed. Compared all 68
+  duplicate-version warnings with H53 and found no changes.
+
+### Integration through #389
+
+- #388 passed all 14 post-merge jobs on `7bb6493`. Reviewed and merged
+  #389 at `635c1cc` after all 12 PR jobs passed. Verified both parents and
+  the exact reviewed tree. Started post-merge monitoring and opened #390
+  for H52–H53 at `c100be7`.
+
+## 2026-12-21 — H55, recursive search through the filesystem policy
+
+- Added recursive literal and path search to the agent, inspection and
+  provider-free CLI. A search uses the registered filesystem tool. Every
+  listing and file read, including each scoped ignore file, passes through
+  the executor with fresh authorization and an audit record. A refusal,
+  approval timeout or cancellation stops the search.
+- Reused the workspace `ignore` crate for nested rules, including parent
+  rules for narrow searches. Bounded traversal, per-file bytes, aggregate
+  content, output and directory listings. Do not scan incomplete listings
+  because they can hide ignore rules. Expose incomplete results for
+  non-text, oversized or unaddressable files and skipped links. Added
+  provider-free `workspace read --lines` using H54.
+- Initial focused run passed 148 tests. Added coverage for approval timeout,
+  lossy file names and an oversized directory. The expanded run passed
+  151. A loopback CLI request returned one matching line at line 2,
+  column 3. Neither ignored nor out-of-scope markers reached the request.
+  The SQLite audit contained both records for all seven authorizations
+  (search, three listings and three reads). See `h55-after.log` and
+  `h55-focused2.log` under `target/harness-reliability/`.
+
+### H64 policy review for #391
+
+- #390 passed all 14 post-merge checks on `11aaeb8` including macOS
+  replacement job `156883156909`. #391 reached 12 successful jobs at
+  `4fc5501`. Both macOS attempts had no runner. Mutation job
+  `156867575141` exhausted its 1,800-second budget after 142 of 239
+  cases. The partial report had 33 missed, 33 caught and 76 unviable.
+  Held the merge.
+- Reproduced all 239 locally with isolated incremental compilation and
+  no debug symbols. The full run took 1,430 seconds and found 65 missed,
+  81 caught and 93 unviable. See `mut391-a-report/gate-report.json`.
+- Five new boundary tests failed on the initial source. A regex could
+  collide with a path glob in the compiled map. An invalid deny pattern
+  could fall through to allow. Missing path components followed by a
+  parent step could leave a link unresolved. A cancelled ceiling request
+  or rate acquisition could still proceed.
+- `dcf662a` separates the indexes and rejects invalid rules. The path
+  check resolves existing links on re-entry. The rate limiter distinguishes
+  exhaustion from internal failures and checks cancellation first. Tests
+  cover tool-specific permissions, audit effects, pattern nesting, time
+  windows, accounting and rate limits. A single traversal replaces two
+  independent pattern walks. One word scan handles network executable
+  names. Keep the check for compound Git commands.
+- Passed 568 core tests and four doctests with warnings denied. All
+  targets passed core Clippy. All 21 mutation contract cases passed.
+  See `h64-regress-before.log`, `h64-core-b.log`, `h64-lint-a.log`
+  and `h64-contract.log` in `target/harness-reliability/`.
+- `2c4f32f` applies the measured Cargo settings only to the pilot's
+  private copy. No changes to target scope, timeouts, baseline, worker
+  count, tests or pinned mutation tool. With `274e6eb` the six workflows
+  use actions with supported Node runtimes. Verified action inputs and
+  ran actionlint 1.7.12. The release workflow was checked statically.
+- The first local workspace run caught a database lock warning. The second
+  plain audit printed a registry timeout despite exiting zero. Rejected
+  both results. Isolated the audit cache and seeded its public registry
+  index. Both online scans then passed without warnings or errors. See
+  `h64-audit-seeded.log`.
+
+- Mutation testing also exposed a test that could wait forever under a
+  paused clock when the limiter returned the wrong verdict. Reversing
+  `remaining == 0` triggered a 300-second timeout. With `88d4b0d`, the
+  same change failed at admission in 0.00 seconds. Restored and checked
+  the original implementation. All 568 core tests, four doctests and
+  Clippy passed. See `h64-guard-repro.log` and `h64-core-c2.log`.
+
+- The second full mutation run on `274e6eb` finished with 133 caught,
+  91 unviable, zero missed and the one timeout above. The gate correctly
+  reported an inconclusive result. The original 1,800-second limit stays.
+- Ran the 18 local stages again on `88d4b0d`. Verified 885 source and
+  configuration inputs, 6,353 passing Rust tests, 17 ignored, zero failures,
+  65 benchmark cases and 13 Python tests. Both online audits scanned 1,078
+  packages against 1,667 advisories without diagnostics. The 68 duplicate
+  warnings tracked under H28 matched H55 exactly. See `h64-ci3-results.json`.
+
+- The complete pilot on `88d4b0d` passed in 1,210 seconds. Of 225
+  mutations, 134 were caught and 91 could not compile. Zero missed, zero
+  timeouts. See `mut391-c-report/gate-report.json`.
+
+### Additional probes during the #391 rerun
+
+- H65. The isolated provider sent a partial response with a length or
+  filter stop, followed by a real usage frame. The CLI returned success.
+  A truncated tool turn even caused a read and a second request. After
+  correcting the provider decoder, a coordinator regression caught a
+  planning failure that still showed no provider class and zero cost.
+  Preserving the provider error and settled usage made all three CLI
+  regressions pass. See `h65-stop-before.log`, `h65-stop-after.log`,
+  `h65-cli-a.log` and `h65-cli-b.log`.
+- H66. In a separate worktree, search and fork passed four store tests,
+  two argument and display tests and two CLI tests. The SQL transaction
+  rolled back a simulated failure on the second message. A loopback
+  continuation of a five-message fork rejected an overwrite after an
+  outside change. A fresh read allowed the intended update. The source
+  still matched its original transcript. See `h66-gate-b.log`.
+- H67. The same stale-write probe printed an explanation for a prose-only
+  response after a real workspace conflict. Preserve the refusal in the
+  run summary and distinguish successful calls from failed attempts.
+  These follow-ups are separate from the #391 branch.
+
+### H68, reliable CLI shutdown and portable search tests
+
+- Investigated both failures on #391. On Linux the missing-session command
+  printed a valid error and then aborted. A second isolated run reproduced a
+  segmentation fault on invocation 1,713. The main thread was in OpenSSL
+  process cleanup and another thread was still in libcrypto teardown.
+- Initialize OpenSSL before SQLCipher in the Linux CLI. The existing
+  rust-openssl binding requests no exit handler on OpenSSL 1.1.1b and newer.
+  No package version changed. Explicitly close the primary session pool
+  under the data lock and bound both pool and worker shutdown.
+- The patched binary completed 3,000 missing-ID probes under allocator
+  stress, 1,500 missing-active probes and 500 session listings. Require
+  the actual exit code, valid output and a reusable store. An empty WAL
+  occasionally remained after a normal exit, so its presence alone cannot
+  identify a crash. A separate test holds a checked-out connection and
+  checks that closing waits for it and stops new clients.
+- On macOS, the original fixture failed at file creation with an illegal
+  byte sequence. Exercise the replacement character and backslash on Unix
+  and check both colliding directory entries together on Linux. The raw
+  byte spelling must never open the other file.
+
+- The local Linux run passed 6,356 workspace tests with 17 ignored,
+  formatting, warnings-denied Clippy, both supply-chain checks, workspace,
+  desktop, CLI and WASM builds, plus the launcher and cache probes.
+  The macOS fixture still needs a native runner.
+
+### H55 verification
+
+- Saved `1bd0c01`. All 18 stages passed on 883 verified inputs. Counted
+  6,331 passing tests, zero failures and 17 ignored, plus 65 benchmark
+  cases and 13 Python checks. Both supply-chain gates passed. The direct
+  core use of `ignore` changed no resolved versions. All 68 H28 warnings
+  matched the H54 run.
