@@ -65,6 +65,19 @@ An approval does not pin external resources referenced by the document,
 retract prompts already sent or terminate an ongoing request. Cancel the
 current run before withdrawing access. Review external resources separately.
 
+## Project instructions
+
+Enabling `project_context` shares global and project `AGENTS.md` contents
+with the provider. This is an explicit prompt input, loaded independently
+of tool calls and their read approvals. Root instruction files can change
+between runs even when `.concerto.toml` has an approved revision. Review
+unfamiliar checkouts and keep secrets out of instruction files.
+
+Concerto checks for regular files and refuses links at the final path
+component. The caller still controls ancestor directories. Hard links and
+in-place changes by another process remain possible. See the
+[loading rules](docs/cli-settings.md#project-instructions).
+
 ## Tool and policy boundary
 
 Registered calls pass through `ToolExecutor`, which applies spend checks,

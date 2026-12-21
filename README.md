@@ -487,6 +487,11 @@ Each approval covers one project directory and the exact file bytes.
 Use `concerto workspace trust revoke` to remove it. See
 [project settings and trust](docs/cli-settings.md#project-settings-and-trust).
 
+[Project instructions](docs/cli-settings.md#project-instructions) are
+opt-in. When enabled, Concerto reads regular user and project `AGENTS.md`
+files into a shared 32 KiB prompt section by default. Check the files
+before enabling this for unfamiliar projects.
+
 The optional `project_roots` list restricts which project directories can be
 opened. Set it as an array in the config file
 (`project_roots = ["/path/to/project"]`) or via the `CONCERTO_PROJECT_ROOTS`
