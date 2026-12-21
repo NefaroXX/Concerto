@@ -29,6 +29,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- [Team coordination](docs/agent-collaboration.md) now supports scheduled
+  dependencies, declared file reservations, optional reassignment and
+  persistent peer messages. Supervised execution workers receive one
+  assignment at a time. Strict verification requires independent review
+  and fresh project tests for reported team changes.
 - Find and fork saved project conversations with `sessions search` and
   `sessions fork`. Select an inclusive message number with `--through`.
 - Filter workspace searches by regular expression, case and file glob.
