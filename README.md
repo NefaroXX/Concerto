@@ -363,7 +363,9 @@ a separate work request. See
 To inspect files locally without choosing a provider, run
 `concerto workspace search "AgentLoop" crates --recursive --json` or
 `concerto workspace read Cargo.toml --lines 1-25 --json`. Check `complete`
-before relying on an empty search. See the
+before relying on an empty search. Add `--regex` to match patterns,
+`--ignore-case` for case-insensitive matching, or `--glob '*.rs'` to narrow
+a directory search to Rust files. See the
 [search limits](docs/cli-settings.md#workspace-files-and-context).
 
 **Choosing a model for one turn.** Run `concerto providers list --json`

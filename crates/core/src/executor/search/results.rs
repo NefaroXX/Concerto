@@ -1,3 +1,4 @@
+use super::pattern::{file_filter, flag, SearchPattern};
 use super::{invalid, CancellationToken, ToolError, ToolOutput, MAX_DEPTH};
 use serde_json::{json, Value};
 
@@ -6,16 +7,23 @@ const OUTPUT_BYTES: usize = 32 * 1024;
 pub(super) struct Query<'a> {
     pub directory: String,
     pub paths_only: bool,
-    term: &'a str,
+    pattern: SearchPattern<'a>,
+    pub filter: ignore::overrides::Override,
     limit: usize,
 }
 
 impl<'a> Query<'a> {
     pub fn parse(input: &'a Value) -> Result<Self, ToolError> {
         let term = input["query"].as_str().ok_or_else(|| invalid("search requires a query"))?;
-        if term.trim().is_empty() || term.len() > 256 || term.contains(['\n', '\r', '\0']) {
-            return Err(invalid("use a nonempty, single-line literal of at most 256 bytes"));
+        if term.trim().is_empty() || term.len() > 256 {
+            return Err(invalid("use a nonempty search query of at most 256 bytes"));
         }
+        let pattern = SearchPattern::new(
+            term,
+            flag(&input["regex"], "regex")?,
+            flag(&input["ignore_case"], "ignore_case")?,
+        )?;
+        let filter = file_filter(&input["glob"])?;
         let paths_only = match &input["search_in"] {
             Value::Null => false,
             Value::String(value) if value == "content" => false,
@@ -47,7 +55,7 @@ impl<'a> Query<'a> {
                 "search requires a visible project directory without parent traversal",
             ));
         }
-        Ok(Self { directory: parts.join("/"), paths_only, term, limit })
+        Ok(Self { directory: parts.join("/"), paths_only, pattern, filter, limit })
     }
 }
 
@@ -95,7 +103,7 @@ impl Results {
 
     pub fn path(&mut self, path: &str, query: &Query<'_>) {
         self.scanned += 1;
-        if path.contains(query.term) {
+        if query.pattern.find(path).is_some() {
             self.push(json!({"path":path}), query.limit);
         }
     }
@@ -111,7 +119,7 @@ impl Results {
             if cancel.is_cancelled() {
                 return Err(ToolError::Cancelled);
             }
-            let Some(offset) = line.find(query.term) else { continue };
+            let Some(offset) = query.pattern.find(line) else { continue };
             let column = line[..offset].chars().count() + 1;
             let start = line[..offset].char_indices().rev().nth(79).map_or(0, |(i, _)| i);
             let excerpt: String = line[start..].chars().take(360).collect();

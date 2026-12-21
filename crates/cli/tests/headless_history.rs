@@ -1821,3 +1821,40 @@ async fn headless_provider_request_retains_long_and_older_obligations_with_roles
         "typed history must not also be duplicated inside the submitted task"
     );
 }
+
+#[tokio::test]
+async fn inspection_pattern_search_only_sends_matching_visible_lines() {
+    let stream = tool_stream(
+        "filesystem",
+        json!({
+            "operation":"search", "path":".", "query":r"^fn\s+build\d+\(",
+            "regex":true, "ignore_case":true, "glob":"*.rs"
+        }),
+    );
+    let mut fixture = Fixture::scripted(Some(stream)).await;
+    for (path, text) in [
+        ("lib.rs", "Fn Build42() {} // proof\nfn build() {} // wrong-name"),
+        ("notes.md", "fn build42() {} // wrong-file"),
+        ("hidden.rs", "fn build42() {} // ignored-file"),
+        (".gitignore", "hidden.rs"),
+    ] {
+        std::fs::write(fixture.project.join(path), text).unwrap();
+    }
+    let result = fixture
+        .json(
+            &["run", "--new", "--read-only", "--json", "--timeout", "20", "Find numbered builds."],
+            0,
+        )
+        .await;
+    assert_eq!(result["tool_call_count"], 1);
+    let tools = fixture.requests.try_recv().unwrap()["tools"].to_string();
+    for field in ["regex", "ignore_case", "glob"] {
+        assert!(tools.contains(field), "{field}");
+    }
+    let messages = fixture.requests.try_recv().unwrap()["messages"].to_string();
+    assert!(messages.contains("Build42") && messages.contains("proof"), "{messages}");
+    for marker in ["wrong-name", "wrong-file", "ignored-file"] {
+        assert!(!messages.contains(marker), "{messages}");
+    }
+    fixture.assert_no_requests();
+}

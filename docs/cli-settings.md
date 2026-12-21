@@ -747,6 +747,8 @@ concerto workspace read src/main.rs --lines 40-62 --json
 concerto workspace search "TODO" src/main.rs src/lib.rs --json
 concerto workspace search "AgentLoop" crates --recursive --json
 concerto workspace search "Cargo.toml" . --recursive --paths --json
+concerto workspace search 'fn +run_[a-z_]+' crates --recursive --regex --glob '*.rs' --max-results 10
+concerto workspace search 'FIXME' src/lib.rs --ignore-case --json
 concerto workspace context src/main.rs src/lib.rs --json
 concerto workspace write new.rs --stdin --create --yes < edited.rs
 concerto workspace write src/main.rs --stdin --expect REVISION --yes < edited.rs
@@ -782,16 +784,30 @@ up to 8 MiB. Positions start at 1 and include both endpoints. Follow
 `next_start_line` to continue. Use a complete read to obtain an editable
 revision. Raw export requires a complete document.
 
-Context accepts 1–32 explicit paths and at most 4 MiB total. A search over
-explicit files returns up to 1,000 matching lines. Use `--` before filenames
-or queries that start with a dash. Searches match case-sensitive literals
-and report the first match on each line. Line and character numbers start at 1.
+Context accepts 1–32 explicit paths and at most 4 MiB total. Search
+accepts 1–32 explicit files or one directory with `--recursive`. Use `--`
+before filenames or queries that start with a dash. Each matching line
+returns its first match with one-based line and character positions.
 
-Use `--recursive` to search one directory. Add `--paths` to match relative
-file paths. Only ignore files are opened in path mode. Agents can use
-`filesystem` with `operation="search"`, a directory `path`, a single-line
-`query` up to 256 bytes and optional `search_in="paths"`. Both interfaces
-use the same search. Every list and read receives a separate policy check.
+Search defaults to case-sensitive literals. Use `--regex` for a Rust regular
+expression or `--ignore-case` for Unicode case-insensitive matching. The two
+options work together. The query stays literal when only `--ignore-case` is
+set. Patterns match one line at a time. Recursive queries and patterns using
+either option are limited to 256 bytes. Overly complex regular expressions
+fail before scanning.
+
+For directories, use `--paths` to match project-relative file paths. Only
+ignore files are opened in path mode. Add `--glob '*.rs'` to consider Rust
+files at any depth or `--glob 'src/**/*.rs'` to narrow by project-relative
+path. Quote the glob to keep the shell from expanding it. One case-sensitive
+inclusion glob of up to 256 bytes is supported. It cannot restore ignored
+paths. Use `--max-results N` to select 1–1,000 matching lines for explicit
+files (default 1,000) or 1–100 directory hits (default 40).
+
+Agents use `filesystem` with `operation="search"`, a directory `path` and a
+single-line `query`. The optional fields are `search_in="paths"`, `regex=true`,
+`ignore_case=true`, `glob` and `max_results`. Both interfaces use the same
+directory search. Every list and read receives a separate policy check.
 A denial, approval timeout or cancellation stops the request.
 
 - Search follows project and nested `.gitignore` patterns, including
@@ -799,8 +815,7 @@ A denial, approval timeout or cancellation stops the request.
   directories, `target`, `node_modules` and `__pycache__`. Symbolic links
   are skipped. Ignore patterns guide discovery. They do not prevent a
   separate, authorized request to read a known path.
-- Recursive search returns up to 40 hits by default. Agents can set
-  `max_results` from 1 to 100. Results cap the combined hits at 32 KiB.
+- Recursive results cap the combined hits at 32 KiB.
   Long matching lines include a marked excerpt.
 - Traversal visits up to 128 directories and 6,000 entries to depth 24.
   A listing above 500 entries stops the search because an incomplete list

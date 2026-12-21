@@ -1,5 +1,6 @@
 mod search;
 mod text_edit;
+pub use search::SearchPattern;
 pub use text_edit::{validate_text_mutation, MAX_EDIT_BYTES};
 
 use crate::checkpoint::{

@@ -618,3 +618,51 @@ fn workspace_stdin_edits_are_exact_and_bad_language_targets_are_explicit() {
     let output = fixture.command(&["workspace", "hover", "notes.txt", "-1", "0"]);
     assert!(!output.status.success());
 }
+
+#[test]
+fn workspace_patterns_match_explicit_files_directories_and_paths_without_a_provider() {
+    let fixture = Fixture::new();
+    let root = fixture.dir.path().join("project");
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(root.join("src/lib.rs"), "π Fn build() {}\nfn Build2() {}\n").unwrap();
+    std::fs::write(root.join("notes.txt"), "fn build() {}").unwrap();
+    let run =
+        |args: &[&str]| serde_json::from_str::<serde_json::Value>(&fixture.success(args)).unwrap();
+    for scope in [vec!["src/lib.rs"], vec![".", "--recursive", "--glob", "*.rs"]] {
+        let mut args = vec![
+            "workspace",
+            "search",
+            r"fn\s+build\d*\(",
+            "--regex",
+            "--ignore-case",
+            "--max-results",
+            "1",
+            "--json",
+        ];
+        args.extend(scope);
+        let result = run(&args);
+        assert_eq!(result["truncated"], true, "{result}");
+        let hits = result["matches"].as_array().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["path"], "src/lib.rs");
+        assert_eq!(hits[0]["column"], 3);
+        assert_eq!(hits[0]["line"], 1);
+    }
+    let paths = run(&[
+        "workspace",
+        "search",
+        r"LIB\.RS$",
+        "src",
+        "--recursive",
+        "--paths",
+        "--regex",
+        "--ignore-case",
+        "--json",
+    ]);
+    assert_eq!(paths["matches"], serde_json::json!([{"path":"src/lib.rs"}]));
+    assert_eq!(paths["bytes_read"], 0);
+    let bad = fixture.command(&["workspace", "search", "(", "src/lib.rs", "--regex"]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("search pattern"));
+    assert!(!fixture.config_path().exists());
+}

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use concerto_core::CancellationToken;
 use concerto_orchestrator::harness_service::{build_standalone_harness, ApproveInvocationSink};
-use concerto_orchestrator::workspace_files::MAX_DOCUMENT_BYTES;
+use concerto_orchestrator::workspace_files::{WorkspaceSearchOptions, MAX_DOCUMENT_BYTES};
 use serde_json::{json, Value};
 
 const USAGE: &str = "usage: concerto [--project DIR] workspace COMMAND\n\
@@ -14,8 +14,8 @@ const USAGE: &str = "usage: concerto [--project DIR] workspace COMMAND\n\
     read PATH [--json | --raw]\n\
     read PATH --lines FIRST-LAST [--json]\n\
     context PATH ... [--json]\n\
-    search QUERY PATH ... [--json]\n\
-    search QUERY DIR --recursive [--paths] [--json]\n\
+    search QUERY PATH ... [--regex] [--ignore-case] [--max-results N] [--json]\n\
+    search QUERY DIR --recursive [--paths] [--glob PATTERN] [--regex] [--ignore-case] [--max-results N] [--json]\n\
     write PATH --stdin (--expect REVISION | --create) --yes [--json]\n\
     delete PATH --expect REVISION --yes [--json]\n\
     diagnostics PATH.rs [--json]\n\
@@ -32,7 +32,7 @@ struct Options {
     paths: Vec<String>,
     query: String,
     recursive: bool,
-    paths_only: bool,
+    search: WorkspaceSearchOptions,
     lines: Option<(usize, usize)>,
     expected: Option<String>,
     create: bool,
@@ -51,6 +51,35 @@ fn line_range(value: &str) -> anyhow::Result<(usize, usize)> {
         "choose 1 to 400 consecutive lines starting at line 1 or later"
     );
     Ok((start, end))
+}
+
+fn parse_search_flag(
+    options: &mut Options,
+    args: &[String],
+    index: &mut usize,
+) -> anyhow::Result<()> {
+    let search = &mut options.search;
+    match args[*index].as_str() {
+        "--recursive" if !options.recursive => options.recursive = true,
+        "--paths" if !search.paths_only => search.paths_only = true,
+        "--regex" if !search.regex => search.regex = true,
+        "--ignore-case" if !search.ignore_case => search.ignore_case = true,
+        "--glob" if search.glob.is_none() => {
+            *index += 1;
+            let glob = args.get(*index)
+                .filter(|value| !value.starts_with('-') && !value.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("--glob requires one file pattern"))?;
+            search.glob = Some(glob.clone());
+        }
+        "--max-results" if search.max_results.is_none() => {
+            *index += 1;
+            let count = args.get(*index).and_then(|value| value.parse::<usize>().ok())
+                .ok_or_else(|| anyhow::anyhow!("--max-results requires a positive integer"))?;
+            search.max_results = Some(count);
+        }
+        flag => anyhow::bail!("unexpected search argument '{flag}'. Use -- before a literal query starting with a dash."),
+    }
+    Ok(())
 }
 
 fn parse(args: &[String]) -> anyhow::Result<Options> {
@@ -77,7 +106,7 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
         paths: Vec::new(),
         query: String::new(),
         recursive: false,
-        paths_only: false,
+        search: WorkspaceSearchOptions::default(),
         lines: None,
         expected: None,
         create: false,
@@ -105,11 +134,8 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
                         args.get(index).ok_or_else(|| anyhow::anyhow!("use --lines FIRST-LAST"))?;
                     options.lines = Some(line_range(range)?);
                 }
-                "--recursive" if options.operation == "search" && !options.recursive => {
-                    options.recursive = true
-                }
-                "--paths" if options.operation == "search" && !options.paths_only => {
-                    options.paths_only = true
+                flag if options.operation == "search" && flag.starts_with('-') => {
+                    parse_search_flag(&mut options, args, &mut index)?;
                 }
                 "--yes"
                     if matches!(options.operation.as_str(), "write" | "delete") && !confirmed =>
@@ -146,7 +172,17 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
         anyhow::ensure!(options.paths.len() >= 2, "search requires QUERY and files");
         options.query = options.paths.remove(0);
         anyhow::ensure!(!options.query.is_empty(), "query cannot be empty");
-        anyhow::ensure!(options.recursive || !options.paths_only, "--paths requires --recursive");
+        anyhow::ensure!(
+            options.recursive || (!options.search.paths_only && options.search.glob.is_none()),
+            "--paths and --glob require --recursive"
+        );
+        if let Some(limit) = options.search.max_results {
+            let max = if options.recursive { 100 } else { 1000 };
+            anyhow::ensure!(
+                (1..=max).contains(&limit),
+                "--max-results must be between 1 and {max}"
+            );
+        }
         anyhow::ensure!(
             !options.recursive || options.paths.len() == 1,
             "specify one search directory"
@@ -258,8 +294,8 @@ pub(crate) fn run(args: &[String], project: &Path) -> anyhow::Result<()> {
                     Some((first,last)) => service.workspace_lines(path, first, last, cancel.clone()).await?,
                     None => serde_json::to_value(service.workspace_read(path, cancel.clone()).await?)?,
                 },
-                "search" if options.recursive => service.workspace_search_tree(path, &options.query, options.paths_only, cancel.clone()).await?,
-                "search" => service.workspace_search(&options.paths, &options.query, cancel.clone()).await?,
+                "search" if options.recursive => service.workspace_search_tree_with_options(path, &options.query, &options.search, cancel.clone()).await?,
+                "search" => service.workspace_search_with_options(&options.paths, &options.query, &options.search, cancel.clone()).await?,
                 "context" => {
                     let mut documents = Vec::new();
                     let mut total = 0;
@@ -312,6 +348,15 @@ mod tests {
             vec!["search", "foo", "one", "two", "--recursive"],
             vec!["search", "foo", "--recursive"],
             vec!["read", "foo", "--recursive"],
+            vec!["read", "foo", "--regex"],
+            vec!["search", "foo", "file", "--regex", "--regex"],
+            vec!["search", "foo", "file", "--ignore-case", "--ignore-case"],
+            vec!["search", "foo", "file", "--glob", "*.txt"],
+            vec!["search", "foo", ".", "--recursive", "--glob", "--json"],
+            vec!["search", "foo", ".", "--recursive", "--max-results", "101"],
+            vec!["search", "foo", "file", "--max-results", "0"],
+            vec!["search", "foo", "file", "--max-results", "1001"],
+            vec!["search", "foo", "file", "--max-results"],
         ] {
             assert!(parse(&args(&values)).is_err(), "{values:?}");
         }
@@ -320,7 +365,7 @@ mod tests {
         let options =
             parse(&args(&["search", "--recursive", "--paths", "--", "--flag", "."])).unwrap();
         assert_eq!(options.query, "--flag");
-        assert!(options.recursive && options.paths_only);
+        assert!(options.recursive && options.search.paths_only);
     }
 
     #[test]

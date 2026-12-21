@@ -1,4 +1,5 @@
 //! Bounded, revision-checked operator file operations through the shared executor.
+use concerto_core::executor::SearchPattern;
 use concerto_core::{CancellationToken, ToolError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -12,6 +13,17 @@ pub struct WorkspaceDocument {
     pub path: String,
     pub content: String,
     pub revision: String,
+}
+
+/// Matching options shared by explicit-file and recursive searches.
+/// Only directory searches accept a glob or match paths.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct WorkspaceSearchOptions {
+    pub paths_only: bool,
+    pub regex: bool,
+    pub ignore_case: bool,
+    pub glob: Option<String>,
+    pub max_results: Option<usize>,
 }
 
 fn refused(message: impl Into<String>) -> HarnessServiceError {
@@ -147,10 +159,33 @@ impl HarnessService {
         paths_only: bool,
         cancel: CancellationToken,
     ) -> Result<Value, HarnessServiceError> {
-        let input = json!({
+        let options = WorkspaceSearchOptions { paths_only, ..Default::default() };
+        self.workspace_search_tree_with_options(path, query, &options, cancel).await
+    }
+
+    pub async fn workspace_search_tree_with_options(
+        &self,
+        path: &str,
+        query: &str,
+        options: &WorkspaceSearchOptions,
+        cancel: CancellationToken,
+    ) -> Result<Value, HarnessServiceError> {
+        let mut input = json!({
             "operation": "search", "path": path, "query": query,
-            "search_in": if paths_only { "paths" } else { "content" },
+            "search_in": if options.paths_only { "paths" } else { "content" },
         });
+        if options.regex {
+            input["regex"] = json!(true);
+        }
+        if options.ignore_case {
+            input["ignore_case"] = json!(true);
+        }
+        if let Some(glob) = &options.glob {
+            input["glob"] = json!(glob);
+        }
+        if let Some(limit) = options.max_results {
+            input["max_results"] = json!(limit);
+        }
         Ok(self.invoke_executor("filesystem", input, cancel).await?.data)
     }
 
@@ -162,9 +197,28 @@ impl HarnessService {
         query: &str,
         cancel: CancellationToken,
     ) -> Result<Value, HarnessServiceError> {
+        self.workspace_search_with_options(paths, query, &WorkspaceSearchOptions::default(), cancel)
+            .await
+    }
+
+    pub async fn workspace_search_with_options(
+        &self,
+        paths: &[String],
+        query: &str,
+        options: &WorkspaceSearchOptions,
+        cancel: CancellationToken,
+    ) -> Result<Value, HarnessServiceError> {
+        if options.paths_only || options.glob.is_some() {
+            return Err(refused("path matching and file globs require a directory search"));
+        }
+        let limit = options.max_results.unwrap_or(1000);
+        if !(1..=1000).contains(&limit) {
+            return Err(refused("max_results must be between 1 and 1000"));
+        }
         if query.is_empty() || paths.is_empty() || paths.len() > 32 {
             return Err(refused("search requires a nonempty query and 1..32 files"));
         }
+        let pattern = SearchPattern::new(query, options.regex, options.ignore_case)?;
         let mut matches = Vec::new();
         for path in paths {
             let document = self.workspace_read(path, cancel.clone()).await?;
@@ -172,12 +226,11 @@ impl HarnessService {
                 if cancel.is_cancelled() {
                     return Err(ToolError::Cancelled.into());
                 }
-                if text.contains(query) {
-                    if matches.len() == 1000 {
+                if let Some(byte) = pattern.find(text) {
+                    if matches.len() == limit {
                         return Ok(json!({"matches": matches, "truncated": true}));
                     }
                     // Unicode scalar column for human display, one-based.
-                    let byte = text.find(query).unwrap_or(0);
                     matches.push(json!({"path": path, "line": line + 1, "column": text[..byte].chars().count() + 1, "text": text}));
                 }
             }
