@@ -363,13 +363,10 @@ impl ConversationTurn {
             let id = match session_id {
                 Some(id) => id,
                 None => {
+                    let (provider, model) = setup::session_route(&services.config, &options)
+                        .map_err(OrchestratorError::AgentLoopError)?;
                     manager
-                        .create_new_session(
-                            &project,
-                            options.provider_id.as_deref().unwrap_or("default"),
-                            options.model.as_deref().unwrap_or("default"),
-                            self.cancel.clone(),
-                        )
+                        .create_new_session(&project, &provider, &model, self.cancel.clone())
                         .await
                         .map_err(|error| OrchestratorError::AgentLoopError(error.to_string()))?
                         .session_id

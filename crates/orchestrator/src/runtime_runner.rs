@@ -322,63 +322,10 @@ fn resolve_role_provider_config<'a>(
     custom_agent_provider(settings, agent_configs, role, model).unwrap_or(default_provider_config)
 }
 
-/// Resolve the run's default provider configuration and model using the
-/// model-first strategy:
-///
-/// 1. Explicit provider ID → find that config.
-/// 2. Explicit model name → find the provider that offers it.
-/// 3. `global_default_model` → find the matching provider.
-/// 4. First configured provider.
-///
-/// Pure config lookup (no IO, no awaits). The caller owns the empty-model
-/// recorder-stop/early-return, so the resolved model is returned verbatim
-/// even when empty.
-fn resolve_default_provider<'a>(
-    req: &'a AgentRunRequest,
-    settings: &'a concerto_config::ModelSettings,
-) -> Result<(&'a concerto_config::ProviderConfig, &'a str), OrchestratorError> {
-    let requested_provider_id = non_empty(req.selected_provider_id.as_deref());
-    let default_provider_config = if let Some(id) = requested_provider_id {
-        settings
-            .providers
-            .iter()
-            .find(|config| ProviderFactory::config_id(config) == id)
-            .ok_or_else(|| {
-                OrchestratorError::AgentLoopError(format!(
-                    "selected provider configuration '{id}' no longer exists"
-                ))
-            })?
-    } else if let Some(model) =
-        non_empty(req.selected_model.as_deref()).filter(|m| !m.trim().is_empty())
-    {
-        ProviderFactory::config_for_model(settings, model, None).ok_or_else(|| {
-            OrchestratorError::AgentLoopError(format!(
-                "no configured provider offers model '{model}'"
-            ))
-        })?
-    } else if let Some(model) =
-        non_empty(settings.global_default_model.as_deref()).filter(|m| !m.trim().is_empty())
-    {
-        ProviderFactory::config_for_model(settings, model, None).ok_or_else(|| {
-            OrchestratorError::AgentLoopError(format!(
-                "no configured provider offers global default model '{model}'"
-            ))
-        })?
-    } else {
-        settings.providers.first().ok_or_else(|| {
-            OrchestratorError::AgentLoopError("no providers configured in model_settings".into())
-        })?
-    };
-    let default_model = non_empty(req.selected_model.as_deref())
-        .or_else(|| non_empty(settings.global_default_model.as_deref()))
-        .unwrap_or(default_provider_config.model.trim());
-    Ok((default_provider_config, default_model))
-}
-
 /// The coordinator's model.
 ///
 /// The coordinator is hardcoded (maintainer decision 2026-09) and always
-/// follows the run's global default model. `_configured_pins` is accepted so
+/// follows the model selected for this run. `_configured_pins` is accepted so
 /// the call site documents the pin source the coordinator used to consult, but
 /// it is deliberately never read: `model_pins` / `agent_assignments` entries
 /// naming `coordinator` are inert (their user data is left on disk untouched).
@@ -1145,147 +1092,9 @@ async fn create_audit_pool_with_retry(
     }
 }
 
-/// Resolve the provider based on the selected ID and configuration.
-///
-/// Model-first strategy:
-/// 1. If a provider ID is explicitly selected, find that config and build it.
-/// 2. If a model name is given, resolve the provider that offers it.
-/// 3. Use `global_default_model` to select a provider.
-/// 4. Fall back to the first configured provider.
-/// 5. Legacy `primary_provider_config`.
-/// 6. Environment-variable-based providers.
-///
-///    Never silently falls back to MockProvider — missing config is a hard error.
-fn resolve_provider(
-    config: &AppConfig,
-    selected: Option<String>,
-    selected_model: Option<&str>,
-    plugin_providers: &std::collections::HashMap<String, Arc<dyn LlmProvider>>,
-) -> Result<(Arc<dyn LlmProvider>, Option<String>), OrchestratorError> {
-    let creds = CredentialStore::new();
-    let build = |provider: &concerto_config::ProviderConfig| {
-        let mut provider = provider.clone();
-        if let Some(model) = selected_model.filter(|model| !model.trim().is_empty()) {
-            provider.model = model.to_string();
-        }
-        // Carry the resolved config id so callers can consult the matching
-        // `[model_profiles.<id>]` overrides (ADR-66 §3 capability override).
-        let config_id = ProviderFactory::config_id(&provider);
-        ProviderFactory::build(&provider, &creds).map(|built| (built, Some(config_id)))
-    };
-
-    // 1. Preferred ID from UI — look up the provider by id
-    if let Some(id) = selected.as_deref() {
-        if let Some(provider) = plugin_providers.get(id) {
-            return Ok((provider.clone(), None));
-        }
-        if let Some(ms) = &config.model_settings {
-            if let Some(p) = ms.providers.iter().find(|p| p.id == id) {
-                return build(p).map_err(OrchestratorError::Provider);
-            }
-        }
-    }
-
-    // 2. Model-first resolution: if a model name is explicitly given, find
-    //    the provider that offers it.
-    if let Some(model) = selected_model.filter(|m| !m.trim().is_empty()) {
-        if let Some(ms) = &config.model_settings {
-            if let Some(p) = ProviderFactory::config_for_model(ms, model, selected.as_deref()) {
-                return build(p).map_err(OrchestratorError::Provider);
-            }
-        }
-    }
-
-    // 3. Global default model — use config_for_model with no preference
-    if let Some(ms) = &config.model_settings {
-        if let Some(default_model) = &ms.global_default_model {
-            if let Some(p) = ProviderFactory::config_for_model(ms, default_model, None) {
-                return build(p).map_err(OrchestratorError::Provider);
-            }
-        }
-
-        // 4. First configured provider in model_settings
-        if let Some(p) = ms.providers.first() {
-            return build(p).map_err(OrchestratorError::Provider);
-        }
-    }
-
-    // 5. Legacy single‑provider config
-    if let Some(pc) = &config.primary_provider_config {
-        return build(pc).map_err(OrchestratorError::Provider);
-    }
-
-    if config.primary_provider.as_deref() == Some("plugin") || config.primary_provider.is_none() {
-        if let Some(provider) = plugin_providers.values().next() {
-            return Ok((provider.clone(), None));
-        }
-    }
-
-    // 6. Env‑var fallbacks
-    if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
-        tracing::info!("no provider config; using ANTHROPIC_API_KEY env fallback");
-        return Ok((
-            Arc::new(concerto_providers::anthropic::AnthropicProvider::new(
-                key,
-                "claude-sonnet-4-6".to_string(),
-                15,
-            )),
-            None,
-        ));
-    }
-    if let Ok(key) = std::env::var("OPENAI_API_KEY") {
-        tracing::info!("no provider config; using OPENAI_API_KEY env fallback");
-        return Ok((
-            Arc::new(
-                concerto_providers::openai::OpenAiProvider::new(key, "gpt-4o".to_string(), 15)
-                    // ADR-48 §4: the same usage opt-in as the factory's
-                    // `openai` arm — a key-only fallback must report
-                    // provider usage too, or the columns stay 0 here.
-                    .with_usage_request(
-                        concerto_providers::openai::UsageRequest::IncludeStreamUsage,
-                    ),
-            ),
-            None,
-        ));
-    }
-
-    // 7. No provider configured — hard error, no mock fallback
-    Err(OrchestratorError::AgentLoopError(
-        "no LLM provider configured. Add a provider entry in config or set ANTHROPIC_API_KEY/OPENAI_API_KEY".to_string(),
-    ))
-}
-
-fn resolve_model_id(
-    config: &AppConfig,
-    selected_provider_id: Option<&str>,
-    selected_model: Option<&str>,
-) -> String {
-    if let Some(model) = non_empty(selected_model) {
-        return model.to_string();
-    }
-    if let Some(settings) = &config.model_settings {
-        if let Some(id) = non_empty(selected_provider_id) {
-            if let Some(provider) = settings
-                .providers
-                .iter()
-                .find(|provider| ProviderFactory::config_id(provider) == id)
-            {
-                return provider.model.trim().to_string();
-            }
-        }
-        if let Some(model) = non_empty(settings.global_default_model.as_deref()) {
-            return model.to_string();
-        }
-        if let Some(provider) = settings.providers.first() {
-            return provider.model.trim().to_string();
-        }
-    }
-    config
-        .primary_provider_config
-        .as_ref()
-        .map(|provider| provider.model.trim().to_string())
-        .unwrap_or_else(|| "claude-sonnet-4-20250514".to_string())
-}
+#[path = "runtime_runner/provider_selection.rs"]
+mod provider_selection;
+use provider_selection::{resolve_provider_and_model, ResolvedRunModel};
 
 // NORM S21b: the memory-bootstrap cluster (`init_memory_system`, the ADR-46
 // L1 summarizer, and the ADR-69 link store) lives in
@@ -1299,14 +1108,6 @@ mod memory_bootstrap;
 pub use memory_bootstrap::init_memory_system;
 pub(crate) use memory_bootstrap::*;
 
-// NORM S21c: the plugin/tool-setup cluster (`build_plugin_manager`, the
-// plugin discovery/load wrappers, `build_tool_registry`,
-// `resolve_provider_and_model`, and the ADR-66 tool-support predicates) lives
-// in `runtime_runner/plugin_setup.rs`. This file is loaded via `#[path]` as
-// `runtime_runner_impl`, so the submodule needs an explicit `#[path]` too.
-// The whole cluster is re-exported `pub(crate)` only: call sites — including
-// `memory_bootstrap` and the `runtime_runner_tests` precedence test — stay
-// byte-identical through this glob.
 #[path = "runtime_runner/plugin_setup.rs"]
 mod plugin_setup;
 pub(crate) use plugin_setup::*;
@@ -2359,6 +2160,23 @@ async fn setup_shared_tooling(
     )
     .await;
 
+    // Use the same route for session metadata, policy, capability checks
+    // and inference. A rejected destination must not start MCP servers.
+    let (provider, model, provider_config_id) = resolve_provider_and_model(
+        &services.config,
+        req.selected_provider_id.as_deref(),
+        req.selected_model.as_deref(),
+        &plugin_providers,
+    )?;
+    if !req.force_single_agent
+        && (provider_config_id.is_none()
+            || services.config.model_settings.as_ref().is_none_or(|s| s.providers.is_empty()))
+    {
+        return Err(OrchestratorError::AgentLoopError(
+            "multi-agent mode requires a provider configured in model_settings".into(),
+        ));
+    }
+
     // 3. MCP servers (ADR-43): bridge namespaced `mcp:<server>:<tool>` tools.
     // Runs after plugin tools so MCP can never clobber them; a failed or
     // duplicate server is marked `Failed` and never blocks startup. Tools of
@@ -2440,19 +2258,6 @@ async fn setup_shared_tooling(
         gate_pool.clone(),
     );
     let registry = Arc::new(registry);
-
-    // 3. Resolve provider and final effective model
-    // Sessionless setup abort (item: setup aborts): provider resolution, the
-    // policy/audit executor construction below, and session creation all run
-    // BEFORE a session id exists, so there is no audit sink to record to — the
-    // abort is a coordinator-error/intervention class with nothing to write.
-    // Every post-session abort below records a Decision row.
-    let (provider, model, provider_config_id) = resolve_provider_and_model(
-        &services.config,
-        req.selected_provider_id.clone(),
-        req.selected_model.clone(),
-        &plugin_providers,
-    )?;
 
     Ok(SharedTooling {
         registry,
@@ -3176,6 +2981,7 @@ pub(crate) async fn run_shared_agent(
         return run_multi_agent(
             &req,
             &services,
+            (provider, model, provider_config_id),
             session_id,
             session_store,
             executor,
@@ -3334,6 +3140,7 @@ fn conversation_history_for_run(
 async fn run_multi_agent(
     req: &AgentRunRequest,
     services: &SharedServices,
+    resolved: ResolvedRunModel,
     session_id: Ulid,
     session_store: Option<Arc<dyn SessionStore>>,
     executor: Arc<ToolExecutor>,
@@ -3398,35 +3205,28 @@ async fn run_multi_agent(
             }
         }
     }
+    // Retain the exact connector built during preflight. A coordinator
+    // must never re-resolve the global default behind a per-turn choice.
+    let (default_provider, selected_model, config_id) = resolved;
+    let default_model = selected_model.as_str();
     let settings = services.config.model_settings.as_ref().ok_or_else(|| {
         OrchestratorError::AgentLoopError(
             "multi-agent mode requires at least one configured provider".into(),
         )
     })?;
-    if settings.providers.is_empty() {
-        event_recorder.stop().await;
-        transcript_recorder.stop().await;
-        return Err(OrchestratorError::AgentLoopError(
-            "multi-agent mode requires at least one configured provider".into(),
-        ));
-    }
-
-    // Resolve the default provider using model-first strategy (W3f).
-    let (default_provider_config, default_model) = resolve_default_provider(req, settings)?;
-    if default_model.is_empty() {
-        event_recorder.stop().await;
-        transcript_recorder.stop().await;
-        return Err(OrchestratorError::AgentLoopError(format!(
-            "provider configuration '{}' has no selected model",
-            ProviderFactory::config_id(default_provider_config)
-        )));
-    }
+    let default_provider_config = settings
+        .providers
+        .iter()
+        .find(|config| {
+            config_id.as_ref().is_some_and(|id| ProviderFactory::config_id(config) == *id)
+        })
+        .ok_or_else(|| {
+            OrchestratorError::AgentLoopError(
+                "selected provider is unavailable for multi-agent execution".into(),
+            )
+        })?;
 
     let creds = CredentialStore::new();
-    let mut default_config = default_provider_config.clone();
-    default_config.model = default_model.to_string();
-    let default_provider =
-        ProviderFactory::build(&default_config, &creds).map_err(OrchestratorError::Provider)?;
     let mut role_providers = std::collections::HashMap::new();
     let legacy_pins = legacy_pins_from_config(&services.config.multi_agent);
     let base_profiles = ProviderFactory::build_profiles(settings);
@@ -3436,22 +3236,15 @@ async fn run_multi_agent(
     // profile mirrors how role profiles are built below (base profile by
     // config id, model overridden to the default).
     let default_model_provider = default_provider.clone();
-    let default_model_profile = base_profiles
-        .iter()
-        .find(|profile| {
-            profile.provider_config_id == ProviderFactory::config_id(default_provider_config)
-        })
-        .cloned()
-        .map(|mut profile| {
-            profile.model = default_model.to_string();
-            concerto_providers::model::ModelProfile {
-                context_window: profile.context_window,
-                supports_tool_calling: profile.supports_tool_calling,
-                base_url: profile.base_url.clone(),
-                description: profile.description.clone(),
-                profile,
-            }
-        });
+    let profile =
+        ProviderFactory::profile_for_model(settings, default_provider_config, default_model);
+    let default_model_profile = Some(concerto_providers::model::ModelProfile {
+        context_window: profile.context_window,
+        supports_tool_calling: profile.supports_tool_calling,
+        base_url: profile.base_url.clone(),
+        description: profile.description.clone(),
+        profile: profile.clone(),
+    });
     let mut pins = std::collections::HashMap::new();
     let mut provider_pins = std::collections::HashMap::new();
     let mut profiles = Vec::new();
@@ -3463,6 +3256,15 @@ async fn run_multi_agent(
         action_capable,
     );
     for role in roles_to_resolve {
+        // A legacy coordinator assignment is inert, including during
+        // self-execution. Never build a second connector from that row.
+        if role.as_str() == "coordinator" {
+            role_providers.insert(role.clone(), default_provider.clone());
+            pins.insert(role.clone(), resolve_coordinator_model(&legacy_pins, default_model));
+            provider_pins.insert(role, profile.provider_config_id.clone());
+            profiles.push(profile.clone());
+            continue;
+        }
         // When an agent assignment references a provider that no longer
         // exists, silently fall back to the global default instead of
         // erroring — the user may have removed a provider without updating
@@ -3524,16 +3326,7 @@ async fn run_multi_agent(
         pins.insert(role.clone(), model.to_string());
         provider_pins.insert(role.clone(), provider_id.clone());
 
-        let mut profile = base_profiles
-            .iter()
-            .find(|profile| profile.provider_config_id == provider_id)
-            .cloned()
-            .ok_or_else(|| {
-                OrchestratorError::AgentLoopError(format!(
-                    "provider configuration '{provider_id}' has no routing profile"
-                ))
-            })?;
-        profile.model = model.to_string();
+        let profile = ProviderFactory::profile_for_model(settings, provider_config, model);
         if !profiles.iter().any(|existing: &concerto_core::types::RoutingProfile| {
             existing.provider_config_id == profile.provider_config_id
                 && existing.model == profile.model
@@ -3544,12 +3337,11 @@ async fn run_multi_agent(
 
     // Hardcoded coordinator (maintainer decision 2026-09): the coordinator is
     // not a user-configurable roster agent. It is constructed in code and
-    // always runs on the run's global default provider/model — any
+    // always uses the run's selected provider and model. Any
     // `model_pins` or `model_settings.agent_assignments` entry naming
     // `coordinator` is inert (none are read here). Existing pin data is left
     // untouched on disk; it is simply never consulted for the coordinator.
     let coordinator_provider = default_provider.clone();
-    let coordinator_model = resolve_coordinator_model(&pins, default_model);
     // ADR-42 §4 tier 2: the routing profile of the coordinator's model on its
     // serving pipe. With the coordinator pinned to the global default, this is
     // always the run's default pipe (the profile the ADR-45 tier-1b ladder
@@ -3557,20 +3349,7 @@ async fn run_multi_agent(
     // coordinator's self-execution dispatches therefore route through the
     // runner like any other role instead of a raw single-shot request.
     let coordinator_pipe_id = ProviderFactory::config_id(default_provider_config);
-    let planning_profile = base_profiles
-        .iter()
-        .find(|profile| profile.provider_config_id == coordinator_pipe_id)
-        .cloned()
-        .map(|mut profile| {
-            profile.model = coordinator_model.clone();
-            concerto_providers::model::ModelProfile {
-                context_window: profile.context_window,
-                supports_tool_calling: profile.supports_tool_calling,
-                base_url: profile.base_url.clone(),
-                description: profile.description.clone(),
-                profile,
-            }
-        });
+    let planning_profile = default_model_profile.clone();
 
     // ADR-45 tier-1b amendment: the alternate fallback pipes for the ladder.
     // On default configs the default-model pipe IS the coordinator's planning

@@ -35,7 +35,6 @@ use concerto_orchestrator::runtime_runner::ActiveMemoryServices;
 use concerto_orchestrator::services::ServicesBuilder;
 use concerto_orchestrator::session_manager::ProjectSessionManager;
 use concerto_providers::factory::ProviderFactory;
-use concerto_providers::provider_defs::{model_options_for, provider_definition};
 use concerto_sessions::SessionSummary;
 use concerto_tools::diff::compute_diffs_from_virtual_fs;
 use concerto_tools::virtual_fs::{VirtualFs, VirtualFsEntry};
@@ -2349,17 +2348,7 @@ impl App {
                 let current = settings
                     .iter()
                     .position(|provider| {
-                        let definition = concerto_providers::provider_defs::provider_definition(
-                            &provider.provider,
-                        );
-                        let model_options = concerto_providers::provider_defs::model_options_for(
-                            provider,
-                            &definition,
-                            None,
-                        );
-                        model_options.contains(&self.selected_model)
-                            || provider.cached_models.contains(&self.selected_model)
-                            || provider.model == self.selected_model
+                        ProviderFactory::config_offers_model(provider, &self.selected_model)
                     })
                     .unwrap_or(0);
                 let next = if reverse {
@@ -2368,19 +2357,8 @@ impl App {
                     (current + 1) % settings.len()
                 };
                 let provider = &settings[next];
-                // Update model to this provider's first option or its default.
-                let definition =
-                    concerto_providers::provider_defs::provider_definition(&provider.provider);
-                let models = concerto_providers::provider_defs::model_options_for(
-                    provider,
-                    &definition,
-                    None,
-                );
-                let new_model = models
-                    .first()
-                    .or_else(|| provider.cached_models.first())
-                    .cloned()
-                    .unwrap_or_default();
+                let models = ProviderFactory::offered_models(provider);
+                let new_model = models.first().cloned().unwrap_or_default();
                 if !new_model.is_empty() && new_model != self.selected_model {
                     self.selected_model = new_model;
                     // Rebuild model_choices scoped to this provider.
@@ -2513,51 +2491,16 @@ impl App {
 }
 
 fn default_model(config: &AppConfig) -> String {
-    config
-        .model_settings
-        .as_ref()
-        .and_then(|settings| {
-            settings
-                .global_default_model
-                .clone()
-                .or_else(|| settings.providers.first().map(|provider| provider.model.clone()))
-        })
-        .or_else(|| config.primary_provider_config.as_ref().map(|provider| provider.model.clone()))
+    ProviderFactory::select_configured_model(config, None, None)
+        .map(|(_, model)| model.to_owned())
         .unwrap_or_default()
 }
 
 fn available_models(config: &AppConfig) -> Vec<String> {
-    let mut models = Vec::new();
-    if let Some(settings) = &config.model_settings {
-        for provider in &settings.providers {
-            let definition = provider_definition(&provider.provider);
-            models.extend(model_options_for(provider, &definition, None));
-            if !provider.model.trim().is_empty() {
-                models.push(provider.model.clone());
-            }
-            models.extend(
-                provider.cached_models.iter().filter(|model| !model.trim().is_empty()).cloned(),
-            );
-        }
-        models.extend(
-            settings
-                .agent_assignments
-                .iter()
-                .filter_map(|assignment| assignment.model_override.clone())
-                .filter(|model| !model.trim().is_empty()),
-        );
-        if let Some(default) =
-            settings.global_default_model.as_ref().filter(|model| !model.trim().is_empty())
-        {
-            models.push(default.clone());
-        }
-    }
-    if models.is_empty() {
-        let fallback = default_model(config);
-        if !fallback.is_empty() {
-            models.push(fallback);
-        }
-    }
+    let mut models = ProviderFactory::configured_providers(config)
+        .iter()
+        .flat_map(ProviderFactory::offered_models)
+        .collect::<Vec<_>>();
     models.sort();
     models.dedup();
     models
@@ -3495,13 +3438,14 @@ mod tests {
                 providers: vec![concerto_config::ProviderConfig {
                     model: "model-a".into(),
                     cached_models: vec!["model-a".into(), "model-b".into()],
+                    extra_models: vec!["model-c".into(), "model-b".into()],
                     ..Default::default()
                 }],
                 ..Default::default()
             }),
             ..Default::default()
         };
-        assert_eq!(available_models(&config), vec!["model-a", "model-b"]);
+        assert_eq!(available_models(&config), vec!["model-a", "model-b", "model-c"]);
     }
 
     // ------------------------------------------------------------------
