@@ -153,6 +153,14 @@ policy boundary.
 
 ## Filesystem boundary
 
+A `run --file` selection authorizes sending that text to the model only
+after the filesystem policy allows the read. The attachment is separate
+from the user's prompt and any plan approval. Delimiting untrusted text
+cannot prevent a model from following malicious instructions in it.
+Review the destination and the selected text. Reports include filenames,
+ranges and hashes. Ordinary model responses, tool calls and saved edits
+may disclose the contents.
+
 `FilesystemTool` resolves agent paths under the selected project root and uses
 `VirtualFs` to stage/review changes. Root/path validation rejects traversal and
 escape attempts handled by its resolver. Disk reads can supply unchanged files;

@@ -276,7 +276,7 @@ an external orchestrator can branch on
 (`crates/cli/src/dispatch/run.rs`). `PROMPT` is one shell-quoted argument
 (several words are joined), `-`, or omitted — the last two read piped stdin;
 a terminal with no prompt exits 1. Options are `-p/--project DIR`,
-`--new` or `--resume ID|active`, `--provider ID`, `--model MODEL`,
+`--new` or `--resume ID|active`, `--provider ID`, `--model MODEL`, `--file PATH`,
 `--read-only` or `--plan`, `-m/--multi-agent`, `-f/--fast` (skip memory retrieval), `--json`,
 `--approvals deny|auto`, `--timeout SECS`, `--run-id LABEL`,
 `--events-json PATH`, and `--report-path FILE`; they must follow `run`.
@@ -383,6 +383,39 @@ does not add a modified file. The coordinator can supply settled metrics
 on an error. An interrupted action may have an unknown result, especially
 if cleanup ran out of time. Check files and history before retrying.
 Cancellation leaves completed edits in place.
+
+## Attaching project files
+
+```sh
+concerto run --read-only --file README.md --file 'Cargo.toml#L1-L18' --json "Compare the descriptions"
+concerto run --file 'src/parser.rs#L97' "Fix the handling of escaped quotes"
+```
+
+Repeat `--file` up to eight times. Paths are relative to the selected
+project root. Quote paths with spaces. Use `./` before a leading dash.
+The optional `#L` suffix selects a line or an inclusive range of up to
+400 lines, starting at line 1. A range must fit completely. A range
+can come from a UTF-8 file up to 8 MiB. All selections together must fit
+in 64 KiB of text and 96 KiB after encoding the context as JSON.
+
+Each selection is a governed filesystem read. A denial, missing file,
+binary input or incomplete selection stops the request before inference.
+Use separate paths for event and report output. The attachment reads
+appear in the policy audit and are separate from the model's
+`tool_call_count`.
+
+The current turn sends the text to the selected model as untrusted data.
+In multi-agent mode the coordinator receives it and can share information
+with specialists. The original prompt remains separate. When files are
+requested, stdout JSON and the report include an `attachments` array
+with `path`, `bytes`, the full file's BLAKE3 `content_hash` and
+`start_line` and `end_line` (both null for whole files). The array is
+empty if resolution fails.
+
+The attachment itself stays out of saved chat history. A reply, an edit
+or a later tool result can still contain the same text. Review the files
+and provider before sending, especially if they contain private data.
+To send a file again on resume, supply `--file` again.
 
 ## Inspection and planning
 
