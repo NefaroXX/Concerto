@@ -738,17 +738,11 @@ async fn execute_with_signal(
     let bus_keepalive = bus.clone();
     let enable_memory =
         options.inspection.is_none() && memory_enabled(options.fast, config.memory.enabled);
-    let mut config = config;
-    if options.inspection.is_some() {
-        // ServicesBuilder performs eager skill discovery during construction.
-        config.skills = None;
-        config.mcp = None;
-    }
     let mut services_builder = ServicesBuilder::new(bus, config, sink);
     if let Some(manager) = session_manager {
         services_builder = services_builder.with_session_manager(manager);
     }
-    let services = services_builder.build();
+    let services = services_builder.build_for(options.inspection);
 
     let cancel = CancellationToken::new();
     let request =

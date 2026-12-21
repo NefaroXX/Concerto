@@ -767,18 +767,15 @@ impl App {
         ) else {
             return;
         };
-        let session = match rt.block_on(manager.get_or_create_active_session(
-            &project,
-            self.provider_label(),
-            self.model_label(),
-            CancellationToken::new(),
-        )) {
-            Ok(session) => session,
-            Err(error) => {
-                self.messages.push(Line::from(format!("Could not restore session: {error}")));
-                return;
-            }
-        };
+        let session =
+            match rt.block_on(manager.load_active_session(&project, CancellationToken::new())) {
+                Ok(Some(session)) => session,
+                Ok(None) => return,
+                Err(error) => {
+                    self.messages.push(Line::from(format!("Could not restore session: {error}")));
+                    return;
+                }
+            };
         // The durable typed transcript (ADR-36) is canonical for new sessions;
         // legacy sessions (empty transcript) fall back to the messages-only
         // view below.
@@ -1134,6 +1131,7 @@ impl App {
         let (Some(id), Some(manager)) =
             (self.conversation.session_id, self.session_manager.clone())
         else {
+            self.push_line(Line::from("There is no active session in this project."));
             return;
         };
         match rt.block_on(manager.store().load_orchestration_checkpoint(id)) {
@@ -1217,7 +1215,7 @@ impl App {
             .with_vfs(self.vfs.clone())
             .with_session_manager(session_manager)
             .with_memory(self.memory.clone())
-            .build();
+            .build_for(turn.inspection());
         let completion = self.completion_tx.clone();
         rt.spawn(async move {
             let _ = completion.send(turn.execute(options, services).await);
@@ -3772,6 +3770,38 @@ mod tests {
         app.handle_key(key_event(KeyCode::Esc, KeyModifiers::empty()));
         let action = app.handle_key(key_event(KeyCode::Char('n'), KeyModifiers::empty()));
         assert!(matches!(action, Action::NewSession));
+    }
+
+    #[test]
+    fn interactive_inspection_startup_restores_only_existing_sessions_without_git() {
+        use concerto_sessions::{SessionStore, SqliteSessionStore};
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let project = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let store = Arc::new(rt.block_on(SqliteSessionStore::connect_in_memory()).unwrap());
+        let mut app = App::new();
+        app.session_manager = Some(Arc::new(ProjectSessionManager::from_store(store.clone())));
+        app.project_dir = dir.path().to_owned();
+        app.restore_active_session(&rt);
+        assert!(!dir.path().join(".git").exists());
+        assert!(app.conversation.session_id.is_none());
+        assert!(rt
+            .block_on(store.get_active_session_for_project(project, CancellationToken::new()))
+            .unwrap()
+            .is_none());
+
+        let session = rt
+            .block_on(store.create_session(project, "provider", "model", CancellationToken::new()))
+            .unwrap();
+        rt.block_on(store.set_active_session_for_project(
+            project,
+            session.id,
+            CancellationToken::new(),
+        ))
+        .unwrap();
+        app.restore_active_session(&rt);
+        assert_eq!(app.conversation.session_id, Some(session.id));
+        assert!(!dir.path().join(".git").exists());
     }
 
     #[tokio::test]

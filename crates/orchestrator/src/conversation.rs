@@ -15,9 +15,11 @@ use concerto_core::types::{AgentOutput, Message, Role};
 use concerto_core::{CancellationToken, OrchestratorError};
 use concerto_sessions::SessionStore;
 
-use crate::runtime_runner::{memory_enabled, run_shared_agent, SharedServices};
+use crate::runtime_runner::{
+    inspect_with_session, memory_enabled, run_shared_agent, InspectionMode, SharedServices,
+};
 use crate::services::RequestBuilder;
-use crate::session_manager::{ProjectSessionManager, SessionManagerConfig};
+use crate::session_manager::{ProjectSessionManager, SessionManagerConfig, SessionSelection};
 
 const MAX_PENDING_MESSAGES: usize = 32;
 const MAX_MESSAGE_BYTES: usize = 128 * 1024;
@@ -187,6 +189,7 @@ pub struct ConversationController {
     pub cancel_token: CancellationToken,
     active_turn: Option<Ulid>,
     active_project_source: Option<concerto_config::project_trust::ProjectSource>,
+    inspection: Option<InspectionMode>,
     inbox: ConversationInbox,
 }
 
@@ -197,6 +200,7 @@ pub enum Submission {
 
 pub struct ConversationTurn {
     id: Ulid,
+    inspection: Option<InspectionMode>,
     input: String,
     session_id: Option<Ulid>,
     checkpoint_json: Option<String>,
@@ -225,6 +229,7 @@ impl ConversationCompletion {
     }
 }
 
+#[derive(Clone)]
 pub struct ConversationOptions {
     pub project_dir: PathBuf,
     pub provider_id: Option<String>,
@@ -232,7 +237,35 @@ pub struct ConversationOptions {
     pub fast: bool,
 }
 
+/// Only a command at the beginning of a human message selects inspection.
+/// A model, recalled transcript or attached file cannot select a run mode.
+fn parse_inspection(input: &str) -> Result<(Option<InspectionMode>, &str), &'static str> {
+    if input.len() > MAX_MESSAGE_BYTES {
+        return Err("This message is too large. Attach a file or send a shorter message.");
+    }
+    let trimmed = input.trim_start();
+    if !trimmed.starts_with('/') {
+        return Ok((None, input));
+    }
+    let (command, body) =
+        trimmed.split_once(|c: char| c == ':' || c.is_whitespace()).unwrap_or((trimmed, ""));
+    let mode = match command.to_ascii_lowercase().as_str() {
+        "/ask" | "/read-only" => InspectionMode::ReadOnly,
+        "/plan" => InspectionMode::Plan,
+        _ => return Ok((None, input)),
+    };
+    if body.trim().is_empty() {
+        return Err("Add a question after /ask or an objective after /plan.");
+    }
+    Ok((Some(mode), body.trim_start()))
+}
+
 impl ConversationController {
+    /// The active turn's read-only mode, including any queued follow-ups.
+    pub fn inspection(&self) -> Option<InspectionMode> {
+        self.inspection
+    }
+
     pub fn submit_configured(
         &mut self,
         input: String,
@@ -241,8 +274,9 @@ impl ConversationController {
     ) -> Result<Submission, String> {
         concerto_config::project_trust::verify_for_run(config, &options.project_dir)
             .map_err(|error| format!("Cannot send with these project settings. {error}"))?;
+        let (mode, body) = parse_inspection(&input)?;
         if !self.is_running() {
-            if let Some(reason) = setup::validate_options(config, options) {
+            if let Some(reason) = setup::validate_options(config, options, mode) {
                 return Err(format!(
                     "Cannot send: {reason}. Open Settings to finish provider setup."
                 ));
@@ -251,7 +285,7 @@ impl ConversationController {
         if self.is_running() && self.active_project_source != config.project_source {
             return Err("Project settings changed during this turn. Stop the turn before sending another message.".into());
         }
-        let submission = self.submit(input).map_err(str::to_owned)?;
+        let submission = self.submit_body(body, mode).map_err(str::to_owned)?;
         if matches!(submission, Submission::Start(_)) {
             self.active_project_source.clone_from(&config.project_source);
         }
@@ -263,11 +297,17 @@ impl ConversationController {
     }
 
     pub fn submit(&mut self, input: String) -> Result<Submission, &'static str> {
+        let (mode, body) = parse_inspection(&input)?;
+        self.submit_body(body, mode)
+    }
+
+    fn submit_body(
+        &mut self,
+        input: &str,
+        inspection: Option<InspectionMode>,
+    ) -> Result<Submission, &'static str> {
         if input.trim().is_empty() {
             return Err("Write a message before sending.");
-        }
-        if input.len() > MAX_MESSAGE_BYTES {
-            return Err("This message is too large. Attach a file or send a shorter message.");
         }
         if self.status == RunStatus::Cancelling {
             return Err(
@@ -275,17 +315,22 @@ impl ConversationController {
             );
         }
         if self.status == RunStatus::Running {
-            self.inbox.send(input)?;
+            if inspection.is_some() && inspection != self.inspection {
+                return Err("Finish or stop this turn before switching to a different mode.");
+            }
+            self.inbox.send(input.to_owned())?;
             return Ok(Submission::Delivered);
         }
         self.cancel_token = CancellationToken::new();
         self.inbox = ConversationInbox::default();
         let id = Ulid::new();
         self.active_turn = Some(id);
+        self.inspection = inspection;
         self.status = RunStatus::Running;
         Ok(Submission::Start(ConversationTurn {
             id,
-            input,
+            inspection,
+            input: input.to_owned(),
             session_id: self.session_id,
             checkpoint_json: self.checkpoint_json.clone(),
             cancel: self.cancel_token.clone(),
@@ -311,6 +356,11 @@ impl ConversationController {
         self.status = RunStatus::Idle;
         if let Some(id) = completion.session_id {
             self.session_id = Some(id);
+        }
+        // An inspection reads the conversation without claiming a pending
+        // execution checkpoint. Keep it available after success or error.
+        if self.inspection.take().is_some() {
+            return true;
         }
         if let Ok(output) = &completion.result {
             self.session_id = Some(output.session_id);
@@ -339,8 +389,60 @@ impl Drop for ConversationController {
 }
 
 impl ConversationTurn {
+    pub fn inspection(&self) -> Option<InspectionMode> {
+        self.inspection
+    }
+
     pub fn id(&self) -> Ulid {
         self.id
+    }
+
+    async fn prepare_session(
+        &self,
+        options: &ConversationOptions,
+        services: &mut SharedServices,
+    ) -> Result<Ulid, OrchestratorError> {
+        concerto_config::project_trust::verify_for_run(&services.config, &options.project_dir)
+            .map_err(|error| OrchestratorError::AgentLoopError(error.to_string()))?;
+        let inspecting = self.inspection.is_some();
+        let config = SessionManagerConfig {
+            git_auto_init: !inspecting
+                && services
+                    .config
+                    .tool_settings
+                    .as_ref()
+                    .is_none_or(|settings| settings.git_auto_init),
+        };
+        let manager = match services.session_manager.clone() {
+            Some(manager) if !config.git_auto_init => {
+                Arc::new(ProjectSessionManager::new(manager.store(), config))
+            }
+            Some(manager) => manager,
+            None => Arc::new(
+                ProjectSessionManager::connect_with_config(config)
+                    .await
+                    .map_err(|error| OrchestratorError::AgentLoopError(error.to_string()))?,
+            ),
+        };
+        let project =
+            camino::Utf8PathBuf::from_path_buf(options.project_dir.clone()).map_err(|_| {
+                OrchestratorError::AgentLoopError("Project path is not valid UTF-8".into())
+            })?;
+        let id = match self.session_id {
+            Some(id) => id,
+            None => {
+                let (provider, model) = setup::session_route(&services.config, options)
+                    .map_err(OrchestratorError::AgentLoopError)?;
+                manager
+                    .create_new_session(&project, &provider, &model, self.cancel.clone())
+                    .await
+                    .map_err(|error| OrchestratorError::AgentLoopError(error.to_string()))?
+                    .session_id
+            }
+        };
+        services.session_manager = Some(manager);
+        services.conversation_inbox = (!inspecting).then(|| self.inbox.clone());
+        Ok(id)
     }
 
     /// The single run-preparation path used by both presentation adapters.
@@ -351,43 +453,13 @@ impl ConversationTurn {
     ) -> ConversationCompletion {
         let mut session_id = self.session_id;
         let mut pending_input = None;
+        let prepared = self.prepare_session(&options, &mut services).await;
         let result = async {
-            let manager = match services.session_manager.clone() {
-                Some(manager) => manager,
-                None => Arc::new(
-                    ProjectSessionManager::connect_with_config(SessionManagerConfig {
-                        git_auto_init: services
-                            .config
-                            .tool_settings
-                            .as_ref()
-                            .map(|settings| settings.git_auto_init)
-                            .unwrap_or(true),
-                    })
-                    .await
-                    .map_err(|error| OrchestratorError::AgentLoopError(error.to_string()))?,
-                ),
-            };
-            let project =
-                camino::Utf8PathBuf::from_path_buf(options.project_dir.clone()).map_err(|_| {
-                    OrchestratorError::AgentLoopError("Project path is not valid UTF-8".into())
-                })?;
-            let id = match session_id {
-                Some(id) => id,
-                None => {
-                    let (provider, model) = setup::session_route(&services.config, &options)
-                        .map_err(OrchestratorError::AgentLoopError)?;
-                    manager
-                        .create_new_session(&project, &provider, &model, self.cancel.clone())
-                        .await
-                        .map_err(|error| OrchestratorError::AgentLoopError(error.to_string()))?
-                        .session_id
-                }
-            };
+            let inspecting = self.inspection.is_some();
+            let id = prepared?;
             session_id = Some(id);
-            services.session_manager = Some(manager);
-            services.conversation_inbox = Some(self.inbox.clone());
             let mut input = self.input;
-            let mut checkpoint = self.checkpoint_json;
+            let mut checkpoint = if inspecting { None } else { self.checkpoint_json };
             // Usually the coordinator consumes the inbox inside its decision
             // loop. A graph batch or a finishing run can yield at a later
             // boundary; continue those messages here using the same session.
@@ -398,14 +470,25 @@ impl ConversationTurn {
                     RequestBuilder::new(input, options.project_dir.clone(), self.cancel.clone())
                         .with_provider_model(options.provider_id.clone(), options.model.clone())
                         .with_session(id, Vec::new())
-                        .with_single_agent(false)
-                        .with_memory_enabled(memory_enabled(
-                            options.fast,
-                            services.config.memory.enabled,
-                        ))
+                        .with_single_agent(inspecting)
+                        .with_memory_enabled(
+                            !inspecting
+                                && memory_enabled(options.fast, services.config.memory.enabled),
+                        )
                         .with_resume_checkpoint(checkpoint)
                         .build();
-                let output = run_shared_agent(request, services.clone()).await?;
+                let output = match self.inspection {
+                    Some(mode) => {
+                        inspect_with_session(
+                            request,
+                            services.clone(),
+                            SessionSelection::Resume(id),
+                            mode,
+                        )
+                        .await?
+                    }
+                    None => run_shared_agent(request, services.clone()).await?,
+                };
                 pending_input = None;
                 if self.cancel.is_cancelled()
                     || output.provider_error_class.is_some()
@@ -414,7 +497,7 @@ impl ConversationTurn {
                     return Ok(output);
                 }
                 let handoff = self.inbox.is_handoff();
-                let reply_only = self.inbox.is_reply_only();
+                let reply_only = inspecting || self.inbox.is_reply_only();
                 let Some(next) = self.inbox.next_turn_or_close() else {
                     return Ok(output);
                 };
@@ -436,7 +519,7 @@ impl ConversationTurn {
                 }
                 pending_input = Some(next.clone());
                 input = next;
-                checkpoint = output.checkpoint_json;
+                checkpoint = if inspecting { None } else { output.checkpoint_json };
             }
             Err(OrchestratorError::AgentLoopError("Conversation turn limit reached".into()))
         }
@@ -446,11 +529,22 @@ impl ConversationTurn {
         if let Some(input) = pending_input {
             undelivered.insert(0, input);
         }
+        // A restored follow-up becomes a new prompt on resubmission. Keep
+        // the inspection prefix so a retry cannot silently gain write access.
+        if let (Some(mode), Some(first)) = (self.inspection, undelivered.first_mut()) {
+            first.insert_str(
+                0,
+                match mode {
+                    InspectionMode::ReadOnly => "/ask ",
+                    InspectionMode::Plan => "/plan ",
+                },
+            );
+        }
         ConversationCompletion {
             turn_id: self.id,
             session_id,
             result,
-            reply_only: self.inbox.is_reply_only(),
+            reply_only: self.inspection.is_some() || self.inbox.is_reply_only(),
             undelivered,
         }
     }

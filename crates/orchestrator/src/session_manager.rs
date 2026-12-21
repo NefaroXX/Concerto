@@ -90,6 +90,19 @@ impl ProjectSessionManager {
         Self { store, config: SessionManagerConfig::default() }
     }
 
+    /// Restore a selection for display without starting a run. Opening a
+    /// frontend must neither create an empty session nor initialize Git.
+    pub async fn load_active_session(
+        &self,
+        project_dir: &Utf8Path,
+        cancel: CancellationToken,
+    ) -> Result<Option<ActiveProjectSession>, SessionError> {
+        match self.prepare(project_dir, SessionSelection::ProjectDefault, cancel).await? {
+            SessionStart::Existing(session) => Ok(Some(session.into())),
+            SessionStart::Create { .. } => Ok(None),
+        }
+    }
+
     /// Return the active session for a project, creating one if none exists.
     pub async fn get_or_create_active_session(
         &self,

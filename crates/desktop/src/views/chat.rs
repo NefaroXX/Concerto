@@ -3072,7 +3072,8 @@ fn crosses_paragraph_boundary(content: &str, from: usize, to: usize) -> bool {
 }
 
 /// Composer placeholder.
-const COMPOSER_PLACEHOLDER: &str = "Type a message… (Ctrl+Enter to send)";
+const COMPOSER_PLACEHOLDER: &str =
+    "Type a message or use /ask or /plan for read-only help (Ctrl+Enter to send)";
 
 /// Minimal composer: an auto-growing multiline editor + Send + New Session.
 /// Model/provider pickers, session toggles, and view switches live in the
@@ -4313,6 +4314,8 @@ mod tests {
     #[test]
     fn composer_placeholder_advertises_send_chord() {
         assert!(COMPOSER_PLACEHOLDER.contains("Ctrl+Enter"));
+        assert!(COMPOSER_PLACEHOLDER.contains("/ask"));
+        assert!(COMPOSER_PLACEHOLDER.contains("/plan"));
     }
 
     #[test]

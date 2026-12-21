@@ -232,7 +232,11 @@ max_attempts = 1
     }
 
     fn cli(&self, args: &[&str]) -> tokio::process::Command {
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_concerto-cli"));
+        self.isolated(env!("CARGO_BIN_EXE_concerto-cli").as_ref(), args)
+    }
+
+    fn isolated(&self, program: &std::path::Path, args: &[&str]) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new(program);
         let root = self.root.path();
         command
             .current_dir(&self.project)
@@ -283,6 +287,109 @@ max_attempts = 1
             self.requests.try_recv(),
             Err(tokio::sync::mpsc::error::TryRecvError::Empty)
         ));
+    }
+}
+
+/// Exercise both interactive adapters' shared controller in a child with
+/// isolated app directories. The fixture's loopback listener stays here.
+#[tokio::test]
+async fn interactive_inspection_uses_only_the_selected_route_and_preserves_checkpoints() {
+    const CHILD: &str = "HARNESS_TEST_INSPECTION_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return exercise_interactive_inspection().await;
+    }
+    let mut fixture = Fixture::new().await;
+    let exe = std::env::current_exe().unwrap();
+    let name = "interactive_inspection_uses_only_the_selected_route_and_preserves_checkpoints";
+    let output = tokio::time::timeout(
+        Duration::from_secs(45),
+        fixture.isolated(&exe, &["--exact", name, "--nocapture"]).env(CHILD, "1").output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for (index, text) in ["start-question", "queued-question", "plan-objective"].iter().enumerate()
+    {
+        let request = fixture.requests.try_recv().unwrap();
+        let messages = request["messages"].to_string();
+        assert!(messages.contains(text), "{messages}");
+        assert!(messages.contains("read-only inspection mode"));
+        assert_eq!(messages.contains("Propose an implementation plan"), index == 2);
+        assert!(!messages.contains("pending-checkpoint"));
+        assert!(!messages.contains("/ask start-question"));
+        assert_eq!(request["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(request["tools"][0]["function"]["name"], "filesystem");
+    }
+    fixture.assert_no_requests();
+    assert!(!fixture.project.join(".git").exists());
+}
+
+async fn exercise_interactive_inspection() {
+    use concerto_core::event::EventBus;
+    use concerto_orchestrator::conversation::{
+        ConversationController, ConversationOptions, Submission,
+    };
+    use concerto_orchestrator::harness_service::DenyApprovalSink;
+    use concerto_orchestrator::services::ServicesBuilder;
+    use concerto_orchestrator::session_manager::ProjectSessionManager;
+    use std::sync::Arc;
+
+    let project = std::env::current_dir().unwrap();
+    let mut config = concerto_config::load_config(None, Some(&project)).unwrap();
+    let settings = config.model_settings.as_mut().unwrap();
+    assert!(settings.providers[0].api_base.as_deref().unwrap().starts_with("http://127.0.0.1:"));
+    settings.agent_assignments.push(concerto_config::AgentModelAssignment {
+        agent_role: "coder".into(),
+        provider_config_id: "missing".into(),
+        model_override: None,
+    });
+    let options = ConversationOptions {
+        project_dir: project.clone(),
+        provider_id: Some("history-local".into()),
+        model: Some("gpt-4o".into()),
+        fast: false,
+    };
+    let store = SqliteSessionStore::connect_path(
+        &project.parent().unwrap().join("data/concerto/sessions.db"),
+    )
+    .await
+    .unwrap();
+    let manager = Arc::new(ProjectSessionManager::from_store(Arc::new(store)));
+    let mut state = ConversationController::default();
+    let mut seen = None;
+    for input in ["/ask start-question", "/plan plan-objective"] {
+        let Submission::Start(turn) =
+            state.submit_configured(input.to_owned(), &config, &options).unwrap()
+        else {
+            panic!("a new inspection should start");
+        };
+        if seen.is_none() {
+            assert!(matches!(
+                state.submit_configured("queued-question".into(), &config, &options),
+                Ok(Submission::Delivered)
+            ));
+        }
+        let services =
+            ServicesBuilder::new(EventBus::new(128), config.clone(), Arc::new(DenyApprovalSink))
+                .with_session_manager(manager.clone())
+                .build_for(turn.inspection());
+        let done = turn.execute(options.clone(), services).await;
+        assert!(done.result.is_ok(), "{:?}", done.result.as_ref().err());
+        assert!(done.reply_only && done.undelivered.is_empty());
+        assert!(state.settle(&done));
+        assert!(state.session_id.is_some());
+        if let Some(id) = seen {
+            assert_eq!(state.session_id, Some(id));
+            assert_eq!(state.checkpoint_json.as_deref(), Some("pending-checkpoint"));
+        }
+        seen = state.session_id;
+        state.checkpoint_json = Some("pending-checkpoint".into());
     }
 }
 

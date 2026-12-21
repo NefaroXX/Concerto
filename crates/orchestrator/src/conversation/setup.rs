@@ -5,7 +5,7 @@ use concerto_config::{AgentModelAssignment, AppConfig, CredentialStore, Provider
 use concerto_providers::factory::ProviderFactory;
 use concerto_providers::provider_defs::{provider_definition, provider_readiness};
 
-use super::ConversationOptions;
+use super::{ConversationOptions, InspectionMode};
 
 pub fn validate_provider_setup(
     providers: &[ProviderConfig],
@@ -23,8 +23,11 @@ pub fn validate_provider_setup(
             resolved.model = selected_model.to_owned();
         }
         let definition = provider_definition(&resolved.provider);
-        provider_readiness(&resolved, &definition, credentials.exists(&resolved.keyring_key))
-            .is_ready()
+        let ready = !definition.requires_credential()
+            || resolved
+                .effective_api_key(&credentials)
+                .is_ok_and(|key| !key.expose().trim().is_empty());
+        provider_readiness(&resolved, &definition, ready).is_ready()
     };
     let Some(provider) =
         providers.iter().find(|provider| ProviderFactory::config_id(provider) == provider_id)
@@ -75,10 +78,13 @@ pub(super) fn session_route(
 pub(super) fn validate_options(
     config: &AppConfig,
     options: &ConversationOptions,
+    inspection: Option<InspectionMode>,
 ) -> Option<String> {
-    // Interactive turns always enter through the coordinator. It needs a
-    // configured model profile for dispatch, including self-execution.
-    if config.model_settings.as_ref().is_none_or(|settings| settings.providers.is_empty()) {
+    // A read-only turn needs only its own destination. Unused specialist
+    // assignments cannot block a question or cause another provider call.
+    if inspection.is_none()
+        && config.model_settings.as_ref().is_none_or(|settings| settings.providers.is_empty())
+    {
         return Some("multi-agent mode requires a provider configured in model_settings".into());
     }
     let (provider_id, model) = match session_route(config, options) {
@@ -88,6 +94,7 @@ pub(super) fn validate_options(
     let assignments = config
         .model_settings
         .as_ref()
+        .filter(|_| inspection.is_none())
         .map(|settings| settings.agent_assignments.as_slice())
         .unwrap_or_default();
     validate_provider_setup(
@@ -129,16 +136,23 @@ mod tests {
             model: None,
             fast: true,
         };
-        assert_eq!(validate_options(&config, &options), None);
+        assert_eq!(validate_options(&config, &options, None), None);
+        config.model_settings.as_mut().unwrap().agent_assignments.push(AgentModelAssignment {
+            agent_role: "coder".into(),
+            provider_config_id: "unavailable".into(),
+            model_override: Some("other".into()),
+        });
+        assert!(validate_options(&config, &options, None).unwrap().contains("coder"));
+        assert_eq!(validate_options(&config, &options, Some(InspectionMode::Plan)), None);
         assert_eq!(session_route(&config, &options).unwrap(), ("local".into(), "alternate".into()));
         options.provider_id = Some("local".into());
         assert_eq!(session_route(&config, &options).unwrap(), ("local".into(), "primary".into()));
         options.model = Some("missing".into());
-        assert!(validate_options(&config, &options).unwrap().contains("missing"));
+        assert!(validate_options(&config, &options, None).unwrap().contains("missing"));
         options.model = None;
         options.provider_id = Some("deleted".into());
-        assert!(validate_options(&config, &options).unwrap().contains("deleted"));
+        assert!(validate_options(&config, &options, None).unwrap().contains("deleted"));
         config.model_settings = None;
-        assert!(validate_options(&config, &options).unwrap().contains("model_settings"));
+        assert!(validate_options(&config, &options, None).unwrap().contains("model_settings"));
     }
 }
