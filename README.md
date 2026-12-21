@@ -60,8 +60,11 @@ for competing edits before publishing the approved result.
 a diff viewer, an in-app code editor, an integrated terminal panel, a memory
 explorer and graph, an agent graph, settings, an orchestration studio, a tool
 activity log, and a spend log. The `concerto-cli` ratatui 0.30 TUI provides an
-independent chat, approvals, diff review, provider setup, and single/multi-agent
-execution.
+chat, approvals, diff review and provider setup. Both interfaces use the
+same conversation controller. Type `/ask Where is this setting used?` to
+inspect files or `/plan Add a request timeout` for an advisory plan.
+[Read-only turns](docs/cli-settings.md#inspection-and-planning) leave
+pending execution checkpoints in place.
 
 **Single- and multi-agent execution.** A streaming plan/act/observe loop with
 bounded continuation, cancellation, cycle detection, and recoverable-error
