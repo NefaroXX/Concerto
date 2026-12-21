@@ -2,6 +2,7 @@
 //! policy-gated via the executor choke-point.
 
 mod exact;
+mod read;
 
 use crate::virtual_fs::{reject_reserved_device_name, VirtualFs, VirtualFsEntry};
 use async_trait::async_trait;
@@ -31,6 +32,13 @@ pub struct FilesystemInput {
     pub operation: String,
     /// Path relative to project root. Use "." to list the workspace root.
     pub path: String,
+    /// First line of a read, numbered from one. Use this to page through large
+    /// files. Reads at most 400 lines and 64 KiB per page.
+    #[serde(default)]
+    pub start_line: Option<usize>,
+    /// Last line of a read, inclusive. Defaults to the next page boundary.
+    #[serde(default)]
+    pub end_line: Option<usize>,
     /// Complete UTF-8 file content for a write. Omit for an exact replacement.
     #[serde(default)]
     pub content: Option<String>,
@@ -393,7 +401,7 @@ impl concerto_core::traits::tool::Tool for FilesystemTool {
 
     fn description(&self) -> &str {
         if self.read_only {
-            return "Read a project file, list a directory, or check whether a path exists.";
+            return "Read a project file or a line range, list a directory, or check whether a path exists.";
         }
         "Read, write, delete, list, and check project files. For a precise edit use write with old_string and new_string instead of whole-file content. Use list for directories."
     }
@@ -407,7 +415,9 @@ impl concerto_core::traits::tool::Tool for FilesystemTool {
                 "type": "object",
                 "properties": {
                     "operation": {"type": "string", "description": "Allowed operations are read, list and exists."},
-                    "path": {"type": "string", "description": "Project-relative path. Use . for the root."}
+                    "path": {"type": "string", "description": "Project-relative path. Use . for the root."},
+                    "start_line": {"type":"integer","minimum":1,"description":"First line to read, inclusive. Pages hold up to 400 lines and 64 KiB."},
+                    "end_line": {"type":"integer","minimum":1,"description":"Optional last line to read, inclusive."}
                 },
                 "required": ["operation", "path"],
                 "additionalProperties": false
@@ -424,6 +434,8 @@ impl concerto_core::traits::tool::Tool for FilesystemTool {
                 "properties": {
                     "operation": { "type": "string", "enum": ["read", "write", "delete", "exists", "list", "move", "copy"] },
                     "path": { "type": "string", "description": "Path relative to project root." },
+                    "start_line": {"type":"integer","minimum":1,"description":"First line of a read."},
+                    "end_line": {"type":"integer","minimum":1,"description":"Last line of a read, inclusive."},
                     "content": { "type": ["string", "null"], "description": "Whole file content." },
                     "old_string": { "type": ["string", "null"], "description": "Unique literal to replace." },
                     "new_string": { "type": ["string", "null"], "description": "Replacement text." },
@@ -513,49 +525,18 @@ impl concerto_core::traits::tool::Tool for FilesystemTool {
                         ),
                     });
                 }
-                // Pending changes (including deletion) win over disk. Clean
-                // originals are observations, so refresh them on every read.
-                let (content, raw_hash) = if let Some(max_bytes) = input.get("max_bytes").and_then(serde_json::Value::as_u64) {
-                    let content = vfs.read_bounded(&path, usize::try_from(max_bytes).unwrap_or(usize::MAX))?;
-                    // Keep an existing observation aligned with the returned
-                    // bytes, just as read_disk does for unbounded reads.
-                    if matches!(vfs.get(&path), Some(VirtualFsEntry::Original { .. })) {
-                        vfs.insert(VirtualFsEntry::Original {
-                            path: path.clone(), content: content.clone(),
-                        });
-                    }
-                    (content, None)
-                } else if !matches!(vfs.get(&path), None | Some(VirtualFsEntry::Original { .. })) {
-                    (vfs.read(&path)?, None)
-                } else {
-                    let (content, hash) = vfs.read_disk_versioned(&path).map_err(|error| {
-                        if matches!(&error, ToolError::Io(io) if io.kind() == std::io::ErrorKind::NotFound)
-                        {
-                            ToolError::ExecutionFailed {
-                                message: format!(
-                                    "'{path_str}' does not exist in workspace '{root}'. Check the path, or use the filesystem write operation to create it"
-                                ),
-                            }
-                        } else {
-                            error
+                read::file(
+                    &mut vfs, &path, &fs_input, input.get("max_bytes"), &cancel
+                ).map_err(|error| {
+                    if matches!(&error, ToolError::Io(io) if io.kind() == std::io::ErrorKind::NotFound) {
+                        ToolError::ExecutionFailed {
+                            message: format!(
+                                "'{path_str}' does not exist in workspace '{root}'. Check the path, or use the filesystem write operation to create it"
+                            ),
                         }
-                    })?;
-                    (content, Some(hash))
-                };
-                // Staged byte entries display placeholders; hash their raw
-                // bytes under this same VFS lock. Other bounded/staged reads
-                // return full UTF-8 content, so its hash is exact.
-                let content_hash = raw_hash.unwrap_or_else(|| {
-                    let bytes = match vfs.get(&path) {
-                        Some(VirtualFsEntry::CreatedBytes { current, .. }
-                            | VirtualFsEntry::ModifiedBytes { current, .. }) => current.as_slice(),
-                        _ => content.as_bytes(),
-                    };
-                    blake3::hash(bytes).to_hex().to_string()
-                });
-                Ok(ToolOutput {
-                    summary: format!("Read {} bytes from {path_str}", content.len()),
-                    data: serde_json::json!({ "content": content, "path": path_str, "content_hash": content_hash }),
+                    } else {
+                        error
+                    }
                 })
             }
             "write" => {
@@ -976,6 +957,83 @@ mod tests {
 
     fn test_policy() -> AllowAllPolicy {
         AllowAllPolicy
+    }
+
+    #[tokio::test]
+    async fn read_page_preserves_line_boundaries_and_hashes_all_bytes() {
+        let (tool, dir) = tool_and_dir();
+        let file = dir.path().join("notes.txt");
+        let path = crate::common::resolve_path(&tool.root, Utf8Path::new("notes.txt")).unwrap();
+        let session = session_for(dir.path());
+        let policy = test_policy();
+        let run = |input| tool.execute(input, &policy, &session, CancellationToken::new());
+        let request =
+            serde_json::json!({"operation":"read", "path":"notes.txt","start_line":2,"end_line":3});
+        for original in ["one\r\n\r\nβ🦉\r\nfour", "new\r\n\r\nβ🦉\r\nfour"] {
+            std::fs::write(&file, original).unwrap();
+            let result = run(request.clone()).await.unwrap();
+            assert_eq!(result.data["content"], "\r\nβ🦉\r\n");
+            assert_eq!(
+                result.data["content_hash"],
+                blake3::hash(original.as_bytes()).to_hex().as_str()
+            );
+            assert_eq!(result.data["start_line"], 2);
+            assert_eq!(result.data["end_line"], 3);
+            assert_eq!(result.data["total_lines"], 4);
+            assert_eq!(result.data["partial"], true);
+            assert_eq!(result.data["next_start_line"], 4);
+        }
+        let full = run(serde_json::json!({"operation":"read","path":"notes.txt"})).await.unwrap();
+        assert_eq!(full.data["content"], "new\r\n\r\nβ🦉\r\nfour");
+        tool.vfs.lock().unwrap().write(&path, "staged\nnew end".into()).unwrap();
+        let page = run(request.clone()).await.unwrap();
+        assert_eq!(page.data["content"], "new end");
+        assert_eq!(page.data["end_line"], 2);
+        assert!(page.data["next_start_line"].is_null());
+        tool.vfs.lock().unwrap().stage_delete(&path).unwrap();
+        assert!(run(request).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn read_page_bounds_whole_files_and_supports_read_only_navigation() {
+        let (_, dir) = tool_and_dir();
+        let root = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let tool = FilesystemTool::read_only(root);
+        let policy = test_policy();
+        let session = session_for(dir.path());
+        let run = |input| tool.execute(input, &policy, &session, CancellationToken::new());
+        let file = dir.path().join("large");
+        let line = "x".repeat(1024) + "\n";
+        std::fs::write(&file, line.repeat(1300)).unwrap();
+        let mut request = serde_json::json!({"operation":"read","path":"large"});
+        let error = run(request.clone()).await.unwrap_err();
+        assert!(error.to_string().contains("start_line"));
+        request["start_line"] = serde_json::json!(1000);
+        let page = run(request.clone()).await.unwrap();
+        assert_eq!(page.data["content"], line.repeat(63));
+        assert_eq!(page.data["end_line"], 1062);
+        assert_eq!(page.data["next_start_line"], 1063);
+        assert_eq!(page.data["total_lines"], 1300);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(matches!(
+            tool.execute(request.clone(), &policy, &session, cancel).await,
+            Err(ToolError::Cancelled)
+        ));
+        for (start, end) in [(0, 1), (2, 1), (1, 401), (1301, 1301)] {
+            request["start_line"] = serde_json::json!(start);
+            request["end_line"] = serde_json::json!(end);
+            assert!(run(request.clone()).await.is_err());
+        }
+        request["start_line"] = serde_json::json!(1);
+        request["end_line"] = serde_json::json!(1);
+        for bytes in [vec![0], vec![0xff], vec![b'a'; 65537], Vec::new()] {
+            std::fs::write(&file, bytes).unwrap();
+            assert!(run(request.clone()).await.is_err());
+        }
+        let large = std::fs::File::create(&file).unwrap();
+        large.set_len(8 * 1024 * 1024 + 1).unwrap();
+        assert!(run(request).await.is_err());
     }
 
     #[tokio::test]

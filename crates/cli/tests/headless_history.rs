@@ -736,6 +736,46 @@ async fn refusing_linked_outputs_preserves_the_report_warning_contract() {
 }
 
 #[tokio::test]
+async fn read_page_delivers_only_the_requested_lines_in_inspection_mode() {
+    let stream = tool_stream(
+        "filesystem",
+        json!({
+            "operation":"read","path":"notes.txt","start_line":2,"end_line":2
+        }),
+    );
+    let mut fixture = Fixture::scripted(Some(stream)).await;
+    let original = "neighbor-alpha\r\nselected-line\r\nneighbor-omega";
+    let file = fixture.project.join("notes.txt");
+    std::fs::write(&file, original).unwrap();
+    let report = fixture
+        .json(
+            &[
+                "run",
+                "--new",
+                "--read-only",
+                "--json",
+                "--timeout",
+                "20",
+                "Explain line 2 of notes.txt.",
+            ],
+            0,
+        )
+        .await;
+    assert_eq!(report["tool_call_count"], 1);
+    let first = fixture.requests.try_recv().unwrap();
+    let tools = first["tools"].to_string();
+    assert!(tools.contains("start_line") && tools.contains("end_line"));
+    let second = fixture.requests.try_recv().unwrap();
+    let messages = second["messages"].to_string();
+    assert!(
+        messages.contains("selected-line") && messages.contains("next_start_line"),
+        "{messages}"
+    );
+    assert!(!messages.contains("neighbor-"), "{messages}");
+    assert_eq!(std::fs::read(&file).unwrap(), original.as_bytes());
+}
+
+#[tokio::test]
 async fn exact_edit_routes_a_single_change_through_the_real_tool_loop() {
     let stream = tool_stream(
         "filesystem",

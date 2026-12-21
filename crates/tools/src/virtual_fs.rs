@@ -260,13 +260,20 @@ impl VirtualFs {
         })
     }
 
+    fn read_limit_error(max_bytes: usize) -> ToolError {
+        let hint = if max_bytes == 1024 * 1024 {
+            ". Use a line range (start_line and end_line) to inspect a larger text file"
+        } else {
+            ""
+        };
+        ToolError::ExecutionFailed { message: format!("read exceeds {max_bytes} byte limit{hint}") }
+    }
+
     /// Read staged or disk content with an allocation bound before cloning or reading.
     /// Clean originals use current disk bytes and the same bound as uncached files.
     pub fn read_bounded(&self, path: &Utf8Path, max_bytes: usize) -> Result<String, ToolError> {
         reject_reserved_device_name(path)?;
-        let fail = || ToolError::ExecutionFailed {
-            message: format!("read exceeds {max_bytes} byte limit"),
-        };
+        let fail = || Self::read_limit_error(max_bytes);
         let content = match self.entries.get(path) {
             Some(
                 VirtualFsEntry::Modified { current, .. } | VirtualFsEntry::Created { current, .. },
@@ -302,24 +309,31 @@ impl VirtualFs {
         path: &Utf8Path,
         max_bytes: usize,
     ) -> Result<String, ToolError> {
+        let bytes = Self::read_regular_file(path, max_bytes)?;
+        String::from_utf8(bytes).map_err(|_| ToolError::ExecutionFailed {
+            message: "bounded read requires UTF-8 text".into(),
+        })
+    }
+
+    fn read_regular_file(path: &Utf8Path, max_bytes: usize) -> Result<Vec<u8>, ToolError> {
         use std::io::Read;
         reject_reserved_device_name(path)?;
-        if !std::fs::metadata(path)?.is_file() {
+        let metadata = std::fs::metadata(path)?;
+        if !metadata.is_file() {
             return Err(ToolError::ExecutionFailed {
                 message: "bounded reads require a regular file".into(),
             });
+        }
+        if metadata.len() > max_bytes as u64 {
+            return Err(Self::read_limit_error(max_bytes));
         }
         let file = std::fs::File::open(path)?;
         let mut bytes = Vec::new();
         file.take((max_bytes as u64).saturating_add(1)).read_to_end(&mut bytes)?;
         if bytes.len() > max_bytes {
-            return Err(ToolError::ExecutionFailed {
-                message: format!("read exceeds {max_bytes} byte limit"),
-            });
+            return Err(Self::read_limit_error(max_bytes));
         }
-        String::from_utf8(bytes).map_err(|_| ToolError::ExecutionFailed {
-            message: "bounded read requires UTF-8 text".into(),
-        })
+        Ok(bytes)
     }
 
     /// Writes content to a file at the given path.
@@ -690,7 +704,7 @@ impl VirtualFs {
     /// Non-UTF-8 (binary) files do not fail the read: they are returned (and
     /// registered) as an informative `[binary file: N bytes …]` placeholder.
     pub fn read_disk(&mut self, path: &Utf8Path) -> Result<String, ToolError> {
-        self.read_disk_versioned(path).map(|(content, _)| content)
+        self.read_disk_versioned(path, usize::MAX).map(|(content, _)| content)
     }
 
     /// Return display content and the hash of the same raw disk read. Binary
@@ -698,12 +712,9 @@ impl VirtualFs {
     pub(crate) fn read_disk_versioned(
         &mut self,
         path: &Utf8Path,
+        max_bytes: usize,
     ) -> Result<(String, String), ToolError> {
-        // Reading a reserved device name would address the Windows device
-        // (or, behind `\\?\`, a literal `nul` file) rather than a real file;
-        // reject it with the same message as the write/delete paths.
-        reject_reserved_device_name(path)?;
-        let bytes = std::fs::read(path.as_std_path()).map_err(ToolError::Io)?;
+        let bytes = Self::read_regular_file(path, max_bytes)?;
         let hash = blake3::hash(&bytes).to_hex().to_string();
         let content = String::from_utf8(bytes)
             .unwrap_or_else(|error| binary_placeholder(error.as_bytes().len()));
