@@ -1016,6 +1016,10 @@ pub enum OrchestratorError {
         reason: String,
     },
 
+    /// A single model request is outside the operator's spending limit.
+    #[error("session spend cap: {reason}")]
+    SpendLimit { reason: String },
+
     /// No remaining budget for task delegation.
     ///
     /// The spend tracker has reached its limit and no further budget is

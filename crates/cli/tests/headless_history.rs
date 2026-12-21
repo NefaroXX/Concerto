@@ -1012,6 +1012,83 @@ async fn attachments_select_exact_context_once_and_leave_bodies_out_of_reports_a
     assert!(!next.contains("π-reference-812") && !next.contains("attached-proof-750"));
 }
 
+fn metered_answer() -> String {
+    // Simulate billed input above our estimate. Always account the whole
+    // response, then prevent a correction, resume or inspection over cap.
+    concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Status reviewed.\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":20000,\"completion_tokens\":100}}\n\n",
+        "data: [DONE]\n\n"
+    ).to_owned()
+}
+
+fn cap_session(fixture: &Fixture, amount: f64) {
+    let path = fixture.config_path();
+    let source = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(path, format!("session_spend_cap_usd = {amount}\n{source}\n[multi_agent]\nspend_cap_multiplier = 1.0\n")).unwrap();
+}
+
+#[tokio::test]
+async fn session_spend_limit_stops_resumed_work_and_inspection_before_inference() {
+    let mut fixture = Fixture::scripted(Some(metered_answer())).await;
+    cap_session(&fixture, 0.03);
+    let first = fixture.json(&["run", "--new", "--json", "--read-only", "Read."], 0).await;
+    let request = fixture.requests.try_recv().unwrap();
+    assert!((1..3000).contains(&request["max_tokens"].as_u64().unwrap()));
+    assert_eq!(first["tokens_in"], 20000);
+    assert!((first["cost_usd"].as_f64().unwrap() - 0.051).abs() < 1e-10);
+    let id = first["session_id"].as_str().unwrap();
+    let session_id = id.parse().unwrap();
+    let store = fixture.store().await;
+    let history = store.load_messages(session_id, CancellationToken::new()).await.unwrap();
+    for mode in [&["--read-only"][..], &["--plan"], &[], &["--multi-agent"]] {
+        let mut args = vec!["run", "--resume", id, "--json"];
+        args.extend_from_slice(mode);
+        args.push("Should never dispatch.");
+        let stopped = fixture.json(&args, 4).await;
+        assert_eq!(stopped["status"], "blocked");
+        assert_eq!(stopped["session_id"], id);
+        assert!(stopped["final_message"].as_str().unwrap().contains("session spend cap"));
+        assert_eq!(stopped["tokens_in"], 0);
+        assert_eq!(stopped["provider_metrics"], json!([]));
+        fixture.assert_no_requests();
+    }
+    let after = store.load_messages(session_id, CancellationToken::new()).await.unwrap();
+    assert_eq!(serde_json::to_value(after).unwrap(), serde_json::to_value(history).unwrap());
+    fixture.json(&["run", "--new", "--json", "--plan", "Independent."], 0).await;
+    fixture.first_request();
+}
+
+#[tokio::test]
+async fn session_spend_limit_charges_a_completed_call_before_a_work_correction() {
+    let mut fixture = Fixture::scripted(Some(metered_answer())).await;
+    cap_session(&fixture, 0.03);
+    let stopped = fixture.json(&["run", "--new", "--json", "Edit a file."], 4).await;
+    assert_eq!(stopped["status"], "blocked");
+    assert!(stopped["final_message"].as_str().unwrap().contains("session spend cap"));
+    assert_eq!(stopped["tokens_in"], 20000);
+    assert_eq!(stopped["tokens_out"], 100);
+    let id = stopped["session_id"].as_str().unwrap().parse().unwrap();
+    let session =
+        fixture.store().await.load_session(id, CancellationToken::new()).await.unwrap().unwrap();
+    assert!((session.total_cost_usd - 0.051).abs() < 1e-10);
+    fixture.requests.try_recv().unwrap();
+    fixture.assert_no_requests();
+}
+
+#[tokio::test]
+async fn session_spend_limit_refuses_an_unaffordable_first_request() {
+    let mut fixture = Fixture::new().await;
+    cap_session(&fixture, 0.0000001);
+    let report = fixture.json(&["run", "--read-only", "--json", "--new", "Read."], 4).await;
+    assert_eq!(report["status"], "blocked");
+    assert_eq!(report["tokens_out"], 0);
+    assert_eq!(report["provider_metrics"], json!([]));
+    assert!(report["cost_usd"].as_f64().unwrap().is_sign_positive());
+    assert_eq!(report["cost_usd"], 0.0);
+    fixture.assert_no_requests();
+}
+
 #[tokio::test]
 async fn attachment_failures_never_dispatch_partial_or_binary_context() {
     let mut fixture = Fixture::new().await;

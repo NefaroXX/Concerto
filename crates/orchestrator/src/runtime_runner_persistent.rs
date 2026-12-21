@@ -117,6 +117,15 @@ async fn run_with_session(
 
     if let SessionStart::Existing(session) = &start {
         request.session_id = Some(session.id);
+        let multi_agent = inspection.is_none() && !request.force_single_agent;
+        if let Some(cap) = services.config.session_spend_limit(multi_agent) {
+            if let Err(error) = crate::provider_budget::check_balance(session.total_cost_usd, cap) {
+                if let Some(progress) = &observer {
+                    progress.started(session.id);
+                }
+                return Err(error);
+            }
+        }
         request.conversation_history = ContextEngine::from_config(services.config.context.as_ref())
             .assemble(
                 manager.store(),

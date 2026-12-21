@@ -785,6 +785,9 @@ fn describe_exit(
             let class = output.provider_error_class.clone();
             (status, code, message, class, RunEvidence::from(output))
         }
+        control::Exit::Finished(Err(error @ OrchestratorError::SpendLimit { .. })) => {
+            ("blocked", EXIT_BLOCKED, error.to_string(), None, progress.into_evidence())
+        }
         control::Exit::Finished(Err(error)) => {
             let message = match &error {
                 OrchestratorError::ExecutionRequiredButNoTools => format!(
@@ -971,7 +974,7 @@ fn build_json(
             output.tool_call_count,
             output.provider_metrics.iter().map(|metric| metric.tokens_in).sum::<u64>(),
             output.provider_metrics.iter().map(|metric| metric.tokens_out).sum::<u64>(),
-            output.provider_metrics.iter().map(|metric| metric.cost_usd).sum::<f64>(),
+            output.provider_metrics.iter().fold(0.0, |total, metric| total + metric.cost_usd),
         ),
         None => (Value::Array(Vec::new()), 0, 0, 0, 0.0),
     };

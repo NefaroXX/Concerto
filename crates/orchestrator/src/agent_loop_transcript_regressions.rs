@@ -265,6 +265,37 @@ fn transcript_usage_chunk(text: &str) -> CompletionChunk {
 }
 
 #[tokio::test]
+async fn session_spend_limit_stops_a_paid_text_repair_without_losing_its_first_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let malformed = "<tool_calls>not json</tool_calls>";
+    let mut provider = CountingScriptedProvider::new(vec![
+        Ok(vec![transcript_usage_chunk(malformed)]),
+        Ok(vec![transcript_usage_chunk("This reply would exceed the cap.")]),
+    ]);
+    provider.cost = 0.5;
+    let provider = Arc::new(provider);
+    let tracker = Arc::new(SpendTracker::new(Some(0.5), None, None));
+    let mut agent = make_loop_with_dir(
+        provider.clone(), Arc::new(ApprovalTestHarness::always_approve()), 4,
+        dir.path().to_str().unwrap(),
+    )
+    .with_spend_tracker(tracker.clone())
+    .with_advertised_tool_support(Some(false));
+    let output = agent.run(
+        AgentTask::new_with_execution_mode(
+            Ulid::new(), "Inspect evidence", TaskExecutionMode::AnswerOnly,
+        ),
+        CancellationToken::new(),
+    ).await.unwrap();
+    assert!(output.final_message.contains("session spend cap"));
+    assert_eq!(output.completion_status, concerto_core::types::AgentCompletionStatus::Partial);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(tracker.session_total(), 0.5);
+    assert_eq!(output.provider_metrics[0].tokens_in, 5);
+    assert_eq!(output.provider_metrics[0].cost_usd, 0.5);
+}
+
+#[tokio::test]
 async fn transcript_regression_text_repairs_preserve_each_completed_turn_and_its_usage() {
     let malformed = "<tool_calls>not json</tool_calls>";
     let valid = r#"<tool_calls>[{"name":"echo","arguments":{"text":"evidence"}}]</tool_calls>"#;

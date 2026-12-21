@@ -848,6 +848,20 @@ impl MemoryConfig {
 }
 
 impl AppConfig {
+    /// Multi-agent work uses the configured multiplier. A read-only
+    /// question always uses the single-agent cap, even from the desktop.
+    pub fn session_spend_limit(&self, multi_agent: bool) -> Option<f64> {
+        let cap = self.session_spend_cap_usd?;
+        if !multi_agent {
+            return Some(cap);
+        }
+        let multiplier = self
+            .multi_agent
+            .as_ref()
+            .map_or_else(default_spend_cap_multiplier, |settings| settings.spend_cap_multiplier);
+        Some(cap * multiplier)
+    }
+
     /// Resolve shell settings and refresh the host-detected profile list.
     pub fn resolved_shell_settings(&self) -> ShellSettings {
         match &self.shell_settings {

@@ -13543,7 +13543,7 @@ impl CoordinatorAgent {
         cancel: &CancellationToken,
         ledger: &mut DispatchLedger,
     ) -> Result<CompletedTurn, OrchestratorError> {
-        let request = CompletionRequest {
+        let mut request = CompletionRequest {
             session_id: Some(task.session_id),
             stable_system_prefix_bytes: None,
             model: model.to_owned(),
@@ -13558,12 +13558,12 @@ impl CoordinatorAgent {
         // of truth when present; the byte/4 heuristic is the fallback for
         // providers that report none (`0` is measured, only `None` falls
         // back). Mirrors the single-agent loop's per-turn accounting.
-        let request_tokens_in = request
-            .messages
-            .iter()
-            .map(|message| message.content.len() as u64)
-            .sum::<u64>()
-            .div_ceil(4);
+        crate::provider_budget::limit_request(
+            &self.spend_tracker,
+            self.planning_provider.as_ref(),
+            &mut request,
+        )
+        .map_err(|_| OrchestratorError::NoBudgetForDelegation)?;
         let request_started = std::time::Instant::now();
         let CompletedTurn { text, reasoning, tool_calls, usage, gemini_replay } =
             crate::prompts::complete_provider_request(
@@ -13587,9 +13587,18 @@ impl CoordinatorAgent {
                 .map(|value| value.len() as u64)
                 .unwrap_or_default();
             let estimated_out = (text.len() as u64).saturating_add(tool_chars).div_ceil(4);
-            let tokens_in = measured_in.unwrap_or(request_tokens_in);
+            let tokens_in = measured_in.unwrap_or_else(|| {
+                concerto_providers::context_guard::estimate_request_tokens(&request)
+            });
             let tokens_out = measured_out.unwrap_or(estimated_out);
             let cost = self.planning_provider.approximate_cost(tokens_in, tokens_out);
+            self.spend_tracker.record(cost);
+            crate::agent_runner::publish_spend_events(
+                &self.bus,
+                task.session_id,
+                task.id.0,
+                &self.spend_tracker,
+            );
             let settled = ProviderMetrics {
                 agent_id: None,
                 provider: self.planning_provider.provider_name().to_owned(),
@@ -19288,6 +19297,33 @@ mod tests {
         coordinator_with_turns_and_policy(bus, registry, turns, coordinator_allow_all_policy())
     }
 
+    #[tokio::test]
+    async fn session_spend_limit_charges_planning_calls_before_another_decision() {
+        let mut provider = MockProvider::default();
+        provider.cost_usd = 0.25;
+        let mut coordinator = coordinator_with_provider_and_policy(
+            EventBus::new(64),
+            Arc::new(AgentRegistry::from_mocks(Vec::new())),
+            Arc::new(provider),
+            coordinator_allow_all_policy(),
+        );
+        coordinator.spend_tracker = Arc::new(SpendTracker::new(Some(0.25), None, None));
+        let task = AgentTask::new_coordinator_decides(Ulid::new(), "Should we continue?");
+        let mut ledger = DispatchLedger::default();
+        let cancel = CancellationToken::new();
+        coordinator
+            .request_dispatch_turn("test", &[], &[], &task, &cancel, &mut ledger)
+            .await
+            .unwrap();
+        assert_eq!(coordinator.spend_tracker.session_total(), 0.25);
+        let next =
+            coordinator.request_dispatch_turn("test", &[], &[], &task, &cancel, &mut ledger).await;
+        assert!(matches!(next, Err(OrchestratorError::NoBudgetForDelegation)));
+        assert_eq!(ledger.provider_metrics.len(), 1);
+        assert_eq!(ledger.total_cost, 0.25);
+        assert_eq!(coordinator.settled_metrics.len(), 1);
+    }
+
     /// [`coordinator_with_turns`] with an explicit policy engine (issue #59
     /// tests wire a recording audit probe so gate denials are observable).
     fn coordinator_with_turns_and_policy(
@@ -19650,7 +19686,7 @@ mod tests {
         bus: EventBus,
         project_dir: &std::path::Path,
     ) -> (AgentOutput, Vec<EventKind>) {
-        let mut rx = bus.subscribe();
+        let rx = bus.subscribe_durable();
         let task = AgentTask::new(Ulid::new(), "test task");
         let context = AgentContext::new(concerto_core::types::SessionContext::new(
             task.session_id,
@@ -19660,36 +19696,18 @@ mod tests {
             .run(task, context, CancellationToken::new(), None)
             .await
             .expect("coordinator run should succeed");
-        let mut events = Vec::new();
-        while let Ok(event) = rx.try_recv() {
-            events.push(event.kind.clone());
-        }
-        (output, events)
+        (output, crate::testing::finish_event_capture(rx))
     }
 
     /// Run a wired coordinator to completion and collect all bus events.
     /// The workspace root is a throwaway temp dir so mocks may safely write
     /// expected artifacts (audit C-06) without touching the source tree.
     async fn run_for_test(
-        mut coordinator: CoordinatorAgent,
+        coordinator: CoordinatorAgent,
         bus: EventBus,
     ) -> (AgentOutput, Vec<EventKind>) {
-        let mut rx = bus.subscribe();
-        let task = AgentTask::new(Ulid::new(), "test task");
         let project_dir = tempfile::tempdir().expect("tempdir for test workspace");
-        let context = AgentContext::new(concerto_core::types::SessionContext::new(
-            task.session_id,
-            project_dir.path().to_path_buf(),
-        ));
-        let output = coordinator
-            .run(task, context, CancellationToken::new(), None)
-            .await
-            .expect("coordinator run should succeed");
-        let mut events = Vec::new();
-        while let Ok(event) = rx.try_recv() {
-            events.push(event.kind.clone());
-        }
-        (output, events)
+        run_for_test_in_dir(coordinator, bus, project_dir.path()).await
     }
 
     /// A Coordinator calling a never-planned custom role dispatches that
