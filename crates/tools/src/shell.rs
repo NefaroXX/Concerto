@@ -1133,14 +1133,7 @@ fn into_tool_output(
                 format!("Command `{command}` failed with exit code {}.", output.exit_code)
             };
 
-            let data = serde_json::json!({
-                "exit_code": output.exit_code,
-                "stdout": output.stdout,
-                "stderr": output.stderr,
-                "complete": output.complete,
-            });
-
-            Ok(ToolOutput { summary, data })
+            Ok(output.into_tool_output(summary))
         }
         Err(ToolError::Cancelled) => Err(ToolError::Cancelled),
         Err(ToolError::Timeout { timeout_secs }) => Err(ToolError::Timeout { timeout_secs }),

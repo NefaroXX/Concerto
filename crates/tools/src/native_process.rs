@@ -334,10 +334,8 @@ impl Tool for NativeProcessTool {
             .await;
         }
         let output = result?;
-        Ok(ToolOutput {
-            summary: format!("Process exited with code {}", output.exit_code),
-            data: json!({"exit_code":output.exit_code,"stdout":output.stdout,"stderr":output.stderr}),
-        })
+        let summary = format!("Process exited with code {}", output.exit_code);
+        Ok(output.into_tool_output(summary))
     }
 }
 
@@ -346,6 +344,30 @@ mod tests {
     use super::*;
     fn session(root: &Path) -> SessionContext {
         SessionContext::new(concerto_core::ids::Ulid::new(), root.to_path_buf())
+    }
+
+    #[tokio::test]
+    async fn native_tool_reports_capture_completeness_independently_of_exit_status() {
+        let root = tempfile::tempdir().unwrap();
+        let session = session(root.path());
+        for (limit, expected) in [(1024, true), (4, false)] {
+            let tool = NativeProcessTool::new(ShellSecurity {
+                max_output_bytes: limit,
+                ..ShellSecurity::default()
+            });
+            let output = tool
+                .execute(
+                    json!({"command":"git", "args":["--version"]}),
+                    &crate::testing::AllowAllPolicy,
+                    &session,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(output.data["exit_code"], 0);
+            assert_eq!(output.data["complete"], expected);
+            assert!(output.data["stdout"].as_str().unwrap().len() <= limit as usize);
+        }
     }
     // verifies: unsupported isolation and interpreter settings refuse execution before spawn.
     #[test]
