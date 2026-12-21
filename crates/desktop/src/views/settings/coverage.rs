@@ -303,8 +303,8 @@ impl State {
             ),
             advanced_text(
                 theme,
-                "Project context budget (chars per file)",
-                "Per-source character budget for AGENTS.md injection; blank = default (32 KiB).",
+                "Project context budget (bytes)",
+                "Includes both AGENTS.md files, headings and markers. Leave blank for 32 KiB. Maximum 1 MiB.",
                 "blank = default",
                 self.project_context_max_bytes_input.as_str(),
                 AdvancedField::ProjectContextMaxBytes,

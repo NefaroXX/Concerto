@@ -1443,10 +1443,8 @@ pub struct ProjectContextConfig {
     #[serde(default)]
     pub global_path: Option<String>,
 
-    /// Hard character budget for EACH injected AGENTS.md source (the global
-    /// file and the project file are truncated independently). `None` = the
-    /// orchestrator's default (32 KiB); a truncation marker is appended when
-    /// content is cut.
+    /// Shared UTF-8 byte budget including the headings of both sources.
+    /// The orchestrator defaults to 32 KiB and labels shortened documents.
     #[serde(default)]
     pub max_bytes: Option<usize>,
 
@@ -1478,6 +1476,9 @@ impl Default for ProjectContextConfig {
 }
 
 impl ProjectContextConfig {
+    /// Bound file reads and prompt allocation even for programmatic callers.
+    pub const MAX_BYTES: usize = 1024 * 1024;
+
     /// The effective coordinator nudge cadence: `Some(f)` with `f >= 1` only
     /// when the whole feature is enabled AND the nudge is opted in, otherwise
     /// `None`. Keeps the coordinator free of decoder logic.
@@ -1489,26 +1490,39 @@ impl ProjectContextConfig {
         }
     }
 
-    /// Resolve the global AGENTS.md path: the configured `global_path`, or
-    /// the platform default (via [`default_global_agents_path`]) when unset.
+    /// Resolve a user path without consulting the process working directory.
+    /// Otherwise a checkout with a literal `~` subdirectory could supply the
+    /// global prompt when the user followed the example configuration.
     pub fn resolved_global_path(&self) -> Option<PathBuf> {
-        self.global_path.as_ref().map(PathBuf::from).or_else(default_global_agents_path)
+        let Some(raw) = &self.global_path else {
+            return default_global_agents_path().filter(|p| p.is_absolute());
+        };
+        if raw.chars().any(char::is_control) {
+            return None;
+        }
+        let path = Path::new(raw);
+        let resolved = match path.strip_prefix("~") {
+            Ok(relative) => dirs::home_dir()?.join(relative),
+            Err(_) => path.to_owned(),
+        };
+        resolved.is_absolute().then_some(resolved)
     }
 
-    /// Validate the project-context settings at config load time (mirrors
-    /// `RetryConfig::validate` / `MemoryConfig::validate`): `update_frequency`
-    /// must be non-zero (0 would silently disable the nudge cadence) and
-    /// `max_bytes`, when set, must be non-zero (0 would collapse every
-    /// injected source to an empty block).
+    /// Check the global source, the reminder interval and the shared byte budget.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.global_path.is_some() && self.resolved_global_path().is_none() {
+            return Err(ConfigError::InvalidValue(
+                "project_context.global_path must be absolute or start with ~/".into(),
+            ));
+        }
         if self.update_frequency == 0 {
             return Err(ConfigError::InvalidValue(
                 "project_context.update_frequency must be greater than zero".into(),
             ));
         }
-        if self.max_bytes == Some(0) {
+        if self.max_bytes.is_some_and(|n| n == 0 || n > Self::MAX_BYTES) {
             return Err(ConfigError::InvalidValue(
-                "project_context.max_bytes must be greater than zero when set".into(),
+                "project_context.max_bytes must be between 1 and 1048576".into(),
             ));
         }
         Ok(())
@@ -3674,15 +3688,28 @@ mod tests {
 
     #[test]
     fn project_context_resolves_global_path_fallback() {
-        // Explicit path wins.
+        let temp = tempfile::tempdir().unwrap();
+        let absolute = temp.path().join("custom-AGENTS.md");
         let cfg = ProjectContextConfig {
-            global_path: Some("/tmp/orbits/custom-AGENTS.md".into()),
+            global_path: Some(absolute.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        assert_eq!(cfg.resolved_global_path(), Some(absolute));
+        cfg.validate().unwrap();
+        let home = ProjectContextConfig {
+            global_path: Some("~/rules/AGENTS.md".into()),
             ..Default::default()
         };
         assert_eq!(
-            cfg.resolved_global_path().map(|p| p.to_string_lossy().into_owned()),
-            Some("/tmp/orbits/custom-AGENTS.md".to_string())
+            home.resolved_global_path(),
+            dirs::home_dir().map(|path| path.join("rules/AGENTS.md"))
         );
+        for relative in ["", "AGENTS.md", "./AGENTS.md", "../outside", "~user/file", "~/a\nb"] {
+            let cfg =
+                ProjectContextConfig { global_path: Some(relative.into()), ..Default::default() };
+            assert!(cfg.resolved_global_path().is_none());
+            assert!(cfg.validate().is_err());
+        }
 
         // Unset resolves through the OS config directory, exactly like the
         // schema's own helper (so the assertion is platform-neutral).
@@ -3730,6 +3757,14 @@ mod tests {
         let zero_budget =
             ProjectContextConfig { enabled: true, max_bytes: Some(0), ..Default::default() };
         assert!(zero_budget.validate().is_err(), "max_bytes=0 must be rejected at load time");
+        for (max_bytes, valid) in [
+            (1, true),
+            (ProjectContextConfig::MAX_BYTES, true),
+            (ProjectContextConfig::MAX_BYTES + 1, false),
+        ] {
+            let config = ProjectContextConfig { max_bytes: Some(max_bytes), ..Default::default() };
+            assert_eq!(config.validate().is_ok(), valid);
+        }
 
         // Defaults (and the opt-in defaults) validate clean.
         assert!(ProjectContextConfig::default().validate().is_ok());

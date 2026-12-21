@@ -701,15 +701,11 @@ impl State {
             nudge
         };
 
-        let global_path = self
-            .project_context_global_path
-            .as_deref()
-            .map(|path| resolved_path_label(path, false))
-            .unwrap_or_else(platform_default_agents_label);
+        let global_path = agents_label(self.project_context_global_path.as_deref());
         let budget = self
             .project_context_max_bytes
-            .map(|bytes| format!("{bytes} chars per file"))
-            .unwrap_or_else(|| "default (32 KiB) per file".to_string());
+            .map(|bytes| format!("{bytes} bytes total"))
+            .unwrap_or_else(|| "default (32 KiB total)".to_string());
         let cadence = if self.project_context_update_frequency <= 1 {
             "every dispatch".to_string()
         } else {
@@ -725,9 +721,9 @@ impl State {
             ext_meta_row(theme, "Budget", budget),
             ext_meta_row(theme, "Nudge cadence", cadence),
             text(
-                "The enable switch and nudge toggle are editable here (v1); the path, budget, \
-                 and cadence are set in the config file. The orchestrator (re)reads AGENTS.md \
-                 from the next run onward."
+                "Review both instruction files before sharing them with a provider. \
+                 Use Advanced settings for the combined byte limit and reminder interval. \
+                 Changes take effect on the next run."
             )
             .size(11)
             .color(palette.text_muted),
@@ -782,12 +778,11 @@ fn ext_master_detail<'a>(
 /// rows. Each path is shown resolved to its absolute form (`~` / `%VAR%`
 /// expanded) with a trailing `(exists)`/`(missing)` badge for the matching
 /// existence check. Paths that cannot be expanded are shown verbatim.
-/// `expect_dir` picks `is_dir()` (search paths) vs `is_file()` (AGENTS.md).
-fn path_summary(paths: &[String], expect_dir: bool) -> String {
+fn path_summary(paths: &[String]) -> String {
     if paths.is_empty() {
         "none configured".to_string()
     } else {
-        paths.iter().map(|raw| resolved_path_label(raw, expect_dir)).collect::<Vec<_>>().join(", ")
+        paths.iter().map(|raw| resolved_path_label(raw)).collect::<Vec<_>>().join(", ")
     }
 }
 
@@ -795,36 +790,54 @@ fn path_summary(paths: &[String], expect_dir: bool) -> String {
 /// an existence badge. Falls back to the configured literal when the path
 /// cannot be expanded. Performs no writes and only a `stat`-class check, so it
 /// is safe to call from `view`.
-fn resolved_path_label(raw: &str, expect_dir: bool) -> String {
+fn resolved_path_label(raw: &str) -> String {
     let display = concerto_skills::expanded_search_path(std::path::Path::new(raw))
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_else(|| raw.to_string());
-    let exists = if expect_dir {
-        std::path::Path::new(&display).is_dir()
-    } else {
-        std::path::Path::new(&display).is_file()
-    };
+    let exists = std::path::Path::new(&display).is_dir();
     format!("{display} ({})", if exists { "exists" } else { "missing" })
 }
 
-/// Human-readable label for the platform default global AGENTS.md path. Uses
-/// `dirs::config_dir()` (Linux `~/.config`, Windows `%APPDATA%`) so the label
-/// matches the orchestrator's actual lookup instead of hardcoding
-/// `~/.config/concerto/AGENTS.md`.
-fn platform_default_agents_label() -> String {
-    match dirs::config_dir() {
-        Some(config_dir) => {
-            let path = config_dir.join("concerto").join("AGENTS.md");
-            let badge = if path.is_file() { "exists" } else { "missing" };
-            format!("platform default ({} · {badge})", path.display())
-        }
-        None => "platform default (config dir unavailable)".to_string(),
-    }
+/// Use the runtime's path expansion. A linked instruction file cannot
+/// supply global rules even when its target is readable.
+fn agents_label(configured: Option<&str>) -> String {
+    let context = concerto_config::ProjectContextConfig {
+        global_path: configured.map(str::to_owned),
+        ..Default::default()
+    };
+    let Some(path) = context.resolved_global_path() else {
+        return "global path unavailable".to_string();
+    };
+    let badge = match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => "exists",
+        Ok(_) => "not a regular file",
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "missing",
+        Err(_) => "unavailable",
+    };
+    let origin = if configured.is_some() { "" } else { "platform default · " };
+    format!("{origin}{} ({badge})", path.display())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_context_global_path_badge_matches_the_loader() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("AGENTS.md");
+        assert!(agents_label(path.to_str()).ends_with("(missing)"));
+        std::fs::write(&path, "File").unwrap();
+        assert!(agents_label(path.to_str()).ends_with("(exists)"));
+        assert!(agents_label(temp.path().to_str()).ends_with("(not a regular file)"));
+        assert_eq!(agents_label(Some("relative.md")), "global path unavailable");
+        #[cfg(unix)]
+        {
+            let link = temp.path().join("link");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(agents_label(link.to_str()).ends_with("(not a regular file)"));
+        }
+    }
 
     /// The diff-tree tag of the Save button, fingerprinted from a button built
     /// exactly like the one inside `save_footer`. Button widgets carry an

@@ -498,6 +498,9 @@ pub fn save_config(config: &AppConfig, path: &Path) -> Result<(), ConfigError> {
         ));
     }
     config.shell_security.validate().map_err(ConfigError::Load)?;
+    if let Some(context) = &config.project_context {
+        context.validate()?;
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| ConfigError::Load(format!("failed to create config dir: {e}")))?;
@@ -578,6 +581,24 @@ mod tests {
     /// `CONCERTO_PROJECT_ROOTS`, against each other (cargo runs tests in
     /// parallel threads).
     static PROJECT_ROOTS_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn invalid_project_context_cannot_replace_a_valid_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+        let mut config = AppConfig::default();
+        save_config(&config, &path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        for bad in [
+            ProjectContextConfig { global_path: Some("checkout.md".into()), ..Default::default() },
+            ProjectContextConfig { max_bytes: Some(0), ..Default::default() },
+            ProjectContextConfig { update_frequency: 0, ..Default::default() },
+        ] {
+            config.project_context = Some(bad);
+            assert!(save_config(&config, &path).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+    }
 
     #[test]
     fn defaults_load_without_a_file() {

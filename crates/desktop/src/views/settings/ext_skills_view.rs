@@ -59,7 +59,7 @@ impl State {
                 .label("Enable skills")
                 .on_toggle(Message::SkillsEnabledToggled)
                 .into(),
-            ext_meta_row(theme, "Search paths", path_summary(&self.skills_search_paths, true)),
+            ext_meta_row(theme, "Search paths", path_summary(&self.skills_search_paths)),
             ext_meta_row(theme, "Auto-load", if self.skills_auto_load { "on" } else { "off" }),
             ext_meta_row(
                 theme,
