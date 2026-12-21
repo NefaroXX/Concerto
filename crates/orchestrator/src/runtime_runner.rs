@@ -2962,9 +2962,7 @@ pub(crate) async fn run_shared_agent(
     // needs THIS run's project dir, so one instance is built per run and
     // refreshed once at startup. The same handle then feeds both prompt
     // paths — the single-agent PromptBuilder and the coordinator dispatch
-    // assembly. Fail-soft: a refresh error logs at warn and the run proceeds
-    // without the section — an unreadable AGENTS.md can never fail an agent
-    // loop (ADR-70).
+    // assembly. A failed source leaves the others available in work mode.
     let project_context = Arc::new(crate::project_context::ProjectContext::from_config(
         services.config.project_context.as_ref(),
         &req.project_dir,
@@ -2972,8 +2970,7 @@ pub(crate) async fn run_shared_agent(
     if let Err(error) = project_context.refresh() {
         tracing::warn!(
             %error,
-            "project AGENTS.md context refresh failed at run start; prompts proceed \
-             without the project-context section (ADR-70)"
+            "could not load all AGENTS.md sources at run start. Retaining available instructions (ADR-70)"
         );
     }
 

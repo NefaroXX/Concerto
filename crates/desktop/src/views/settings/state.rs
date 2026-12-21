@@ -317,10 +317,8 @@ pub struct State {
     /// Coordinator advisory nudge (`project_context.auto_update_agents_md`).
     pub project_context_auto_update_agents_md: bool,
     /// Nudge cadence in dispatches (`project_context.update_frequency`).
-    /// Display-only in this release.
     pub project_context_update_frequency: u64,
-    /// Per-source character budget (`project_context.max_bytes`).
-    /// Display-only in this release.
+    /// Shared byte budget (`project_context.max_bytes`), including framing.
     pub project_context_max_bytes: Option<usize>,
     /// Path to the user-global AGENTS.md (`project_context.global_path`).
     /// Display-only in this release.
@@ -1050,7 +1048,7 @@ impl State {
             .iter()
             .map(|raw| CreateParentOption {
                 raw: raw.clone(),
-                label: super::resolved_path_label(raw, true),
+                label: super::resolved_path_label(raw),
             })
             .collect()
     }

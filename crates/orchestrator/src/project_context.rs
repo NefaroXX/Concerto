@@ -13,11 +13,10 @@
 //! [`ProjectContext::section`] is cheap: it is formatted once in `refresh` and
 //! cloned per call, so no filesystem work happens in the prompt hot path.
 //!
-//! The context is **fail-soft** by design (ADR-70): missing or empty files are
-//! skipped silently, unreadable files are logged at debug and the previous
-//! section is kept (with `Err` returned so the caller may decide), and a
-//! disabled configuration performs no filesystem work — an unreadable
-//! AGENTS.md can never crash the agent loop.
+//! Disabled contexts perform no filesystem work. Missing or empty sources
+//! are skipped. On a read error, keep the last valid copy of that source and
+//! update any others. Work mode logs a warning and proceeds with available
+//! instructions. Inspection stops before inference.
 //!
 //! Conflicts between the global and project files resolve project-over-global;
 //! when both are present the section names both sources and states that
@@ -32,9 +31,7 @@ use std::sync::RwLock;
 
 use tracing::debug;
 
-/// Default budget (characters) for the injected project-context section when
-/// `ProjectContextConfig.max_bytes` is unset. Mirrors
-/// `docs/config.toml.example` (32 KiB per file).
+/// Default byte budget for the full section, including headings and markers.
 pub const DEFAULT_PROJECT_CONTEXT_MAX_BYTES: usize = 32 * 1024;
 
 /// Advisory note appended to the coordinator dispatch prompt when
@@ -60,17 +57,19 @@ const PRECEDENCE_LINE: &str = "The project AGENTS.md overrides the global AGENTS
 struct Source {
     /// Display path used as the `###` heading for this block.
     heading: String,
-    /// Raw file content; truncated (with the marker, when needed) while the
-    /// bounded section is assembled in [`format_section`].
+    /// Valid UTF-8 prefix, with a separate indicator for a bounded read.
     content: String,
+    shortened: bool,
 }
 
 /// Mutable state behind the context's read/write lock.
 #[derive(Debug, Default)]
 struct ProjectContextState {
-    /// Whether the project `<root>/AGENTS.md` was read in the last refresh.
-    /// Gates the coordinator nudge — never nudge a phantom file.
-    project_present: bool,
+    /// Retain each last good source separately. A broken project file must
+    /// never displace valid global instructions.
+    global: Option<Source>,
+    project: Option<Source>,
+    project_complete: bool,
     /// The formatted, budgeted section served to prompts.
     section: String,
 }
@@ -136,7 +135,7 @@ impl ProjectContext {
             enabled: true,
             project_dir,
             global_path,
-            max_bytes,
+            max_bytes: max_bytes.min(concerto_config::ProjectContextConfig::MAX_BYTES),
             nudge_frequency,
             state: RwLock::new(ProjectContextState::default()),
         }
@@ -154,65 +153,80 @@ impl ProjectContext {
         }
     }
 
-    /// Re-read both AGENTS.md sources and reformat the bounded section.
-    ///
-    /// Fail-soft contract (ADR-70):
-    /// - a source that is absent or empty is skipped silently;
-    /// - an unreadable source logs at debug, keeps the previous state, and
-    ///   surfaces `Err` so the caller may decide (the loop must never crash
-    ///   on it);
-    /// - a disabled configuration performs no filesystem work.
+    /// Update the sources independently. Return any failure to the caller
+    /// after applying successful changes. A disabled handle never opens files.
     pub fn refresh(&self) -> std::io::Result<()> {
-        // A disabled context performs no filesystem work at all.
         if !self.enabled {
             return Ok(());
         }
         let global = self.read_source(self.global_path.as_deref());
         let project = self.read_source(Some(&self.project_dir.join("AGENTS.md")));
-        let (global, project) = match (global, project) {
-            (Ok(global), Ok(project)) => (global, project),
-            (Err(global_error), _) => {
-                debug!(error = %global_error, "global AGENTS.md unreadable; keeping previous section");
-                return Err(global_error);
-            }
-            (_, Err(project_error)) => {
-                debug!(error = %project_error, "project AGENTS.md unreadable; keeping previous section");
-                return Err(project_error);
-            }
-        };
-
-        let section = format_section(global.as_ref(), project.as_ref(), self.max_bytes);
         let mut state = self.state.write().unwrap_or_else(|poison| poison.into_inner());
-        state.project_present = project.is_some();
+        let mut error = None;
+        match global {
+            Ok(source) => state.global = source,
+            Err(e) => {
+                debug!(error = %e, "global AGENTS.md unreadable");
+                error = Some(e);
+            }
+        }
+        match project {
+            Ok(source) => state.project = source,
+            Err(e) => {
+                debug!(error = %e, "project AGENTS.md unreadable");
+                error = Some(e);
+            }
+        }
+        let (section, project_complete) =
+            format_section(state.global.as_ref(), state.project.as_ref(), self.max_bytes);
+        if section.is_empty()
+            && (state.global.is_some() || state.project.is_some())
+            && error.is_none()
+        {
+            error =
+                Some(invalid_data("project_context.max_bytes cannot fit the instruction headings"));
+        }
         state.section = section;
-        Ok(())
+        state.project_complete = project_complete && error.is_none();
+        match error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
-    /// Read one AGENTS.md source, keeping the raw content for later (the
-    /// bounded, marker-aware truncation happens while the section is
-    /// assembled, so the whole section — headers included — stays within
-    /// `max_bytes`).
-    ///
-    /// * `Ok(None)` — path unset, or the file is absent/empty (skipped
-    ///   silently).
-    /// * `Ok(Some(..))` — raw content (possibly truncated later with a
-    ///   marker).
-    /// * `Err(..)` — the file exists but could not be read.
     fn read_source(&self, path: Option<&Path>) -> std::io::Result<Option<Source>> {
         let Some(path) = path else {
             return Ok(None);
         };
-        let mut file = match std::fs::File::open(path) {
+        let file = match concerto_core::file_io::open_regular(path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        let mut raw = String::new();
-        file.read_to_string(&mut raw)?;
-        if raw.trim().is_empty() {
+        // One lookahead byte distinguishes exact fits without trusting stale
+        // metadata or allocating in proportion to an arbitrarily large file.
+        let mut bytes = Vec::new();
+        file.take(self.max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+        let shortened = bytes.len() > self.max_bytes;
+        bytes.truncate(self.max_bytes);
+        let content = match std::str::from_utf8(&bytes) {
+            Ok(text) => text,
+            Err(e) if shortened && e.error_len().is_none() => {
+                std::str::from_utf8(&bytes[..e.valid_up_to()]).map_err(invalid_data)?
+            }
+            Err(e) => return Err(invalid_data(e)),
+        };
+        if content.contains('\0') {
+            return Err(invalid_data("AGENTS.md contains binary data"));
+        }
+        if !shortened && content.trim().is_empty() {
             return Ok(None);
         }
-        Ok(Some(Source { heading: path.to_string_lossy().into_owned(), content: raw }))
+        Ok(Some(Source {
+            heading: path.to_string_lossy().replace(char::is_control, "?"),
+            content: content.to_owned(),
+            shortened,
+        }))
     }
 
     /// The formatted project-context section for this run. Empty when disabled
@@ -227,106 +241,73 @@ impl ProjectContext {
 
     /// Whether the project `<root>/AGENTS.md` is currently being injected.
     pub fn project_present(&self) -> bool {
-        self.state.read().unwrap_or_else(|poison| poison.into_inner()).project_present
+        let state = self.state.read().unwrap_or_else(|poison| poison.into_inner());
+        state.project.is_some() && !state.section.is_empty()
     }
 
-    /// The coordinator nudge cadence: the configured frequency only when the
-    /// whole feature is on, `auto_update_agents_md` is opted in, AND the
-    /// project AGENTS.md is present — otherwise `None`. Advisory text only.
+    /// Only suggest updates to a complete, freshly read project document.
     pub fn nudge_frequency(&self) -> Option<u64> {
-        self.nudge_frequency.filter(|_| self.project_present())
+        let state = self.state.read().unwrap_or_else(|poison| poison.into_inner());
+        self.nudge_frequency.filter(|_| state.project_complete)
     }
 }
 
-/// Assemble the injected section from both sources within the total budget
-/// (documented contract):
-///
-/// 1. Emit nothing when neither source is present, so a disabled or empty
-///    configuration adds no `## Project context` header to prompts.
-/// 2. Emit the header, then — only when both sources are present — the
-///    precedence line stating that the project AGENTS.md overrides the global
-///    one on conflict.
-/// 3. One `### <path>` block per present source, global first, project last.
-///    The budget covers the whole section: the framing (header, precedence
-///    line, per-source headings) is subtracted first, and the remaining
-///    budget is shared between the two contents — each truncated with the
-///    marker when it would not fit — so the result never exceeds `max_bytes`
-///    characters.
-fn format_section(global: Option<&Source>, project: Option<&Source>, max_bytes: usize) -> String {
+fn invalid_data(reason: impl std::fmt::Display) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, reason.to_string())
+}
+
+/// Reserve the headings, then share remaining bytes equally. Return spare
+/// space from a shorter source to a longer one. Never invent partial headings.
+fn format_section(
+    global: Option<&Source>,
+    project: Option<&Source>,
+    limit: usize,
+) -> (String, bool) {
     if global.is_none() && project.is_none() {
-        return String::new();
+        return (String::new(), false);
     }
-
-    // Chars consumed by the section framing regardless of content length:
-    // "\n### " (5) + heading + "\n" (1) per present source.
-    let mut static_len = SECTION_HEADER.chars().count();
-    if global.is_some() && project.is_some() {
-        static_len += 1 + PRECEDENCE_LINE.chars().count();
-    }
-    for source in [global, project].into_iter().flatten() {
-        static_len += 5 + source.heading.chars().count() + 1;
-    }
-
-    // Remaining budget shared between the contents. When both are present,
-    // split it in half (global takes the odd remainder) so neither starves
-    // the other and the section stays within `max_bytes`.
-    let content_budget = max_bytes.saturating_sub(static_len);
-    let (global_budget, project_budget) = if global.is_some() && project.is_some() {
-        (content_budget / 2 + content_budget % 2, content_budget / 2)
-    } else {
-        (content_budget, content_budget)
-    };
-
     let mut out = String::from(SECTION_HEADER);
     if global.is_some() && project.is_some() {
         out.push('\n');
         out.push_str(PRECEDENCE_LINE);
     }
-    if let Some(global) = global {
+    let headings: usize =
+        [global, project].into_iter().flatten().map(|s| 6 + s.heading.len()).sum();
+    let available = limit.saturating_sub(out.len() + headings);
+    let (global_budget, project_budget) = match (global, project) {
+        (Some(g), Some(p)) => {
+            let g_min = available.div_ceil(2).min(g.content.len());
+            let p_budget = (available - g_min).min(p.content.len());
+            (available - p_budget, p_budget)
+        }
+        _ => (available, available),
+    };
+    let mut complete = false;
+    for (source, budget, is_project) in
+        [(global, global_budget, false), (project, project_budget, true)]
+    {
+        let Some(source) = source else { continue };
+        let fits = !source.shortened && source.content.len() <= budget;
+        let marker = if fits {
+            ""
+        } else if budget >= TRUNCATION_MARKER.len() {
+            TRUNCATION_MARKER
+        } else {
+            "[truncated]"
+        };
+        if budget < marker.len() || budget == 0 {
+            return (String::new(), false);
+        }
+        let end = source.content.floor_char_boundary(budget - marker.len());
         out.push_str("\n### ");
-        out.push_str(&global.heading);
+        out.push_str(&source.heading);
         out.push('\n');
-        out.push_str(&truncate_body(&global.content, global_budget));
+        out.push_str(&source.content[..end]);
+        out.push_str(marker);
+        complete |= is_project && fits;
     }
-    if let Some(project) = project {
-        out.push_str("\n### ");
-        out.push_str(&project.heading);
-        out.push('\n');
-        out.push_str(&truncate_body(&project.content, project_budget));
-    }
-
-    // Last-resort guard for pathological budgets where the framing alone
-    // exceeds `max_bytes`: keep the section character-boundary-safe and within
-    // budget (fail-soft, mirroring `truncate_chars`).
-    if out.chars().count() > max_bytes {
-        out = truncate_chars(&out, max_bytes);
-    }
-    out
-}
-
-/// Truncate a single source to its share of the budget (characters), reserving
-/// the marker up front and appending it when content is cut. The result is
-/// always `<= max_bytes` characters and mirrors the skills `format_section`
-/// marker reservation.
-fn truncate_body(content: &str, max_bytes: usize) -> String {
-    let marker_chars = TRUNCATION_MARKER.chars().count();
-    if max_bytes < marker_chars {
-        // The marker itself cannot fit; emit only the marker (truncated).
-        return truncate_chars(TRUNCATION_MARKER, max_bytes);
-    }
-    let budget = max_bytes - marker_chars;
-    let body = truncate_chars(content, budget);
-    if body == content {
-        return content.to_string();
-    }
-    let mut out = body;
-    out.push_str(TRUNCATION_MARKER);
-    out
-}
-
-/// First `max_chars` characters of `text` (character-boundary safe).
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    text.chars().take(max_chars).collect()
+    debug_assert!(out.len() <= limit);
+    (out, complete)
 }
 
 #[cfg(test)]
@@ -441,7 +422,7 @@ mod tests {
     }
 
     #[test]
-    fn per_file_truncation_appends_marker_within_budget() {
+    fn section_truncation_appends_marker_within_byte_budget() {
         let temp = tempfile::tempdir().expect("tempdir");
         let long = "A".repeat(2_000);
         write(temp.path(), "AGENTS.md", &long);
@@ -452,11 +433,7 @@ mod tests {
             section.contains("[truncated: AGENTS.md exceeds the project-context budget"),
             "marker missing: {section}"
         );
-        assert!(
-            section.chars().count() <= 512,
-            "section exceeds budget: {} chars",
-            section.chars().count()
-        );
+        assert!(section.len() <= 512, "section exceeds budget: {} bytes", section.len());
     }
 
     #[test]
@@ -474,6 +451,90 @@ mod tests {
         fs::create_dir(&file).expect("replace with directory");
         assert!(context.refresh().is_err(), "unreadable source must surface Err");
         assert_eq!(context.section(), before, "failed refresh keeps the previous section");
+    }
+
+    #[test]
+    fn project_context_preserves_exact_fits_without_reserving_a_marker() {
+        let temp = tempfile::tempdir().unwrap();
+        let rules = "π rules";
+        let path = temp.path().join("AGENTS.md");
+        let expected = format!("{SECTION_HEADER}\n### {}\n{rules}", path.display());
+        write(temp.path(), "AGENTS.md", rules);
+        let context = ProjectContext::new(temp.path().into(), None, expected.len(), Some(1));
+        context.refresh().unwrap();
+        assert_eq!(context.section(), expected);
+        assert_eq!(context.nudge_frequency(), Some(1));
+        let tiny = ProjectContext::new(temp.path().into(), None, 1, Some(1));
+        assert!(tiny.refresh().is_err());
+        assert_eq!(tiny.section(), "");
+        assert!(!tiny.project_present());
+        assert_eq!(tiny.nudge_frequency(), None);
+    }
+
+    #[test]
+    fn project_context_cuts_multibyte_files_at_byte_boundaries_and_disables_updates() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("AGENTS.md");
+        let global = temp.path().join("global.md");
+        write(temp.path(), "global.md", "User rules");
+        let mut bytes = "🦋".repeat(260).into_bytes();
+        // Malformed bytes beyond the read budget must never be processed.
+        bytes.extend_from_slice(&[0xff; 4096]);
+        fs::write(&file, bytes).unwrap();
+        for budget in 600..604 {
+            let context =
+                ProjectContext::new(temp.path().into(), Some(global.clone()), budget, Some(1));
+            context.refresh().unwrap();
+            let section = context.section();
+            assert!(section.len() <= budget, "{} > {budget}", section.len());
+            assert!(section.contains("User rules") && section.contains("🦋"));
+            assert!(section.ends_with(TRUNCATION_MARKER));
+            assert!(context.project_present());
+            assert_eq!(context.nudge_frequency(), None);
+        }
+    }
+
+    #[test]
+    fn project_context_refreshes_valid_sources_independently_and_retains_no_binary_data() {
+        let temp = tempfile::tempdir().unwrap();
+        let global = temp.path().join("global.md");
+        let project = temp.path().join("AGENTS.md");
+        fs::write(&global, "Global rules").unwrap();
+        fs::write(&project, b"\x00project binary").unwrap();
+        let context = ProjectContext::new(temp.path().into(), Some(global.clone()), 1024, Some(1));
+        assert!(context.refresh().is_err());
+        assert!(context.section().contains("Global rules"));
+        assert!(!context.section().contains("binary"));
+        assert!(!context.project_present());
+        fs::write(&project, "Project rules").unwrap();
+        context.refresh().unwrap();
+        assert_eq!(context.nudge_frequency(), Some(1));
+        fs::write(&global, "Revised global rules").unwrap();
+        fs::write(&project, [0xff]).unwrap();
+        assert!(context.refresh().is_err());
+        assert!(context.section().contains("Revised global rules"));
+        assert!(context.section().contains("Project rules"));
+        assert_eq!(context.nudge_frequency(), None);
+        fs::remove_file(&project).unwrap();
+        context.refresh().unwrap();
+        assert!(!context.section().contains("Project rules"));
+        assert!(!context.project_present());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_context_does_not_follow_project_or_global_links() {
+        let project = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let target = other.path().join("private");
+        fs::write(&target, "must not be copied").unwrap();
+        let global = other.path().join("global.md");
+        std::os::unix::fs::symlink(&target, &global).unwrap();
+        std::os::unix::fs::symlink(&target, project.path().join("AGENTS.md")).unwrap();
+        let context = ProjectContext::new(project.path().into(), Some(global), 4000, Some(1));
+        assert!(context.refresh().is_err());
+        assert!(context.section().is_empty());
+        assert_eq!(context.nudge_frequency(), None);
     }
 
     #[test]

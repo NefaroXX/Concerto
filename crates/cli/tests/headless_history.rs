@@ -236,6 +236,7 @@ max_attempts = 1
         let root = self.root.path();
         command
             .current_dir(&self.project)
+            .env("HOME", root)
             .env("XDG_CONFIG_HOME", root.join("config"))
             .env("XDG_DATA_HOME", root.join("data"))
             .env("XDG_CACHE_HOME", root.join("cache"))
@@ -453,6 +454,93 @@ async fn inspection_reads_and_plans_without_running_project_commands_or_resuming
     assert_eq!(saved.state_json, checkpoint.state_json);
     assert_eq!(saved.sequence_num, checkpoint.sequence_num);
     assert!(!saved.completed);
+}
+
+fn enable_project_instructions(fixture: &Fixture) {
+    let path = fixture.config_path();
+    let text = std::fs::read_to_string(&path).unwrap().replace(
+        "[project_context]\nenabled = false",
+        "[project_context]\nenabled = true\nmax_bytes = 720",
+    );
+    std::fs::write(path, text).unwrap();
+    std::fs::write(
+        fixture.root.path().join("config/concerto/AGENTS.md"),
+        "global-instruction-marker",
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn project_context_only_sends_a_bounded_prefix_of_user_enabled_instructions() {
+    let mut fixture = Fixture::new().await;
+    enable_project_instructions(&fixture);
+    let project = fixture.project.join("AGENTS.md");
+    let rules = format!("project-prefix-marker\n{}\nproject-tail-marker", "🦋".repeat(1000));
+    std::fs::write(&project, rules).unwrap();
+    let args = ["run", "--read-only", "--new", "--json", "--timeout", "20", "Explain."];
+    let report = fixture.json(&args, 0).await;
+    assert_eq!(report["status"], "done");
+    let request = fixture.first_request();
+    let sent = request["messages"].to_string();
+    assert_eq!(sent.matches("global-instruction-marker").count(), 1);
+    assert_eq!(sent.matches("project-prefix-marker").count(), 1);
+    assert!(!sent.contains("project-tail-marker"));
+    assert!(sent.contains("[truncated"));
+    let bytes = sent.matches('🦋').count() * '🦋'.len_utf8();
+    assert!(bytes > 0 && bytes < 600, "{bytes}");
+}
+
+#[tokio::test]
+async fn project_context_expands_home_without_reading_a_checkout_named_tilde() {
+    let mut fixture = Fixture::new().await;
+    enable_project_instructions(&fixture);
+    let path = fixture.config_path();
+    let text = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("[project_context]", "[project_context]\nglobal_path = \"~/rules/AGENTS.md\"");
+    std::fs::write(path, text).unwrap();
+    for (dir, text) in [
+        (fixture.root.path().join("rules"), "user-home-marker-87"),
+        (fixture.project.join("~/rules"), "unexpected-checkout-marker-94"),
+    ] {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("AGENTS.md"), text).unwrap();
+    }
+    let args = ["run", "--read-only", "--new", "--json", "--timeout", "20", "Explain."];
+    fixture.json(&args, 0).await;
+    let request = fixture.first_request();
+    let sent = request["messages"].to_string();
+    assert!(sent.contains("user-home-marker-87"));
+    assert!(!sent.contains("unexpected-checkout-marker-94"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn project_context_link_cannot_send_external_text_or_suppress_global_rules() {
+    let mut fixture = Fixture::new().await;
+    enable_project_instructions(&fixture);
+    let outside = fixture.root.path().join("outside");
+    std::fs::write(&outside, "private-file-marker-77").unwrap();
+    std::os::unix::fs::symlink(&outside, fixture.project.join("AGENTS.md")).unwrap();
+    let args = ["run", "--read-only", "--new", "--json", "--timeout", "20", "Explain."];
+    let failed = fixture.json(&args, 1).await;
+    assert_eq!(failed["status"], "error");
+    fixture.assert_no_requests();
+
+    // Work mode keeps the remaining valid source under ADR-70. A simple
+    // text fixture has no changes to verify, so this run cannot complete.
+    let args = ["run", "--new", "--json", "--timeout", "20", "Explain."];
+    let failed = fixture.json(&args, 1).await;
+    assert_eq!(failed["tool_call_count"], 0);
+    let mut seen = 0;
+    while let Ok(request) = fixture.requests.try_recv() {
+        let messages = request["messages"].to_string();
+        assert!(!messages.contains("private-file-marker-77"));
+        assert!(messages.contains("global-instruction-marker"));
+        seen += 1;
+    }
+    assert!(seen > 0);
+    assert_eq!(std::fs::read_to_string(outside).unwrap(), "private-file-marker-77");
 }
 
 #[tokio::test]
