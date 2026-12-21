@@ -82,6 +82,13 @@ regardless of which job is slow.
 | One mutation worker | `CARGO_MUTANTS_JOBS=1` in workflow `env` — cargo-mutants 27.1.0 reads `-j/--jobs` from that variable. The runner builds the tool command itself and does not pass `--jobs`, so the environment is the equivalent hook. |
 | Deterministic ordering | cargo-mutants 27.1.0 runs mutants in source order — `--no-shuffle` is its documented default — and the runner passes `--no-config`, so no config file can enable shuffling. |
 
+The pilot step reuses incremental builds inside the worker's disposable
+copy. Both Cargo profiles omit debug symbols. Debug assertions, test
+selection, failure reporting, the baseline and the budget stay unchanged.
+The incremental artifacts stay inside scratch and are never shared between
+jobs. Use `CARGO_INCREMENTAL=1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0`
+for comparable local measurements.
+
 **Runner caps** (enforced by the runner at `d004eb7`, asserted by the pilot
 job's preflight before anything runs):
 
@@ -127,7 +134,7 @@ into the run's step summary.
 | `artifact_paths` | Files the report directory contains (excluding the report itself). |
 
 `.gate-state/` (decision.env, meta.env, per-run state) is a hidden directory
-and `actions/upload-artifact@v4` skips hidden files by default, so it is not in
+and `actions/upload-artifact@v7` skips hidden files by default, so it is not in
 the artifact; everything needed for the verdict is in `gate-report.json`.
 
 **Rule: exhaustion is inconclusive, never success.** Budget exhaustion yields
