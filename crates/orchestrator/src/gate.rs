@@ -1315,6 +1315,18 @@ impl WriteGate {
         }
 
         let session_id = self.session_ulid(&req.session_id)?;
+        if req.tool == "filesystem" {
+            // Prepare the exact proposed bytes before asking for permission.
+            // The read has its own policy decision, and the prepared write
+            // still passes through this gate exactly once.
+            self.executor
+                .prepare_text_edit(&mut req.input, &self.session(session_id), cancel.clone())
+                .await
+                .map_err(|error| match error {
+                    ToolError::Cancelled => GateError::Cancelled,
+                    _ => GateError::InvalidRequest(error.to_string()),
+                })?;
+        }
         let action = PolicyAction {
             tool_name: &req.tool,
             input: &req.input,
@@ -1489,6 +1501,23 @@ impl WriteGate {
         // [`versioned_targets`]) are ignored.
         let mut staging_notes = Vec::new();
         for target in &versioned {
+            // An exact replacement has already been computed against an
+            // authorized read. Never merge it into different bytes after
+            // approval, even when a sibling made a disjoint change.
+            if req.tool == "filesystem" && req.input["operation"] == "write" {
+                if let Some(revision) = req.input["expected_content_hash"].as_str() {
+                    if pre_images.get(target).map(String::as_str) != Some(revision)
+                        || req.base_versions.get(target).is_some_and(|base| base != revision)
+                    {
+                        return Err(GateError::Conflict {
+                            event_id: req.call_id.clone(),
+                            reason: format!(
+                                "file changed before editing {target}. Read the file again."
+                            ),
+                        });
+                    }
+                }
+            }
             let Some(expected) = req.base_versions.get(target).cloned() else {
                 continue;
             };
@@ -3381,6 +3410,56 @@ mod tests {
             root,
             1,
         ))
+    }
+
+    fn exact_edit_request(id: &str) -> GateRequest {
+        let mut request = real_fs_write(id, "f.txt", "");
+        request.input = json!({
+            "operation":"write", "path":"f.txt", "old_string":"blue", "new_string":"bluebird"
+        });
+        request
+    }
+
+    #[tokio::test]
+    async fn exact_edit_replay_never_expands_or_executes_the_same_request_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, pool) = test_pool(8).await;
+        let gate = real_fs_gate(pool.clone(), dir.path().to_path_buf());
+        let file = dir.path().join("f.txt");
+        std::fs::write(&file, "blue\n").unwrap();
+        let mut request = exact_edit_request("single-replacement");
+        stamp_base_versions(&gate, &mut request, &CancellationToken::new()).await;
+        let first = gate.submit(request.clone(), CancellationToken::new()).await.unwrap();
+        assert!(!first.replayed);
+        assert_eq!(std::fs::read(&file).unwrap(), b"bluebird\n");
+        let second = gate.submit(request.clone(), CancellationToken::new()).await.unwrap();
+        assert!(second.replayed);
+        assert_eq!(first.gate_seq, second.gate_seq);
+        assert_eq!(std::fs::read(&file).unwrap(), b"bluebird\n");
+        std::fs::remove_file(&file).unwrap();
+        let restarted = real_fs_gate(pool.clone(), dir.path().to_path_buf());
+        assert!(restarted.submit(request, CancellationToken::new()).await.unwrap().replayed);
+        assert!(!file.exists());
+        assert_eq!(whiteboard_row_count(&pool).await, 1);
+    }
+
+    #[tokio::test]
+    async fn exact_edit_refuses_a_stale_read_even_when_changed_lines_are_disjoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, pool) = test_pool(8).await;
+        let gate = real_fs_gate(pool.clone(), dir.path().to_path_buf());
+        let file = dir.path().join("f.txt");
+        std::fs::write(&file, "blue\nline two\nline three\n").unwrap();
+        let read = filesystem_request("read-before-edit", "read", "f.txt");
+        gate.submit(read, CancellationToken::new()).await.unwrap();
+        let changed = "blue\nline two\nexternal\n";
+        std::fs::write(&file, changed).unwrap();
+        let mut request = exact_edit_request("stale-replacement");
+        stamp_base_versions(&gate, &mut request, &CancellationToken::new()).await;
+        let result = gate.submit(request, CancellationToken::new()).await;
+        assert!(matches!(result, Err(GateError::Conflict { .. })), "{result:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), changed);
+        assert_eq!(whiteboard_row_count(&pool).await, 0);
     }
 
     #[tokio::test]

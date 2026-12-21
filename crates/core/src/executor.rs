@@ -1,3 +1,6 @@
+mod text_edit;
+pub use text_edit::MAX_EDIT_BYTES;
+
 use crate::checkpoint::{
     versioned_fs_targets, CheckpointStore, MutationCaptureSink, OwnershipOracle, PreImageBytes,
     RestoreError, RestoreOutcome, StashRestorer,
@@ -160,6 +163,21 @@ fn resolve_wire_builtin(
     let mut input = input.clone();
     if name != "bash" {
         if let serde_json::Value::Object(map) = &mut input {
+            // Translate only OpenCode's builtin fields. Ambiguous spellings
+            // must never cause policy and the executed edit to disagree.
+            let fields: &[(&str, &str)] = if name == "edit" {
+                &[("filePath", "path"), ("oldString", "old_string"), ("newString", "new_string")]
+            } else {
+                &[("filePath", "path")]
+            };
+            for &(wire, canonical) in fields {
+                if let Some(value) = map.remove(wire) {
+                    if map.contains_key(canonical) {
+                        return None;
+                    }
+                    map.insert(canonical.to_owned(), value);
+                }
+            }
             // `read`/`edit` carry no operation on the wire; the filesystem tool
             // requires one. Supply the preset only when the model omitted it.
             map.entry("operation".to_string()).or_insert_with(|| {
@@ -1129,6 +1147,10 @@ impl ToolExecutor {
             message: format!("tool not found: {tool_name}"),
         })?;
 
+        let mut input = input;
+        if tool_name == "filesystem" && matches!(evaluation, Evaluation::Policy { .. }) {
+            self.prepare_text_edit(&mut input, session, cancel.clone()).await?;
+        }
         self.execute_resolved(tool_name, tool, input, session, cancel, evaluation).await
     }
 

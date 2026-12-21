@@ -33,8 +33,9 @@ regex = { workspace = true }
 # time budget for the shell threat-gap-#6 watchdog (see `cpu_accounting`).
 nix = { version = "0.31", default-features = false, features = ["signal", "feature", "user"] }
 
-[dev-dependencies]
 tempfile = "3"
+
+[dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }
 
 [[bench]]

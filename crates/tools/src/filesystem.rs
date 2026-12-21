@@ -1,6 +1,8 @@
 //! Filesystem tool — exposes `VirtualFs` operations through the `Tool` trait,
 //! policy-gated via the executor choke-point.
 
+mod exact;
+
 use crate::virtual_fs::{reject_reserved_device_name, VirtualFs, VirtualFsEntry};
 use async_trait::async_trait;
 use camino::Utf8Path;
@@ -29,10 +31,20 @@ pub struct FilesystemInput {
     pub operation: String,
     /// Path relative to project root. Use "." to list the workspace root.
     pub path: String,
-    /// UTF-8 content to write verbatim (required for the "write" operation only).
+    /// Complete UTF-8 file content for a write. Omit for an exact replacement.
     #[serde(default)]
-    #[schemars(description = "UTF-8 content to write verbatim (required for write operation).")]
     pub content: Option<String>,
+    /// For a write, replace one unique, nonempty literal string. Supply
+    /// new_string and omit content and content_b64. Read again on conflict.
+    #[serde(default)]
+    pub old_string: Option<String>,
+    /// Exact replacement for old_string. An empty string removes that text.
+    #[serde(default)]
+    pub new_string: Option<String>,
+    /// Optional content_hash from the last read. A text write fails if it
+    /// would replace different bytes. Exact replacements pin this automatically.
+    #[serde(default)]
+    pub expected_content_hash: Option<String>,
     /// Standard-base64-encoded bytes to write (alternative to `content` for
     /// the "write" operation only).
     ///
@@ -171,7 +183,10 @@ fn infer_operation(raw: &serde_json::Map<String, serde_json::Value>) -> Option<S
     if let Some(alias) = non_empty_string_alias(raw, &OPERATION_ALIASES) {
         return Some(alias);
     }
-    if raw.get("content").is_some_and(serde_json::Value::is_string) {
+    if raw.get("content").is_some_and(serde_json::Value::is_string)
+        || (raw.get("old_string").is_some_and(serde_json::Value::is_string)
+            && raw.get("new_string").is_some_and(serde_json::Value::is_string))
+    {
         return Some("write".to_string());
     }
     match raw.get("path").and_then(serde_json::Value::as_str) {
@@ -377,7 +392,7 @@ impl concerto_core::traits::tool::Tool for FilesystemTool {
         if self.read_only {
             return "Read a project file, list a directory, or check whether a path exists.";
         }
-        "Read, write, delete, list, and check files within the project workspace. Use list, not read, for directories."
+        "Read, write, delete, list, and check project files. For a precise edit use write with old_string and new_string instead of whole-file content. Use list for directories."
     }
 
     fn input_schema(&self) -> serde_json::Value {
@@ -406,7 +421,10 @@ impl concerto_core::traits::tool::Tool for FilesystemTool {
                 "properties": {
                     "operation": { "type": "string", "enum": ["read", "write", "delete", "exists", "list", "move", "copy"] },
                     "path": { "type": "string", "description": "Path relative to project root." },
-                    "content": { "type": ["string", "null"], "description": "Content to write (required for write operation)." }
+                    "content": { "type": ["string", "null"], "description": "Whole file content." },
+                    "old_string": { "type": ["string", "null"], "description": "Unique literal to replace." },
+                    "new_string": { "type": ["string", "null"], "description": "Replacement text." },
+                    "expected_content_hash": { "type": ["string", "null"], "description": "Expected revision of a text file." }
                 },
                 "required": ["operation", "path"]
             })
@@ -459,6 +477,21 @@ impl concerto_core::traits::tool::Tool for FilesystemTool {
         let operation = &fs_input.operation;
         if self.read_only && !matches!(operation.as_str(), "read" | "list" | "exists") {
             return Err(ToolError::PolicyDenied { rule: "read-only filesystem".into() });
+        }
+        // An unresolved edit must never fall through to a full overwrite.
+        if fs_input.old_string.is_some() || fs_input.new_string.is_some() {
+            return Err(ToolError::ExecutionFailed {
+                message: "exact edits must be prepared by the policy-governed executor".into(),
+            });
+        }
+        if fs_input.expected_content_hash.is_some()
+            && (operation != "write"
+                || fs_input.content_b64.is_some()
+                || fs_input.content.is_none())
+        {
+            return Err(ToolError::ExecutionFailed {
+                message: "expected_content_hash requires a text write".into(),
+            });
         }
         let path_str = &fs_input.path;
         check_cancel(&cancel)?;
@@ -575,6 +608,9 @@ impl concerto_core::traits::tool::Tool for FilesystemTool {
                 // File contents are opaque data. Even punctuation that looks
                 // like a mistaken delimiter may be intentional inside a string.
                 let content_len = content.len();
+                if let Some(expected) = fs_input.expected_content_hash.as_deref() {
+                    return exact::write(&path, path_str, &mut vfs, expected, content, &cancel);
+                }
 
                 // Capture the original contents before materializing the write.
                 // Otherwise an existing file is misclassified as Created and

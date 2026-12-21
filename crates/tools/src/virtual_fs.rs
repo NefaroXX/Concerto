@@ -263,7 +263,6 @@ impl VirtualFs {
     /// Read staged or disk content with an allocation bound before cloning or reading.
     /// Clean originals use current disk bytes and the same bound as uncached files.
     pub fn read_bounded(&self, path: &Utf8Path, max_bytes: usize) -> Result<String, ToolError> {
-        use std::io::Read;
         reject_reserved_device_name(path)?;
         let fail = || ToolError::ExecutionFailed {
             message: format!("read exceeds {max_bytes} byte limit"),
@@ -294,14 +293,32 @@ impl VirtualFs {
             }
             return Ok(content.clone());
         }
+        Self::read_disk_text_bounded(path, max_bytes)
+    }
+
+    /// Read a regular file independently of any staged overlay. Always bound
+    /// the actual read, including files that grow after the metadata check.
+    pub(crate) fn read_disk_text_bounded(
+        path: &Utf8Path,
+        max_bytes: usize,
+    ) -> Result<String, ToolError> {
+        use std::io::Read;
+        reject_reserved_device_name(path)?;
+        if !std::fs::metadata(path)?.is_file() {
+            return Err(ToolError::ExecutionFailed {
+                message: "bounded reads require a regular file".into(),
+            });
+        }
         let file = std::fs::File::open(path)?;
         let mut bytes = Vec::new();
         file.take((max_bytes as u64).saturating_add(1)).read_to_end(&mut bytes)?;
         if bytes.len() > max_bytes {
-            return Err(fail());
+            return Err(ToolError::ExecutionFailed {
+                message: format!("read exceeds {max_bytes} byte limit"),
+            });
         }
         String::from_utf8(bytes).map_err(|_| ToolError::ExecutionFailed {
-            message: "plugin read requires UTF-8 text".into(),
+            message: "bounded read requires UTF-8 text".into(),
         })
     }
 
