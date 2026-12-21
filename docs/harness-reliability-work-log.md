@@ -4276,3 +4276,40 @@ user workflows in the [harness review](harness-review.md).
   zero failures and 17 ignored. All 65 benchmark smoke cases and 13
   Python tests passed. Both audit views and the desktop palette check
   passed with compiler warnings denied throughout.
+
+## 2026-12-21 — H60, desktop profile scope and settings saves
+
+Brought this forward while checking H57–H58. A user profile could receive
+project provider settings from the desktop form despite the shared
+configuration writer correctly rejecting a project-sourced profile.
+
+- Applied the three initial regression tests alone to `c204d1f`. All
+  three failed. The form prepared to save the project endpoint under
+  the user's provider ID. An effective project override hid a new global
+  provider on reload. Discard left a $4 spending limit blank, which
+  would have removed the cap on a later save. See `h60-before.log`.
+- Kept editable settings on the global profile through reload, navigation
+  and discard. Chat uses the effective project. Retire obsolete discovery
+  request IDs, check the endpoint and credential reference before sharing
+  results and avoid refreshing the wrong endpoint from the global form.
+- Restore the full saved form on discard. Preserve the applied theme,
+  in-flight work and service handles. On save, validate numeric inputs
+  before conversion. Serialize edits before clearing the ownership flags.
+  Keep the approval timeout, report a failed write in the footer and
+  retain correctable drafts. Apply shared runtime validation to profile
+  saves and reject non-positive or non-finite spending limits.
+- The three original cases passed after the fix, along with new coverage
+  of failed writes and retries, bad input, hidden overrides, retained
+  relationship edits, discovery responses and configuration round trips.
+  All 342 focused tests passed in `h60-focused.log`.
+
+### H60 verification
+
+- `18e4706` passed all 18 local stages in `h60-ci`, including both
+  standalone frontend builds, the launcher and cache smoke checks and
+  four WASM targets. Rechecked 885 inputs. Rust reported 6,361 passed,
+  zero failed and 17 ignored. The benchmark smoke suite passed all 65
+  cases, and all 13 Python tests passed.
+- Both supply-chain checks and complete audit validation passed. Compared
+  all 68 duplicate-version warnings with H58. No differences or added
+  exceptions. Compiler warnings remained fatal.

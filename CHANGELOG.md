@@ -212,6 +212,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keep project provider rows out of global desktop saves. Restore budgets,
+  policy and extension toggles on discard. Keep the draft and show an error
+  if validation or publication fails. Spending caps must be positive and
+  finite. Omit the cap to leave spending unlimited.
 - Reject missing or incompatible provider selections before inference.
   Single-agent and coordinator runs use the same model selection, including
   alternate models with different tool capabilities.
