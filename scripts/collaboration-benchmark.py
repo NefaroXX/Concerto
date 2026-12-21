@@ -24,7 +24,8 @@ TARGET = SOURCE.replace("{ n }", "{ n + 1 }")
 
 
 class Script:
-    def __init__(self, repair, scheduled):
+    def __init__(self, repair, scheduled, reject_review):
+        self.reject_review = reject_review
         self.scheduled = scheduled
         self.requests = []
         self.steps = [
@@ -103,7 +104,11 @@ class Script:
                 )
                 action = (
                     "submit_review_report",
-                    {"verdict": "Pass", "issues": [], "suggestions": []},
+                    {
+                        "verdict": "Fail" if self.reject_review else "Pass",
+                        "issues": [],
+                        "suggestions": [],
+                    },
                 )
         elif self.steps:
             action = self.steps.pop(0)
@@ -210,16 +215,20 @@ supervisor_enabled = {str(mode == "supervised").lower()}
     return project
 
 
-def run(binary, mode, repair):
+def run(binary, mode, repair, *, fault=None):
     scratch = ROOT / "target/collaboration"
     scratch.mkdir(parents=True, exist_ok=True)
     with (
         tempfile.TemporaryDirectory(dir=scratch) as directory,
         ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server,
     ):
-        server.script = Script(repair, mode == "scheduled")
+        server.script = Script(repair, mode == "scheduled", fault == "review")
         root = Path(directory)
         project = workspace(root, server.server_port, mode)
+        if fault == "tests":
+            (project / "tests/failing.rs").write_text(
+                '#[test] fn failing_control() { panic!("deliberate failure"); }\n'
+            )
         env = {
             "HOME": str(root),
             "XDG_CONFIG_HOME": str(root / "config"),
@@ -306,6 +315,10 @@ def run(binary, mode, repair):
             verified &= trace.count(["reviewer", "submit_review_report"]) == 1
         verified &= server.script.rejected == repair
         verified &= server.script.child == (mode == "supervised")
+        if fault:
+            return check_blocker(
+                mode, fault, data, server.script, checks, exact, oracle.returncode
+            )
         return {
             "mode": mode,
             "child": server.script.child,
@@ -325,6 +338,43 @@ def run(binary, mode, repair):
             "estimated_usd": data["cost_usd"],
             "diagnostic": None if verified else data["final_message"][:2300],
         }
+
+
+def check_blocker(mode, fault, data, script, checks, exact, oracle_exit):
+    """A good edit must stay resumable when a separate check rejects it."""
+    reason = data["final_message"]
+    blocked = (
+        data["status"] == "blocked"
+        and exact
+        and script.child == (mode == "supervised")
+        and data["recording"]["status"] == "complete"
+        and data["tokens_in"] == len(script.requests) * 10
+        and data["tokens_out"] == len(script.requests) * 3
+    )
+    if fault == "review":
+        blocked &= (
+            oracle_exit == 0
+            and script.reviewed
+            and "Independent check by reviewer did not pass" in reason
+            and ("concerto-eval-harness", "passed") in checks
+        )
+    elif mode == "supervised":
+        # The writer stops before independent review. Its failure must reach
+        # the parent without promoting a child result to trusted evidence.
+        blocked &= (
+            oracle_exit == 101
+            and "runtime verification checks remain failed or incomplete" in reason
+            and ("concerto-eval-harness", "passed") not in checks
+        )
+    else:
+        blocked &= oracle_exit == 101 and ("concerto-eval-harness", "failed") in checks
+    return {
+        "mode": mode,
+        "fault": fault,
+        "status": data["status"],
+        "blocked_as_expected": blocked,
+        "diagnostic": None if blocked else reason[:2300],
+    }
 
 
 def main():
@@ -347,8 +397,19 @@ def main():
         for repair in (False, True)
         for mode in ("solo", "team", "scheduled", "supervised")
     ]
-    print(json.dumps({"scripted_provider": True, "results": results}, indent=2))
-    return int(not all(item["verified"] for item in results))
+    controls = [
+        run(binary, mode, False, fault=fault)
+        for fault in ("review", "tests")
+        for mode in ("team", "scheduled", "supervised")
+    ]
+    print(
+        json.dumps(
+            {"scripted_provider": True, "results": results, "controls": controls},
+            indent=2,
+        )
+    )
+    success = all(item["verified"] for item in results)
+    return int(not success or not all(item["blocked_as_expected"] for item in controls))
 
 
 if __name__ == "__main__":

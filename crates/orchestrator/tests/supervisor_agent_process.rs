@@ -320,6 +320,7 @@ async fn real_agent_process_gated_write_completes_end_to_end() {
     let report: AssignmentResult = serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
     assert_eq!(report.task_id, assigned.id);
     assert!(report.completed, "{}", report.summary);
+    assert!(!report.verification_failed);
     assert!(report.files.iter().any(|file| file.ends_with("hello.txt")));
     assert!(report.tool_calls >= 1);
 

@@ -4750,3 +4750,22 @@ test covering negative, zero and positive inputs. Ruff checks passed.
 The fixture exercises real workers, tool calls and tests with scripted
 provider responses. The request counts describe this one task. Live model
 quality, latency and spend need separate measurement.
+
+### H77 supervised verification failures
+
+The first full workspace pass completed with 6,457 passed and 17 ignored.
+Six additional offline controls confirmed that all three team paths held
+completion on rejected review and on failing tests. They also exposed an
+inaccurate diagnosis. The supervisor described a failed child test as an
+interruption.
+
+The child now reports a verification failure flag derived from structured
+runtime results. The parent records a verification failure in the specialist
+continuation. The flag grants no positive verification credit. Earlier
+results without the flag keep the conservative partial behavior.
+The Linux CI comparison now requires all eight successful repairs and all
+six correctly blocked controls, including the supervised failure reason.
+
+After the correction, all 14 offline cases, 2,019 active orchestrator
+library tests, five worker-process integration tests and workspace Clippy
+passed locally. One orchestrator library test was ignored.

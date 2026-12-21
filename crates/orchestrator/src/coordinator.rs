@@ -14675,8 +14675,8 @@ impl CoordinatorAgent {
                 }
                 let reason = crate::agents::execution_state::display_reason(reason);
                 ledger.notes.push(format!(
-                    "Specialist {agent_id} requested revision: {reason}. The Coordinator \
-                     decides whether to re-dispatch a correction."
+                    "Specialist {agent_id} requested revision: {}.",
+                    reason.trim_end_matches('.')
                 ));
             }
             // Failed / Blocked / any other settled outcome: the node records

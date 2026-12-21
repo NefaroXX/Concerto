@@ -280,22 +280,15 @@ async fn run() -> i32 {
 
     match outcome {
         Ok(output) => {
-            let completed =
-                output.completion_status == concerto_core::types::AgentCompletionStatus::Completed;
+            let metrics = provider_metrics_payload(&output.provider_metrics, &agent_id);
+            let result = supervised_history::AssignmentResult::from(output);
+            let completed = result.completed;
             if let Some(path) = std::env::var_os(supervised_history::RESULT_ENV) {
-                let result = supervised_history::AssignmentResult {
-                    task_id: task.id,
-                    completed,
-                    summary: output.final_message,
-                    files: output.files_modified,
-                    tool_calls: output.tool_call_count,
-                };
                 let Ok(bytes) = serde_json::to_vec(&result) else { return 1 };
                 if tokio::fs::write(path, bytes).await.is_err() {
                     return 1;
                 }
             }
-            let metrics = provider_metrics_payload(&output.provider_metrics, &agent_id);
             let mut event = terminal_event(
                 &agent_id,
                 &task,

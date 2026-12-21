@@ -107,7 +107,9 @@ impl Assignment<'_> {
         }
         let result = outcome?;
         let mut progress = ExecutionState::default();
-        if result.completed {
+        if result.verification_failed {
+            progress.verification_failed();
+        } else if result.completed {
             progress.final_answer();
         } else {
             progress.interrupted();

@@ -49,3 +49,9 @@ native verification, recording integrity and token accounting. A separate
 offline Cargo invocation checks the result. In team runs it also verifies
 message delivery, reviewer access to the changed source and the dispatch
 path. Failure of any case makes the command exit unsuccessfully.
+
+Six additional controls exercise each team path with a rejected review and
+a failing project test. A correct edit must remain on disk with a blocked
+status in both cases. The supervised writer can fail its own checks before
+independent review. The parent must preserve that diagnosis without treating
+the child's report as independent evidence.
