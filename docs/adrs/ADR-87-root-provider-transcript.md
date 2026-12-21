@@ -93,6 +93,39 @@ coverage drives a real two-call batch where the first write succeeds and the
 second call pauses, then asserts the file, the recorded batch/result, and the
 repaired second outcome.
 
+## 2026-12-21 amendment — terminal failures and conversation forks
+
+A provider can report usage for a turn that ended at an output limit,
+refusal, pause or invalid tool batch. Settle the reported usage once against
+the invocation and session even though the turn contributes no executable
+calls or completed assistant row. Preserve the typed failure on the run.
+Only a complete response can release its pending calls. A failed verdict
+cannot be reversed by a later successful stop marker. No automatic retry
+follows an explicit incomplete verdict.
+
+A user may branch the root transcript by copying an inclusive message
+prefix. Migration 045 stores the source session ID and prefix length.
+The store resolves the source in the current project and copies the prefix
+under one write transaction. Positions count all roles in sequence order,
+including gaps in stored sequence numbers. Each copy gets a new row ID,
+retaining the original provider fields and per-message usage. Copied usage
+describes the source turn and incurs no new charge. The new session starts
+with independent billing totals. Removing the parent leaves its descendants
+and their historical origin intact.
+
+Branching never switches the active session, copies an applicable approval,
+restores a workspace snapshot or continues a previous orchestrator. A
+prefix ending between a call and its result follows the interrupted
+exchange rules above. The resumed request may describe an unknown outcome.
+It must not import a result from beyond the selected prefix or authorize
+a write based on a source-session read. The real CLI regressions cover
+both a killed process and an externally changed file.
+
+Headless JSON exposes a compact snapshot of observed checks. A missing
+snapshot is unknown. A present empty list contains no verification evidence.
+Keep raw test output out of the snapshot, retain typed outcomes, and never
+infer a typed pass from an old display flag or a process exit code alone.
+
 ## Verification and limits
 
 Regression coverage exercises real disk-store reopen, context assembly and a

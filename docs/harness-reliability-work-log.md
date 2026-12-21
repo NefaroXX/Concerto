@@ -4613,3 +4613,31 @@ configuration writer correctly rejecting a project-sourced profile.
   settings commands. Inference used isolated loopback endpoints. These
   results cover orchestration, side effects and recovery, without measuring
   hosted model quality, latency or real billing.
+
+### H70 integration and verification
+
+- The first full integration run exposed a changed ledger order. The
+  Python file check followed the project result and consumers expected
+  the file check first. Restore the order while keeping an early snapshot
+  during the sweep. The original regression passes.
+- Added a real offline Rust package to the loopback workflow. Search,
+  read and exact edit produced code that compiled and failed an
+  integration test. The process returned blocked. Resume read the latest
+  bytes, kept an outside edit and passed the same test. A separate
+  direct Cargo invocation confirmed the result in the manual probe.
+- On Linux with Rust 1.96.0, compared 894 repository inputs with the
+  isolated build. All 18 stages passed. The final workspace rerun
+  including the Rust fixture passed 6,448 tests with zero failed and
+  17 ignored. This includes 44 headless process tests. Formatting,
+  warnings-denied Clippy, all frontend builds, launcher checks, the
+  cache smoke test, four WASM plugins, 65 benchmark smoke cases, the
+  desktop palette check and 13 Python tests passed. Both supply-chain
+  gates passed with the same 68 duplicate-version warnings as #391.
+- Four ignored tests passed separately. Ran the large cyclic fan-out,
+  both real BGE-small embedding tests and the released coverage check.
+  Verified the release archive digests for cargo-llvm-cov 0.9.1 and
+  cargo-tarpaulin 0.37.5 before running the latter fixture.
+- All 16 checks on #391 passed. Its mutation pilot caught 134 changes,
+  with 91 unviable, no misses and no timeouts. Merged into dev at
+  `11c3ec1`. The native write-version checks passed on Linux, macOS
+  and Windows. This platform result applies to #391.
