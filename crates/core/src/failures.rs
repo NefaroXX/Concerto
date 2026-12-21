@@ -190,6 +190,11 @@ impl From<OrchestratorError> for ClassifiedFailure {
                 code = "INVALID_TASK_GRAPH".to_string();
                 user_message = format!("The task graph is invalid: {reason}");
             }
+            OrchestratorError::SpendLimit { reason } => {
+                audience = FailureAudience::User;
+                code = "BUDGET_EXHAUSTED".to_string();
+                user_message = format!("Session spend cap reached. {reason}");
+            }
             OrchestratorError::NoBudgetForDelegation => {
                 audience = FailureAudience::User;
                 code = "BUDGET_EXHAUSTED".to_string();

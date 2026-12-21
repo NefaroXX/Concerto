@@ -113,6 +113,7 @@ pub(crate) async fn run_inspection(
         model,
         advertised,
         executor,
+        spend,
         Arc::new(NullMemoryStore),
         Some(store),
         session.id,

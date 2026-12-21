@@ -13,6 +13,7 @@ use concerto_core::error::{ProviderError, ToolError};
 use concerto_core::event::{Event, EventBus, EventKind, ThinkingKind};
 use concerto_core::ids::Ulid;
 use concerto_core::memory::{ChunkType, MemoryEntry, MemoryId, MemoryNamespace, MemoryQuery};
+use concerto_core::policy::SpendTracker;
 use concerto_core::traits::approval::{ApprovalDecision, ApprovalSink};
 use concerto_core::traits::memory::MemoryStore;
 use concerto_core::traits::provider::LlmProvider;
@@ -143,10 +144,12 @@ pub struct AgentLoop {
     /// model the optimistic default would run natively, so advertised absence
     /// is believed; `None` falls through to the optimistic default.
     advertised_tool_support: Option<bool>,
+    provider_attempted: bool,
     usage_tokens_in: u64,
     usage_tokens_out: u64,
     usage_cost_usd: f64,
     usage_latency_ms: u64,
+    spend_tracker: Option<Arc<SpendTracker>>,
 
     /// A tool call whose approval request timed out. Set by
     /// `execute_single_tool_call`; `run_once` turns it into
@@ -421,10 +424,12 @@ impl AgentLoop {
             tool_facts: None,
             usage_model: String::new(),
             advertised_tool_support: None,
+            provider_attempted: false,
             usage_tokens_in: 0,
             usage_tokens_out: 0,
             usage_cost_usd: 0.0,
             usage_latency_ms: 0,
+            spend_tracker: None,
             pending_approval: None,
             degraded: AtomicBool::new(false),
             strict_verification_gate: false,
@@ -436,6 +441,13 @@ impl AgentLoop {
             run_write_evidence: Vec::new(),
             verify_service: None,
         }
+    }
+
+    /// Direct model calls share the live session balance with tool policy.
+    /// Supervised work has its own reservation boundary in the parent.
+    pub(crate) fn with_spend_tracker(mut self, tracker: Arc<SpendTracker>) -> Self {
+        self.spend_tracker = Some(tracker);
+        self
     }
 
     /// Supply the exact selected model id used for usage attribution.
@@ -469,6 +481,10 @@ impl AgentLoop {
     /// callable after a failed run (fields survive the error) so callers can
     /// persist what was consumed before failure.
     pub(crate) fn provider_metrics(&self) -> Vec<ProviderMetrics> {
+        // Local admission failures have no provider activity to attribute.
+        if !self.provider_attempted {
+            return Vec::new();
+        }
         vec![ProviderMetrics {
             agent_id: None,
             provider: self.provider.provider_name().to_string(),
@@ -624,6 +640,7 @@ impl AgentLoop {
         self.deterministic_failures.clear();
         self.pending_approval = None;
         // Usage spans continuation rounds, but never separate calls to run().
+        self.provider_attempted = false;
         self.usage_tokens_in = 0;
         self.usage_tokens_out = 0;
         self.usage_cost_usd = 0.0;
@@ -1071,23 +1088,60 @@ impl AgentLoop {
                 }
             }
 
-            // Publish lifecycle event before provider call
-            let _ = self.bus.publish_for_session(
-                task.session_id,
-                correlation_id,
-                EventKind::AgentThought {
-                    agent_id: "single-agent".to_string(),
-                    content: format!("Iteration {}: provider request started", iteration),
-                    kind: ThinkingKind::LowLevel,
-                },
-            );
-
-            // Phase 4: Call provider with retry
-            let CompletedTurn { text, reasoning, tool_calls, usage, gemini_replay } = match self
-                .call_provider_with_retry(&request, task.session_id, task.id, &cancel)
-                .await
+            // Phase 4: native responses and ADR-66 text repair requests use
+            // one admission and termination path. A denied repair must also
+            // return the usage of its completed predecessor.
+            let response = self
+                .call_provider_with_retry(
+                    &mut request,
+                    task.session_id,
+                    task.id,
+                    correlation_id,
+                    iteration,
+                    &cancel,
+                )
+                .await;
+            let resolved = match (response, tool_driver.as_mut()) {
+                (Ok(CompletedTurn { text, reasoning, usage, gemini_replay, .. }), Some(driver)) => {
+                    self.driver_resolve_turn(
+                        driver,
+                        &task,
+                        iteration,
+                        &files_modified,
+                        &tool_events,
+                        &verification,
+                        &retrieved_memory_block,
+                        text,
+                        reasoning,
+                        usage,
+                        gemini_replay,
+                        &mut messages,
+                        correlation_id,
+                        &cancel,
+                    )
+                    .await
+                }
+                (response, _) => response,
+            };
+            let CompletedTurn { text, reasoning, tool_calls, usage, gemini_replay } = match resolved
             {
                 Ok(result) => result,
+                Err(OrchestratorError::SpendLimit { reason }) => {
+                    self.state = AgentState::Failed;
+                    let partial = self.build_agent_output(
+                        &task,
+                        &final_message,
+                        &files_modified,
+                        tool_call_count,
+                        &None,
+                        &tool_events,
+                        &verification,
+                    );
+                    return Ok(AgentRunExit::Blocked {
+                        reason: format!("session spend cap. {reason}"),
+                        partial,
+                    });
+                }
                 Err(OrchestratorError::Cancelled) => {
                     self.state = AgentState::Cancelled;
                     return Err(OrchestratorError::Cancelled);
@@ -1147,34 +1201,6 @@ impl AgentLoop {
                     return Err(e);
                 }
             };
-
-            // ADR-66 §4: resolve the turn through the text-fallback driver —
-            // structured tool-call blocks parsed from the text, bounded
-            // repair on malformed blocks, loud failure on bound exhaustion.
-            // Native turns (driver inactive) pass through untouched.
-            let CompletedTurn { text, reasoning, tool_calls, usage, gemini_replay } =
-                match tool_driver.as_mut() {
-                    Some(driver) => {
-                        self.driver_resolve_turn(
-                            driver,
-                            &task,
-                            iteration,
-                            &files_modified,
-                            &tool_events,
-                            &verification,
-                            &retrieved_memory_block,
-                            text,
-                            reasoning,
-                            usage,
-                            gemini_replay,
-                            &mut messages,
-                            correlation_id,
-                            &cancel,
-                        )
-                        .await?
-                    }
-                    None => CompletedTurn { text, reasoning, tool_calls, usage, gemini_replay },
-                };
 
             // Publish lifecycle event after provider call succeeds
             let _ = self.bus.publish_for_session(
@@ -1730,7 +1756,14 @@ impl AgentLoop {
                         gemini_replay: repaired_replay,
                         ..
                     } = self
-                        .call_provider_with_retry(&request, task.session_id, task.id, cancel)
+                        .call_provider_with_retry(
+                            &mut request,
+                            task.session_id,
+                            task.id,
+                            correlation_id,
+                            iteration,
+                            cancel,
+                        )
                         .await?;
                     usage = repaired_usage;
                     text = repaired_text;
@@ -1751,11 +1784,29 @@ impl AgentLoop {
     /// execute after a complete response has been collected.
     async fn call_provider_with_retry(
         &mut self,
-        request: &CompletionRequest,
+        request: &mut CompletionRequest,
         session_id: Ulid,
         task_id: TaskId,
+        correlation_id: Ulid,
+        iteration: u32,
         cancel: &CancellationToken,
     ) -> Result<CompletedTurn, OrchestratorError> {
+        if cancel.is_cancelled() {
+            return Err(OrchestratorError::Cancelled);
+        }
+        if let Some(tracker) = &self.spend_tracker {
+            crate::provider_budget::limit_request(tracker, self.provider.as_ref(), request)?;
+        }
+        self.provider_attempted = true;
+        let _ = self.bus.publish_for_session(
+            session_id,
+            correlation_id,
+            EventKind::AgentThought {
+                agent_id: "single-agent".to_string(),
+                content: format!("Iteration {iteration}: provider request started"),
+                kind: ThinkingKind::LowLevel,
+            },
+        );
         let started = std::time::Instant::now();
         match crate::prompts::complete_provider_request(
             &self.provider,
@@ -1769,7 +1820,7 @@ impl AgentLoop {
         .await
         {
             Ok(turn) => {
-                self.record_completed_usage(request, &turn, started.elapsed());
+                self.record_completed_usage(request, &turn, started.elapsed(), session_id, task_id);
                 Ok(turn)
             }
             Err(OrchestratorError::Provider(ProviderError::CapabilityRefused {
@@ -1808,17 +1859,15 @@ impl AgentLoop {
         request: &CompletionRequest,
         turn: &CompletedTurn,
         latency: std::time::Duration,
+        session_id: Ulid,
+        task_id: TaskId,
     ) {
-        let estimated_input = request
-            .messages
-            .iter()
-            .map(|message| message.content.len() as u64)
-            .sum::<u64>()
-            .div_ceil(4);
         let call_bytes = serde_json::to_vec(&turn.tool_calls).map_or(0, |value| value.len() as u64);
         let estimated_output = (turn.text.len() as u64).saturating_add(call_bytes).div_ceil(4);
         let tokens_in =
-            turn.usage.as_ref().and_then(|usage| usage.prompt_tokens).unwrap_or(estimated_input);
+            turn.usage.as_ref().and_then(|usage| usage.prompt_tokens).unwrap_or_else(|| {
+                concerto_providers::context_guard::estimate_request_tokens(request)
+            });
         let tokens_out = turn
             .usage
             .as_ref()
@@ -1826,7 +1875,12 @@ impl AgentLoop {
             .unwrap_or(estimated_output);
         self.usage_tokens_in = self.usage_tokens_in.saturating_add(tokens_in);
         self.usage_tokens_out = self.usage_tokens_out.saturating_add(tokens_out);
-        self.usage_cost_usd += self.provider.approximate_cost(tokens_in, tokens_out);
+        let cost = self.provider.approximate_cost(tokens_in, tokens_out);
+        self.usage_cost_usd += cost;
+        if let Some(tracker) = &self.spend_tracker {
+            tracker.record(cost);
+            crate::agent_runner::publish_spend_events(&self.bus, session_id, task_id.0, tracker);
+        }
         self.usage_latency_ms = self.usage_latency_ms.saturating_add(latency.as_millis() as u64);
         if let Some(observer) = &self.run_observer {
             observer.usage(&self.provider_metrics());
@@ -7032,11 +7086,12 @@ mod tests {
     struct CountingScriptedProvider {
         script: Vec<Result<Vec<CompletionChunk>, ProviderError>>,
         calls: AtomicUsize,
+        cost: f64,
     }
 
     impl CountingScriptedProvider {
         fn new(script: Vec<Result<Vec<CompletionChunk>, ProviderError>>) -> Self {
-            Self { script, calls: AtomicUsize::new(0) }
+            Self { script, calls: AtomicUsize::new(0), cost: 0.0 }
         }
     }
 
@@ -7049,7 +7104,7 @@ mod tests {
             concerto_core::types::TokenBudget::new(128_000, 4_096)
         }
         fn approximate_cost(&self, _tokens_in: u64, _tokens_out: u64) -> f64 {
-            0.0
+            self.cost
         }
         async fn stream_completion(
             &self,

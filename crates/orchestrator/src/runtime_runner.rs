@@ -1252,17 +1252,7 @@ pub(crate) async fn setup_policy_and_audit(
         policy_rules = inject_intent_gate_rule(policy_rules);
     }
     let _rate_limiter = Arc::new(RpmLimiter::new(60));
-    let spend_cap = if force_single_agent {
-        config.session_spend_cap_usd
-    } else {
-        let multiplier = config
-            .multi_agent
-            .as_ref()
-            .map(|multi| multi.spend_cap_multiplier)
-            .filter(|multiplier| *multiplier > 0.0)
-            .unwrap_or(3.0);
-        config.session_spend_cap_usd.map(|cap| cap * multiplier)
-    };
+    let spend_cap = config.session_spend_limit(!force_single_agent);
     let spend_tracker = Arc::new(SpendTracker::new(spend_cap, None, None));
     // Approval deadline from `[policy] approval_timeout_secs` (default 30s).
     // The deadline rides the policy verdict for config/API compatibility, but
@@ -1412,6 +1402,7 @@ async fn execute_agent_loop(
     // level 2 / ADR-75). `Some(false)` engages the §4 fallback driver.
     advertised_tool_support: Option<bool>,
     executor: crate::exec_backend::SharedExecutionBackend,
+    spend_tracker: Arc<SpendTracker>,
     memory: Arc<dyn MemoryStore>,
     session_store: Option<Arc<dyn SessionStore>>,
     session_id: Ulid,
@@ -1504,6 +1495,7 @@ async fn execute_agent_loop(
         Some(concerto_memory::budget::ContextBudgetAllocator::default()),
     )
     .with_retry_policy(retry_policy)
+    .with_spend_tracker(spend_tracker)
     .with_usage_model(model)
     .with_advertised_tool_support(advertised_tool_support)
     .with_initial_messages(req.conversation_history)
@@ -3110,6 +3102,7 @@ pub(crate) async fn run_shared_agent(
         model,
         single_agent_advertised,
         single_agent_executor,
+        spend_tracker,
         memory,
         session_store.clone(),
         session_id,

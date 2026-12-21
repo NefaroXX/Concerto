@@ -238,6 +238,7 @@ async fn stage_tracker_completion_reflects_required_verification() {
             "test-model".into(),
             None, // no advertised capability in this test
             executor,
+            Arc::new(SpendTracker::default()),
             Arc::new(NullMemoryStore),
             None,
             session_id,
@@ -322,6 +323,7 @@ async fn stage_tracker_omits_complete_when_run_fails() {
         "test-model".into(),
         None, // no advertised capability in this test
         executor,
+        Arc::new(SpendTracker::default()),
         Arc::new(NullMemoryStore),
         None,
         session_id,

@@ -452,6 +452,15 @@ fn validate_runtime_settings(config: &AppConfig) -> Result<(), ConfigError> {
             "session_spend_cap_usd must be a positive finite amount or omitted".into(),
         ));
     }
+    if config.multi_agent.as_ref().is_some_and(|settings| {
+        !settings.spend_cap_multiplier.is_finite() || settings.spend_cap_multiplier <= 0.0
+    }) || config.session_spend_limit(true).is_some_and(|cap| !cap.is_finite() || cap <= 0.0)
+    {
+        return Err(ConfigError::InvalidValue(
+            "multi_agent.spend_cap_multiplier and the resulting limit must be positive and finite"
+                .into(),
+        ));
+    }
     config.retry.validate()?;
     config.memory.validate()?;
     if let Some(harness) = &config.harness {
@@ -614,6 +623,21 @@ mod tests {
             assert!(save_config(&config, &path).is_err());
             assert_eq!(std::fs::read(&path).unwrap(), before);
         }
+    }
+
+    #[test]
+    fn session_spend_limit_rejects_unsafe_multipliers_and_overflow() {
+        let mut config = AppConfig { session_spend_cap_usd: Some(1.5), ..Default::default() };
+        assert_eq!(config.session_spend_limit(false), Some(1.5));
+        assert_eq!(config.session_spend_limit(true), Some(4.5));
+        for multiplier in [f64::NAN, f64::INFINITY, -1.0, 0.0, f64::MAX] {
+            config.multi_agent.get_or_insert_with(Default::default).spend_cap_multiplier =
+                multiplier;
+            assert!(validate_runtime_settings(&config).is_err());
+        }
+        config.multi_agent.as_mut().unwrap().spend_cap_multiplier = 1.0;
+        assert_eq!(config.session_spend_limit(true), Some(1.5));
+        assert!(validate_runtime_settings(&config).is_ok());
     }
 
     #[test]
