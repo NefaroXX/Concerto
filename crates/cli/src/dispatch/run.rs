@@ -13,6 +13,7 @@
 //! still flows through `SimplePolicyEngine` and the audit log.
 
 mod control;
+mod outputs;
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -194,7 +195,7 @@ pub(crate) fn run_run_subcommand(
 ) -> anyhow::Result<()> {
     let request = match parse_run_args(args, default_project)? {
         ParsedRun::Help => {
-            print!("{}", usage());
+            std::io::stdout().lock().write_all(usage().as_bytes())?;
             return Ok(());
         }
         ParsedRun::Options(request) => *request,
@@ -206,14 +207,23 @@ pub(crate) fn run_run_subcommand(
     let inspection = request.inspection;
     let json_mode = request.json;
     let run_id = request.run_id.clone();
-    let report_path = request.report_path.clone();
+    let collision =
+        outputs::collide(request.events_json.as_deref(), request.report_path.as_deref());
+    let report =
+        request.report_path.as_deref().filter(|_| !collision).map(outputs::Report::prepare);
 
     // Everything after a successful parse flows through `emit`, so failures
     // here (empty prompt, runtime creation, config/session/provider resolution)
     // still produce a JSON error object instead of exiting with empty stdout.
     // Pre-parse usage errors are intentionally left to propagate: stdout JSON
     // cannot be promised when the flags themselves were unparseable.
-    let mut outcome = match run_request(request) {
+    // Never overwrite the events file with a report, including an error report.
+    let result = if collision {
+        Err(anyhow::anyhow!("--events-json and --report-path require distinct output files"))
+    } else {
+        run_request(request)
+    };
+    let mut outcome = match result {
         Ok(outcome) => outcome,
         Err(error) => error_outcome(json_mode, mode, run_id.as_deref(), &error),
     };
@@ -225,7 +235,7 @@ pub(crate) fn run_run_subcommand(
         outcome.json["inspection"] = json!(kind);
         outcome.report_json["inspection"] = json!(kind);
     }
-    write_report_if_requested(report_path.as_deref(), &outcome);
+    write_report_if_requested(report.as_ref(), &outcome);
     emit(&outcome);
     std::process::exit(outcome.exit_code);
 }
@@ -377,6 +387,9 @@ fn parse_run_args(args: &[String], default_project: Option<&Path>) -> anyhow::Re
                 run_id = Some(parse_run_id(value)?);
             }
             "--events-json" => {
+                if events_json.is_some() {
+                    anyhow::bail!("--events-json may be given only once");
+                }
                 index += 1;
                 let value = args.get(index);
                 if value.is_some_and(|value| value == "-") {
@@ -391,6 +404,9 @@ fn parse_run_args(args: &[String], default_project: Option<&Path>) -> anyhow::Re
                 events_json = Some(PathBuf::from(value));
             }
             "--report-path" => {
+                if report_path.is_some() {
+                    anyhow::bail!("--report-path may be given only once");
+                }
                 index += 1;
                 // As above: a leading-dash value (bare `-` included) is
                 // pathological for a path and is rejected consistently.
@@ -1013,18 +1029,33 @@ fn fmt_rfc3339(timestamp: time::OffsetDateTime) -> Option<String> {
 /// diagnostics). `--json` mode prints only the one JSON object to stdout; even
 /// then, diagnostics stay on stderr.
 fn emit(outcome: &RunOutcome) {
-    if outcome.json_mode {
-        println!("{}", outcome.json);
-    } else {
-        println!("{}", outcome.message);
-        eprintln!("status: {} (exit {})", outcome.status, outcome.exit_code);
+    let mut stdout = std::io::stdout().lock();
+    let mut stderr = std::io::stderr().lock();
+    if let Err(error) = write_result(&mut stdout, outcome) {
+        // A downstream consumer can close the pipe after reading its result.
+        // Preserve the task's exit code and any independently saved report.
+        if error.kind() != std::io::ErrorKind::BrokenPipe {
+            let _ = writeln!(stderr, "warning: could not write run output: {error}");
+        }
+    }
+    if !outcome.json_mode {
+        let _ = writeln!(stderr, "status: {} (exit {})", outcome.status, outcome.exit_code);
         for line in &outcome.text_summary {
-            eprintln!("{line}");
+            let _ = writeln!(stderr, "{line}");
         }
     }
     for line in &outcome.stderr {
-        eprintln!("{line}");
+        let _ = writeln!(stderr, "{line}");
     }
+}
+
+fn write_result(writer: &mut impl Write, outcome: &RunOutcome) -> std::io::Result<()> {
+    if outcome.json_mode {
+        writeln!(writer, "{}", outcome.json)?;
+    } else {
+        writeln!(writer, "{}", outcome.message)?;
+    }
+    writer.flush()
 }
 
 // ── `--events-json` progress writer ─────────────────────────────────────────
@@ -1051,13 +1082,13 @@ struct EventsWriter {
 }
 
 impl EventsWriter {
-    /// Truncate-create `path` (mode 0600 on unix) and spawn the writer task.
+    /// Replace the output with a private regular file and start streaming.
     fn spawn(
         path: PathBuf,
         run_id: Option<String>,
         receiver: DurableEventReceiver,
     ) -> std::io::Result<Self> {
-        let file = open_private(&path)?;
+        let file = outputs::open_events(&path)?;
         let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(writer_loop(file, run_id, receiver, finish_rx));
         Ok(Self { finish_tx, handle })
@@ -1069,7 +1100,10 @@ impl EventsWriter {
     async fn finish(self, status: &'static str, exit_code: i32, session_id: Option<Ulid>) {
         let _ = self.finish_tx.send(EventsFinish { status, exit_code, session_id });
         if self.handle.await.is_err() {
-            eprintln!("warning: --events-json writer task ended unexpectedly");
+            let _ = writeln!(
+                std::io::stderr(),
+                "warning: --events-json writer task ended unexpectedly"
+            );
         }
     }
 }
@@ -1253,7 +1287,10 @@ fn finish_line(seq: u64, run_id: Option<&str>, finish: &EventsFinish) -> Value {
 /// capture). Returns `false` once writing fails, so the writer stops.
 fn write_line(writer: &mut impl Write, value: &Value) -> bool {
     if writeln!(writer, "{value}").is_err() || writer.flush().is_err() {
-        eprintln!("warning: could not write --events-json progress; stopping capture");
+        let _ = writeln!(
+            std::io::stderr(),
+            "warning: could not write --events-json progress. Stopping capture."
+        );
         return false;
     }
     true
@@ -1264,37 +1301,17 @@ fn write_line(writer: &mut impl Write, value: &Value) -> bool {
 /// Write the extended report at the run choke point. A write failure is a
 /// stderr warning only: the exit code is unaffected, matching the guarantee
 /// level of the stdout object.
-fn write_report_if_requested(path: Option<&Path>, outcome: &RunOutcome) {
-    let Some(path) = path else {
+fn write_report_if_requested(report: Option<&outputs::Report>, outcome: &RunOutcome) {
+    let Some(report) = report else {
         return;
     };
-    if let Err(error) = write_json_private(path, &outcome.report_json) {
-        eprintln!("warning: could not write --report-path '{}': {error}", path.display());
+    if let Err(error) = report.write(&outcome.report_json) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "warning: could not write --report-path '{}': {error}",
+            report.path().display()
+        );
     }
-}
-
-// ── Shared private-file helpers ─────────────────────────────────────────────
-
-/// Open `path` for truncate-create-write with restrictive (0600) permissions
-/// on unix. A missing parent directory surfaces as an ordinary `io::Error`.
-fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).truncate(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.open(path)
-}
-
-/// Serialize `value` as pretty JSON to `path` (truncate-create, 0600 on unix).
-fn write_json_private(path: &Path, value: &Value) -> std::io::Result<()> {
-    let mut file = open_private(path)?;
-    let text = serde_json::to_string_pretty(value).map_err(std::io::Error::other)?;
-    file.write_all(text.as_bytes())?;
-    file.write_all(b"\n")?;
-    file.flush()
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────────
@@ -2035,6 +2052,35 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_export_paths_are_rejected_instead_of_silently_replacing_a_choice() {
+        for flag in ["--events-json", "--report-path"] {
+            let args = [flag, "first", flag, "second", "task"].map(str::to_owned);
+            let error = parse_run_args(&args, None).unwrap_err();
+            assert!(error.to_string().contains("only once"));
+        }
+    }
+
+    #[test]
+    fn result_writer_reports_a_broken_pipe_without_panicking() {
+        struct Closed;
+        impl std::io::Write for Closed {
+            fn write(&mut self, _buffer: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        for json in [true, false] {
+            let outcome = error_outcome(json, "single", None, &anyhow::anyhow!("unavailable"));
+            assert_eq!(
+                write_result(&mut Closed, &outcome).unwrap_err().kind(),
+                std::io::ErrorKind::BrokenPipe
+            );
+        }
+    }
+
+    #[test]
     fn parse_rejects_stdout_for_events_json() {
         let error = parse_run_args(&["--events-json".to_string(), "-".to_string()], None)
             .expect_err("'-' must be rejected");
@@ -2269,7 +2315,7 @@ mod tests {
         assert_eq!(outcome.report_json["provider_error_class"], expected);
         // The on-disk report file carries the same class as stdout.
         let path = dir.path().join("report.json");
-        write_report_if_requested(Some(&path), &outcome);
+        write_report_if_requested(Some(&outputs::Report::prepare(&path)), &outcome);
         let written: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("report")).expect("json");
         assert_eq!(written["status"], "blocked");
@@ -2295,7 +2341,7 @@ mod tests {
         let dir = TempDir::new().expect("tempdir");
         let outcome = error_outcome(true, "single", Some("rid"), &anyhow::anyhow!("boom"));
         let path = dir.path().join("report.json");
-        write_report_if_requested(Some(&path), &outcome);
+        write_report_if_requested(Some(&outputs::Report::prepare(&path)), &outcome);
         let written: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("report")).expect("json");
         assert_eq!(written, outcome.report_json);
@@ -2312,7 +2358,9 @@ mod tests {
         let outcome = error_outcome(true, "single", None, &anyhow::anyhow!("boom"));
         // No path is a no-op; an unwritable path only warns (must not panic).
         write_report_if_requested(None, &outcome);
-        write_report_if_requested(Some(Path::new("/no/such/dir/report.json")), &outcome);
+        let missing = TempDir::new().unwrap();
+        let report = outputs::Report::prepare(&missing.path().join("missing/report.json"));
+        assert!(report.write(&outcome.report_json).is_err());
     }
 
     fn sample_partial() -> AgentOutput {

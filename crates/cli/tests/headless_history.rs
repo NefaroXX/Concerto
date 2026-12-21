@@ -680,6 +680,62 @@ async fn timed_out_run_reports_its_session_usage_and_completed_edits() {
 }
 
 #[tokio::test]
+async fn conflicting_exports_leave_existing_files_untouched_before_dispatch() {
+    let mut fixture = Fixture::new().await;
+    let dir = fixture.root.path();
+    let output = dir.join("shared.ndjson");
+    std::fs::write(&output, "keep").unwrap();
+    let alias = fixture.project.join("../shared.ndjson");
+    let link = dir.join("alias");
+    std::os::unix::fs::symlink(dir, &link).unwrap();
+    for path in [&output, &alias, &link.join("shared.ndjson")] {
+        let rejected = fixture
+            .json(
+                &[
+                    "run",
+                    "--read-only",
+                    "--json",
+                    "--events-json",
+                    output.to_str().unwrap(),
+                    "--report-path",
+                    path.to_str().unwrap(),
+                    "Do not dispatch.",
+                ],
+                1,
+            )
+            .await;
+        assert_eq!(rejected["status"], "error");
+        assert!(rejected["final_message"].as_str().unwrap().contains("distinct output files"));
+        assert!(rejected["session_id"].is_null());
+        assert_eq!(std::fs::read(&output).unwrap(), b"keep");
+        fixture.assert_no_requests();
+    }
+}
+
+#[tokio::test]
+async fn refusing_linked_outputs_preserves_the_report_warning_contract() {
+    let mut fixture = Fixture::new().await;
+    let original = fixture.root.path().join("original");
+    std::fs::write(&original, "keep").unwrap();
+    let link = fixture.root.path().join("out");
+    std::os::unix::fs::symlink(&original, &link).unwrap();
+    let path = link.to_str().unwrap();
+    let rejected = fixture
+        .json(&["run", "--new", "--read-only", "--json", "--events-json", path, "Explain."], 1)
+        .await;
+    assert_eq!(rejected["status"], "error");
+    fixture.assert_no_requests();
+    let completed = fixture
+        .command(&["run", "--new", "--read-only", "--json", "--report-path", path, "Explain."], 0)
+        .await;
+    assert!(String::from_utf8_lossy(&completed.stderr).contains("could not write --report-path"));
+    let result: Value = serde_json::from_slice(&completed.stdout).unwrap();
+    assert_eq!(result["status"], "done");
+    assert_eq!(std::fs::read(original).unwrap(), b"keep");
+    assert!(link.is_symlink());
+}
+
+#[tokio::test]
 async fn native_verification_requires_complete_output_after_a_real_single_agent_write() {
     for (limit, exit, status) in [(1024, 0, "done"), (4, 4, "blocked")] {
         let mut fixture = Fixture::scripted(Some(bluebird_stream())).await;

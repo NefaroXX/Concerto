@@ -44,5 +44,4 @@ concerto-lsp = { path = "../lsp", version = "0.1.0" }
 concerto-mcp = { path = "../mcp", version = "0.1.0" }
 toml = { workspace = true }
 
-[dev-dependencies]
 tempfile = "3"
