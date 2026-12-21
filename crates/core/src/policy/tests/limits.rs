@@ -90,15 +90,17 @@ fn provider_override_and_exact_minute_window_are_independent() {
 async fn acquire_spends_one_slot_then_waits_for_cancellation() {
     let limiter = RpmLimiter::new(1);
     let cancel = CancellationToken::new();
-    limiter.acquire("first", &cancel).await.unwrap();
+    // Both admission and cancellation must be ready on the first poll.
+    // An incorrect rate verdict should fail here even under a frozen clock.
+    use std::task::Poll;
+    let first = limiter.acquire("first", &cancel);
+    tokio::pin!(first);
+    assert!(matches!(futures::poll!(&mut first), Poll::Ready(Ok(()))));
     let pending = limiter.acquire("first", &cancel);
     tokio::pin!(pending);
-    tokio::select! {
-        biased;
-        ready = &mut pending => panic!("exhausted request returned {ready:?}"),
-        _ = tokio::task::yield_now() => cancel.cancel(),
-    }
-    assert!(matches!(pending.await, Err(PolicyError::Cancelled)));
+    assert!(futures::poll!(&mut pending).is_pending());
+    cancel.cancel();
+    assert!(matches!(futures::poll!(&mut pending), Poll::Ready(Err(PolicyError::Cancelled))));
     assert!(limiter.check("second").unwrap());
 }
 

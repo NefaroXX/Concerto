@@ -287,6 +287,11 @@ async fn cancelled_rate_limiter_does_not_spend_an_available_request() {
     let limiter = RpmLimiter::new(1);
     let cancel = CancellationToken::new();
     cancel.cancel();
-    assert!(matches!(limiter.acquire("model", &cancel).await, Err(PolicyError::Cancelled)));
+    let request = limiter.acquire("model", &cancel);
+    tokio::pin!(request);
+    assert!(matches!(
+        futures::poll!(&mut request),
+        std::task::Poll::Ready(Err(PolicyError::Cancelled))
+    ));
     assert!(limiter.check("model").is_ok());
 }
