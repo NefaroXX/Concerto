@@ -23,7 +23,7 @@ schema_version = 8
 # schema v6; the intent *gate* remains always-on but routes authorization, not
 # topology. See docs/agent-collaboration.md.
 
-# Per-session spend cap in USD. Omit for no cap.
+# Per-session spend cap in USD. Use a positive finite value. Omit for no cap.
 session_spend_cap_usd = 5.0
 
 # Optional project-root allowlist (ADR-44). Empty (the default) is permissive.

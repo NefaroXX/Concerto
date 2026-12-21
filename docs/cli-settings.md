@@ -154,6 +154,19 @@ For an existing route, read its `keyring_key` rather than assuming an account.
 Remove agent/fallback assignments before removing a provider; deleting its
 configuration does not delete its keychain credential.
 
+## Desktop settings
+
+The desktop Settings dialog edits the global user profile. Chat can use
+other providers from an approved project. A provider ID alone cannot
+identify an endpoint across these two scopes. If the project overrides
+a destination, use a project that follows your global settings to refresh
+that provider's global model list.
+
+A session spending cap must be finite and greater than zero. Leave it
+blank for no cap. Invalid input or a write failure keeps the settings
+draft open. Correct the value and save again, or discard all changes,
+including hidden sections. Theme and font changes apply immediately.
+
 ## Structured TUI settings
 
 F1/Ctrl+P → **Manage providers, agents and policy** (or command-mode `o`)

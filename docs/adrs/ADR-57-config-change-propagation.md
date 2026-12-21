@@ -88,18 +88,22 @@ in-place write, atomic rename, and file creation. One debouncer, multiple
 `watch()` calls. Event noise from unrelated files sharing the config dir is
 neutralized by the name filter.
 
-### 3. Message + single reconcile helper
+### 3. Message and shared reload path
+
+Amended on 2026-12-21 with [project trust](ADR-88-project-settings-trust.md).
+The global editor and project runtime have different destinations. The
+runtime uses merged settings. The desktop Settings form edits the user
+profile. The two can have different models and even different endpoints
+under the same provider ID.
 
 New `Message::ConfigReloaded` (the `Message` enum derives `Clone`,
 `app.rs` ~101–219). One shared helper, `reconcile_config_from_reload()`:
 
 - **(a)** Reloads `load_global_config(None)` → `self.global_config` **and**
   `load_config(None, Some(project_dir))` → `self.config`.
-- **(b)** **Mandatory equality short-circuit:** if the reloaded `AppConfig`
-  equals the current one (`AppConfig: PartialEq`), skip all re-derivation.
-  This makes self-induced events (a settings save rewrites the exact file
-  the watcher is watching) **provably no-ops**, and prevents flip-back when
-  `.concerto.toml` overrides a `default_enabled` key.
+- **(b)** Skip re-derivation only if the user profile, merged configuration
+  and effective resolved blueprint all match the current versions. A project
+  override can hide a real change to the global provider list or spend cap.
 - **(c)** On parse/schema error: **keep last-good config**, log, toast once
   per broken period (repeat toasts suppressed while the file stays broken),
   retry on the next event — no poll-retry.
@@ -125,14 +129,24 @@ holds memory-store clones plus the reindex watcher wired to
 vector cache) — documented as restart-scoped. Similarly, no mid-run reset of
 `session_manager` or the VFS.
 
-#### Scope exclusions (3b)
+#### Editor ownership (3b)
 
-No mid-session `project_dir` re-rooting; the active session is untouched;
-Settings form state is never rebuilt by the watcher (protects unsaved
-edits); theme/prefs JSON (`UserPrefsStore`) is out of scope for v1;
-env-var changes already apply live per call (unchanged); API-server
-env-only config is unchanged; `session_manager` `git_auto_init` startup
-capture is unchanged.
+Keep unsaved form edits on reload. A clean form receives updated user
+settings, including model defaults, typed limits, plugin settings and
+policy rules. Reload, open and discard all take editable rows from the
+global profile. Chat and agent execution retain the effective project
+settings. A model discovery result can update both caches only for the
+same provider type, ID, endpoint and credential reference. Retire a
+pending request when the endpoint changes.
+
+Validate numeric inputs before converting blank fields to defaults.
+Capture relationship and project context edits before clearing any dirty
+flags. Show success after the write. Failed saves keep the draft and expose
+the error. Explicit discard restores the whole saved form, including
+inactive sections, while retaining service handles and outstanding jobs.
+
+An external reload leaves the project directory, selected session,
+theme preferences and API server environment in place.
 
 ### 4. Consolidation of existing reload sites
 
