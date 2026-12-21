@@ -266,15 +266,12 @@ impl AgentRunner {
         // run. A failed read must not abort the dispatch — the specialist
         // simply starts without restored history.
         if let Some(store) = &self.session_store {
-            match store.load_agent_messages(task.session_id, &role_name, cancel.clone()).await {
-                Ok(messages) => {
+            match store.load_agent_seed(task.session_id, &role_name, cancel.clone()).await {
+                Ok(seed) => {
                     // A cancelled or interrupted run can leave an assistant
                     // tool call whose result never arrived. Repair it only for
-                    // this prompt: bound the restored window, add request-only
-                    // unknown-outcome results for unanswered calls, then bound
-                    // again because the synthetic results add messages. The
-                    // persisted stream stays raw.
-                    let seed = concerto_core::types::bound_agent_history_seed(messages);
+                    // this prompt and reapply the bound after adding synthetic
+                    // results. The persisted stream stays raw.
                     let seed = crate::provider_transcript::restore_tool_responses(seed);
                     context.agent_history =
                         concerto_core::types::AgentHistory::with_seed_bounded(seed);
@@ -1374,6 +1371,64 @@ mod tests {
         assert_eq!(stream[2].content, "follow-up");
         let root = store.load_messages(session_id, CancellationToken::new()).await.unwrap();
         assert!(root.is_empty());
+    }
+
+    #[tokio::test]
+    async fn agent_history_restores_recent_turns_despite_corrupt_archived_turn() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.db");
+        let store = Arc::new(SqliteSessionStore::connect_path(&path).await.unwrap());
+        let cancel = CancellationToken::new();
+        let session = store
+            .create_session(camino::Utf8Path::new("."), "mock", "mock", cancel.clone())
+            .await
+            .unwrap();
+        let cap = concerto_core::types::MAX_AGENT_HISTORY_MESSAGES;
+        let mut turns = vec![history_message(Role::User, "archived")];
+        turns.extend((1..=cap).map(|i| history_message(Role::User, &format!("turn {i}"))));
+        store
+            .append_agent_messages(session.id, "researcher", &turns, cancel.clone())
+            .await
+            .unwrap();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&path))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE agent_messages SET tool_calls = '{' WHERE agent_sequence_num = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+
+        let (mock, seen) = HistoryMockAgent::new(
+            AgentId::new("researcher"),
+            vec![],
+            HistoryMockOutcome::Success,
+            None,
+        );
+        let runner = runner_with_history_mock(mock, Some(store.clone()));
+        let context =
+            AgentContext::new(SessionContext::new(session.id, directory.path().to_owned()));
+        runner
+            .run(
+                AgentId::new("researcher"),
+                &make_task(TaskId::new(), session.id),
+                context,
+                &make_profile(),
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+        let seed = seen.lock().unwrap().clone().unwrap();
+        assert_eq!(seed.len(), cap);
+        assert_eq!(seed[0].content, "turn 1");
+        assert_eq!(seed[cap - 1].content, format!("turn {cap}"));
+        // The complete history remains available for diagnostics, including its error.
+        assert!(matches!(
+            store.load_agent_messages(session.id, "researcher", cancel).await,
+            Err(concerto_sessions::SessionError::Serialization(_))
+        ));
     }
 
     #[tokio::test]

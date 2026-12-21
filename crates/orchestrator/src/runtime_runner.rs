@@ -748,16 +748,11 @@ async fn load_supervised_seed(
     let cancel = CancellationToken::new();
     match tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        store.load_agent_messages(session_id, agent_id, cancel),
+        store.load_agent_seed(session_id, agent_id, cancel),
     )
     .await
     {
-        Ok(Ok(messages)) => {
-            // Bound prompt growth before the seed is written: the DB stream
-            // may be arbitrarily long, but the child only needs the most
-            // recent window sans any leading orphaned tool result.
-            bound_agent_history_seed(messages)
-        }
+        Ok(Ok(seed)) => seed,
         Ok(Err(error)) => {
             tracing::warn!(%agent_id, %error, "failed to load supervised agent history; starting empty");
             Vec::new()

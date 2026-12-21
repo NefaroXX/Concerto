@@ -41,7 +41,9 @@ pub mod testing;
 use concerto_core::ids::Ulid;
 use concerto_core::lock::{acquire_data_dir_lock, DataDirLock};
 use concerto_core::transcript::TranscriptEntry;
-use concerto_core::types::{Message, ProviderMetrics, TokenBudget};
+use concerto_core::types::{
+    bound_agent_history_seed, Message, ProviderMetrics, TokenBudget, MAX_AGENT_HISTORY_MESSAGES,
+};
 use concerto_core::CancellationToken;
 use concerto_core::TaskId;
 use sqlx::pool::PoolOptions;
@@ -253,6 +255,18 @@ pub trait SessionStore: Send + Sync {
     ) -> Result<Vec<Message>, SessionError> {
         let _ = (session_id, agent_id, cancel);
         Err(SessionError::Storage("agent-scoped messages are unavailable in this store".into()))
+    }
+
+    /// Restore the recent prompt window in chronological order. Stores can
+    /// override this to avoid reading archived turns. Full-history consumers
+    /// should continue to use `load_agent_messages`.
+    async fn load_agent_seed(
+        &self,
+        session_id: Ulid,
+        agent_id: &str,
+        cancel: CancellationToken,
+    ) -> Result<Vec<Message>, SessionError> {
+        self.load_agent_messages(session_id, agent_id, cancel).await.map(bound_agent_history_seed)
     }
 
     async fn list_recent_sessions(
@@ -1210,6 +1224,45 @@ impl SessionStore for SqliteSessionStore {
         }
 
         Ok(messages)
+    }
+
+    async fn load_agent_seed(
+        &self,
+        session_id: Ulid,
+        agent_id: &str,
+        cancel: CancellationToken,
+    ) -> Result<Vec<Message>, SessionError> {
+        check_cancel(&cancel)?;
+        // Read backwards through idx_agent_messages_stream. One extra row
+        // distinguishes an exact fit from a cut through a tool batch. Never
+        // deserialize that row: archived data cannot invalidate the prompt.
+        let query = sqlx::query(
+            "SELECT role, content, tool_calls, tool_results, reasoning_content,
+                    tokens_in, tokens_out, gemini_replay
+             FROM agent_messages WHERE session_id = ? AND agent_id = ?
+             ORDER BY agent_sequence_num DESC LIMIT ?",
+        )
+        .bind(session_id.to_string())
+        .bind(agent_id)
+        .bind((MAX_AGENT_HISTORY_MESSAGES + 1) as i64);
+        let rows = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(SessionError::Database("operation cancelled".into())),
+            rows = query.fetch_all(&self.pool) => rows?,
+        };
+        let truncated = rows.len() > MAX_AGENT_HISTORY_MESSAGES;
+        let mut seed = Vec::with_capacity(rows.len().min(MAX_AGENT_HISTORY_MESSAGES));
+        for row in rows.into_iter().take(MAX_AGENT_HISTORY_MESSAGES).rev() {
+            check_cancel(&cancel)?;
+            let message = message_from_row(&row)?;
+            // Match bound_agent_history_seed: only a truncated stream can
+            // lose the assistant call associated with leading tool results.
+            if truncated && seed.is_empty() && message.role == concerto_core::types::Role::Tool {
+                continue;
+            }
+            seed.push(message);
+        }
+        Ok(seed)
     }
 
     async fn list_recent_sessions(
@@ -2867,6 +2920,66 @@ mod tests {
             tokens_in: None,
             tokens_out: None,
         }
+    }
+
+    #[tokio::test]
+    async fn agent_seed_matches_prompt_bound_without_pruning_the_stream() {
+        let store = SqliteSessionStore::connect_in_memory().await.unwrap();
+        let cancel = CancellationToken::new();
+        let session = store
+            .create_session(camino::Utf8Path::new("."), "mock", "mock", cancel.clone())
+            .await
+            .unwrap();
+        let mut turns = vec![agent_msg(Role::Tool, "first"); 3];
+        turns
+            .extend((3..MAX_AGENT_HISTORY_MESSAGES).map(|i| agent_msg(Role::User, &i.to_string())));
+        store.append_agent_messages(session.id, "a", &turns, cancel.clone()).await.unwrap();
+        let exact = store.load_agent_seed(session.id, "a", cancel.clone()).await.unwrap();
+        assert_eq!(exact.len(), MAX_AGENT_HISTORY_MESSAGES);
+        assert_eq!(exact[0].role, Role::Tool, "an exact fit has no cut");
+
+        let latest = agent_msg(Role::Assistant, "latest");
+        store
+            .append_agent_messages(session.id, "a", std::slice::from_ref(&latest), cancel.clone())
+            .await
+            .unwrap();
+        turns.push(latest);
+        let expected = bound_agent_history_seed(turns);
+        let seed = store.load_agent_seed(session.id, "a", cancel.clone()).await.unwrap();
+        assert_eq!(seed.len(), MAX_AGENT_HISTORY_MESSAGES - 2);
+        assert!(seed.iter().map(|m| &m.content).eq(expected.iter().map(|m| &m.content)));
+        let full = store.load_agent_messages(session.id, "a", cancel.clone()).await.unwrap();
+        assert_eq!(full.len(), MAX_AGENT_HISTORY_MESSAGES + 1);
+        assert!(store.load_agent_seed(session.id, "b", cancel.clone()).await.unwrap().is_empty());
+        cancel.cancel();
+        assert!(store.load_agent_seed(session.id, "a", cancel).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn agent_seed_reports_corruption_in_the_active_window() {
+        let store = SqliteSessionStore::connect_in_memory().await.unwrap();
+        let cancel = CancellationToken::new();
+        let session = store
+            .create_session(camino::Utf8Path::new("."), "mock", "mock", cancel.clone())
+            .await
+            .unwrap();
+        store
+            .append_agent_messages(
+                session.id,
+                "a",
+                &[agent_msg(Role::User, "task")],
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+        sqlx::query("UPDATE agent_messages SET gemini_replay = '{'")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.load_agent_seed(session.id, "a", cancel).await,
+            Err(SessionError::Serialization(_))
+        ));
     }
 
     #[tokio::test]

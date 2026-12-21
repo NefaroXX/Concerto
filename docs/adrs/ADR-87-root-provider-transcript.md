@@ -64,6 +64,16 @@ produced by the current run. The restored seed is never re-appended. History
 I/O is best effort: load or append failure degrades the prompt/durability but
 does not fail or settle the run.
 
+Both in-process and supervised prompt restore use `SessionStore::load_agent_seed`.
+SQLite reads the newest 512 rows plus one row to detect truncation in a single
+indexed query. It decodes only the retained window, in chronological order.
+When the window cuts through a tool batch, leading results lose their caller
+and are dropped. A complete stream of exactly 512 messages stays intact.
+Request-only repair still runs after loading and the prompt bound applies again
+after repair. Full-history reads continue to decode every row and report errors.
+This bounds the row count per restore. Message sizes and persisted row counts
+remain independent of this limit.
+
 Provider usage is accumulated on the run-owned `AgentHistory` handle after
 every completed request. On failure the history still carries the tokens and
 provider-priced cost for requests that completed before the error, so live
