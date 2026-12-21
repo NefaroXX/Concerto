@@ -250,3 +250,72 @@ async fn recursive_search_never_follows_links_or_reads_an_untrusted_ignore_targe
     assert!(f.search(json!({})).await.is_err());
     assert!(f.policy.calls.lock().unwrap().iter().all(|(op, _)| op != "read"));
 }
+
+#[tokio::test]
+async fn search_patterns_narrow_visible_files_before_reads_and_preserve_columns() {
+    let f = Fixture::new(SearchPolicy { deny: Some("src/other.txt"), ..Default::default() });
+    f.put("src/.gitignore", "generated.rs\n");
+    f.put("src/generated.rs", "fn private() {}");
+    f.put("src/other.txt", "fn prose() {}");
+    f.put("src/nested/lib.rs", "π 😀 FN build42() {}\r\nfn helper() {}");
+    let data = f
+        .search(json!({
+            "query":r"\bfn\s+\w+\d+\(", "regex":true, "ignore_case":true, "glob":"src/**/*.rs"
+        }))
+        .await
+        .unwrap();
+    assert_eq!(data["complete"], true, "{data}");
+    assert_eq!(data["files_scanned"], 1);
+    assert_eq!(
+        data["matches"],
+        json!([{
+            "path":"src/nested/lib.rs", "line":1, "column":5, "text":"π 😀 FN build42() {}", "excerpt":false
+        }])
+    );
+    let calls = f.policy.calls.lock().unwrap().clone();
+    let reads: Vec<_> =
+        calls.iter().filter(|(op, _)| op == "read").map(|(_, path)| path.as_str()).collect();
+    assert_eq!(reads, ["src/.gitignore", "src/nested/lib.rs"]);
+    let denied = f.search(json!({"query":"fn", "glob":"*.txt"})).await;
+    assert!(matches!(denied, Err(ToolError::PolicyDenied { .. })));
+}
+
+#[tokio::test]
+async fn search_case_folding_keeps_literal_metacharacters_and_path_search_skips_reads() {
+    let f = Fixture::new(SearchPolicy::default());
+    f.put("one/TEST.RS", "other\nÉ.a\nÉxa");
+    f.put("two/main.rs", "x");
+    let data = f
+        .search(json!({
+            "query":r"/test\.rs$", "regex":true, "ignore_case":true, "search_in":"paths"
+        }))
+        .await
+        .unwrap();
+    assert_eq!(data["matches"], json!([{"path":"one/TEST.RS"}]));
+    assert!(f.policy.calls.lock().unwrap().iter().all(|(op, _)| op != "read"));
+    let literal = f.search(json!({"query":"é.a", "ignore_case":true})).await.unwrap();
+    assert_eq!(literal["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(literal["matches"][0]["text"], "É.a");
+    let exact = f.search(json!({"query":"é.a"})).await.unwrap();
+    assert_eq!(exact["matches"], json!([]));
+}
+
+#[tokio::test]
+async fn malformed_or_oversized_patterns_stop_before_traversal() {
+    let f = Fixture::new(SearchPolicy::default());
+    f.put("file", "needle");
+    for options in [
+        json!({"regex":true, "query":"["}),
+        json!({"regex":true, "query":"a{10000000}"}),
+        json!({"regex":"false"}),
+        json!({"ignore_case":1}),
+        json!({"glob":"["}),
+        json!({"glob":"!*.rs"}),
+        json!({"glob":"../*.rs"}),
+        json!({"glob":"  "}),
+        json!({"glob":"a".repeat(257)}),
+    ] {
+        assert!(f.search(options.clone()).await.is_err(), "{options}");
+    }
+    assert!(f.policy.calls.lock().unwrap().iter().all(|(op, _)| op == "search"));
+}

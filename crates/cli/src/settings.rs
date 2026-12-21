@@ -171,7 +171,8 @@ pub fn run_config(args: &[String], project: &Path) -> anyhow::Result<()> {
             exact(&positional, 1, "config get KEY [--global|--effective|--project-scope]")?;
             let mut value = if has(&flags, "--project-scope") {
                 raw_value(
-                    &std::fs::read_to_string(editor.path()).context("no saved project settings")?,
+                    &concerto_config::project_trust::read_project(project)?
+                        .context("no saved project settings")?,
                 )?
             } else {
                 serde_json::to_value(if has(&flags, "--global") {

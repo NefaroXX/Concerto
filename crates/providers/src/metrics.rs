@@ -32,6 +32,14 @@ impl MetricsRecorder {
         self.tokens_out = self.tokens_out.saturating_add(n);
     }
 
+    /// Reported counts are cumulative and override estimates individually.
+    pub(crate) fn settle_usage(&mut self, usage: Option<concerto_core::types::CompletionUsage>) {
+        if let Some(usage) = usage {
+            self.tokens_in = usage.prompt_tokens.unwrap_or(self.tokens_in);
+            self.tokens_out = usage.completion_tokens.unwrap_or(self.tokens_out);
+        }
+    }
+
     pub fn set_cost(&mut self, cost: f64) {
         self.cost_usd = cost;
     }

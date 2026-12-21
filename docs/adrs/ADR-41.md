@@ -66,3 +66,19 @@ and the session aggregates. Settlement is still best-effort (store failures are
 logged and swallowed) and exactly-once per run via `RunSettlement`. H39b adds
 optional per-agent `agent_id` attribution to `SpendRecord`, but does not change
 this best-effort or exactly-once contract.
+
+## Amendment (2026-12-21, H63)
+
+Keep request admission separate from terminal settlement. Check persisted
+session cost before resuming and charge each completed single-agent or
+coordinator decision turn to the in-memory tracker before issuing another
+request. A repair is another request. Share the tracker's balance with
+the tools. Keep each turn's own usage and settle the terminal totals once.
+
+On a priced, capped route, reduce the requested output limit if necessary
+using the configured provider's cost estimate and the existing context
+estimator. A response can still exceed its estimate. Refuse new work when
+the balance is exhausted or cannot cover the prompt and one token. Preserve
+measured spend after a later refusal. A local refusal before any request
+has no provider metrics. Resumption assumes settlement succeeded. Concurrent
+processes and unreported provider charges remain outside this estimate.

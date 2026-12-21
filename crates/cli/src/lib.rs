@@ -78,7 +78,7 @@ pub const CLI_COMMAND_HELP: &str =
     Note: protected_paths constrains only the built-in filesystem tool; native
     run commands and container project mounts are not covered.
     projects <list|current|use>
-    sessions <list|show|events|cache|runtime|resume|prune>
+    sessions <list|show|search|fork|events|cache|runtime|resume|prune>
     memory <list|search|show|delete|reindex|graph|explain>
     workspace <list|read|context|search|write|delete|diagnostics|hover|definition|completion|references|help>
     health [--json]   audit   logs <path|show>
@@ -325,7 +325,7 @@ fn run_cli_inner(
     let global_config =
         concerto_config::load_global_config(config_path.as_ref()).unwrap_or_default();
     let config = concerto_config::load_config(config_path.as_ref(), Some(&project_root))
-        .unwrap_or_else(|_| global_config.clone());
+        .map_err(|error| anyhow::anyhow!("cannot open the project with its settings: {error}"))?;
 
     let rt = tokio::runtime::Runtime::new()?;
     let _guard = rt.enter();
@@ -810,7 +810,7 @@ fn select_session_for_resume(
 fn run_sessions_subcommand(args: &[String], project_root: &Path) -> anyhow::Result<()> {
     if args.is_empty() {
         anyhow::bail!(
-            "usage: concerto sessions <list|show <id>|events <id>|cache <id> [--json]|runtime <id>|resume <id>|prune>"
+            "usage: concerto sessions <list|show|search|fork|events|cache|runtime|resume|prune> (see sessions --help)"
         );
     }
     match args[0].as_str() {
@@ -866,6 +866,8 @@ fn run_sessions_subcommand(args: &[String], project_root: &Path) -> anyhow::Resu
         "runtime" => return dispatch::runtime::run(&args[1..]),
         "list" => return dispatch::sessions::list(&args[1..], project_root),
         "show" => return dispatch::sessions::show(&args[1..]),
+        "search" => return dispatch::sessions::search(&args[1..], project_root),
+        "fork" => return dispatch::sessions::fork(&args[1..], project_root),
         "events" => {
             if args.len() < 2 {
                 anyhow::bail!("usage: concerto sessions events <session-id>");
@@ -899,7 +901,7 @@ fn run_sessions_subcommand(args: &[String], project_root: &Path) -> anyhow::Resu
         }
         other => {
             eprintln!("error: unknown sessions subcommand '{other}'");
-            eprintln!("available: list, show, events, cache, runtime, resume, prune");
+            eprintln!("available: list, show, search, fork, events, cache, runtime, resume, prune");
             std::process::exit(1);
         }
     }

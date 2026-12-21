@@ -48,6 +48,43 @@ impl ProgressFingerprint {
     }
 }
 
+pub(super) fn successful_calls(events: &[ToolExecutionSummary]) -> u32 {
+    events.iter().filter(|event| event.success).count().try_into().unwrap_or(u32::MAX)
+}
+
+/// Preserve the typed refusal without copying raw arguments or a provider's
+/// unverified claim of success into the terminal reason.
+pub(super) fn unsuccessful_action(
+    output: &AgentOutput,
+    prior: Option<&AgentOutput>,
+    successes: u32,
+    minimum: u32,
+) -> String {
+    use concerto_core::tool_failure::ToolDisposition;
+
+    let mut reason = if successes < minimum {
+        format!("Only {successes} of {minimum} required tool calls succeeded.")
+    } else {
+        "The task is blocked because no file-changing tool call succeeded.".to_owned()
+    };
+    let failed = || {
+        output
+            .tool_events
+            .iter()
+            .rev()
+            .chain(prior.into_iter().flat_map(|previous| previous.tool_events.iter().rev()))
+            .filter(|event| !event.success)
+    };
+    let event = failed().find(|event| is_audited_mutation_event(event)).or_else(|| failed().next());
+    if let Some(failure) = event.and_then(|event| event.failure.as_ref()) {
+        reason.push_str(&format!(" Tool failure ({}). {}", failure.code, failure.message));
+        if failure.disposition == ToolDisposition::RetryableAfterRebase {
+            reason.push_str(" Re-read the file and reconcile changes before retrying.");
+        }
+    }
+    reason
+}
+
 pub(super) fn merge_run_progress(accumulated: &mut AgentOutput, latest: &AgentOutput) {
     for path in &latest.files_modified {
         if !accumulated.files_modified.contains(path) {

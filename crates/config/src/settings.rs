@@ -52,6 +52,9 @@ impl SettingsEditor {
         dry_run: bool,
     ) -> Result<String, ConfigError> {
         for &(key, _) in edits {
+            if overlaps(key, "trusted_project_configs") {
+                return Err(invalid("manage project approval with `workspace trust`"));
+            }
             if key == "schema_version" || key.starts_with("schema_version.") {
                 return Err(invalid("schema_version is managed by configuration migrations"));
             }
@@ -67,13 +70,29 @@ impl SettingsEditor {
             }
         }
         let path = self.path();
-        let raw = match std::fs::read_to_string(&path) {
-            Ok(raw) => raw,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                format!("schema_version = {}\n", crate::SCHEMA_VERSION)
-            }
-            Err(error) => return Err(invalid(format!("cannot read {}: {error}", path.display()))),
+        // Serialize the entire read/edit/write transaction with grant changes.
+        // An old snapshot must never recreate a revoked project approval.
+        let mut lock = if !dry_run && self.scope == SettingsScope::Global {
+            Some(crate::shell_security::config_lock(&path)?)
+        } else {
+            None
         };
+        let _guard = lock
+            .as_mut()
+            .map(|lock| lock.write())
+            .transpose()
+            .map_err(|error| invalid(error.to_string()))?;
+        let raw = match self.scope {
+            SettingsScope::Project => crate::project_trust::read_project(&self.project_root)?,
+            SettingsScope::Global => match std::fs::read_to_string(&path) {
+                Ok(raw) => Some(raw),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    return Err(invalid(format!("cannot read {}: {error}", path.display())))
+                }
+            },
+        }
+        .unwrap_or_else(|| format!("schema_version = {}\n", crate::SCHEMA_VERSION));
         let mut edited = raw;
         for &(key, value) in edits {
             edited = edit_document(&edited, key, value)?;
@@ -104,6 +123,9 @@ impl SettingsEditor {
         }
         match self.scope {
             SettingsScope::Global => {
+                if typed.trusted_project_configs != crate::project_trust::saved_grants(&path)? {
+                    return Err(invalid("manage project approval with `workspace trust`"));
+                }
                 crate::load_config_documents(
                     Some(&self.global_path),
                     None,
@@ -368,6 +390,8 @@ pub fn settings_example() -> AppConfig {
 /// during normal settings inspection or dry-run previews.
 pub fn redact_settings(value: &mut Value) {
     if let Some(map) = value.as_object_mut() {
+        // The grant table contains paths to unrelated private projects.
+        map.remove("trusted_project_configs");
         for (key, value) in map {
             if key == "env" {
                 if let Some(env) = value.as_object_mut() {
@@ -411,6 +435,25 @@ mod tests {
             )
             .is_err());
         assert_eq!(std::fs::read_to_string(editor.path()).unwrap(), before);
+    }
+
+    #[test]
+    fn project_trust_settings_edits_cannot_grant_and_keep_other_projects_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let editor = editor(dir.path());
+        let path = editor.path();
+        std::fs::write(&path, "[trusted_project_configs]\n'/private/path'='abc'\n").unwrap();
+        for key in ["trusted_project_configs", "trusted_project_configs.project"] {
+            assert!(editor.edit(key, Some("'abc'"), false).is_err());
+            assert!(editor.edit(key, None, false).is_err());
+        }
+        editor.edit("memory.enabled", Some("false"), false).unwrap();
+        let value = crate::load_global_config(Some(&path)).unwrap();
+        assert_eq!(value.trusted_project_configs["/private/path"], "abc");
+        let mut output = serde_json::to_value(value).unwrap();
+        redact_settings(&mut output);
+        assert!(!output.to_string().contains("/private/path"));
+        assert!(output.get("trusted_project_configs").is_none());
     }
 
     #[test]

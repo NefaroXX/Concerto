@@ -1197,6 +1197,7 @@ dependencies = [
  "futures",
  "gix",
  "ignore",
+ "libc",
  "proptest",
  "regex",
  "schemars",
@@ -1210,6 +1211,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ulid",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

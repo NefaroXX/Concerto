@@ -209,6 +209,7 @@ fn parse_function_call_part(
 struct GoogleStreamState {
     parser: BufferedSseParser,
     finish_seen: bool,
+    incomplete: Option<concerto_core::error::IncompleteReason>,
     terminal_emitted: bool,
     /// Provider-reported usage captured from the final chunk's
     /// `usageMetadata` (ADR-48 §4); attached to the terminal chunk only.
@@ -236,6 +237,7 @@ impl GoogleStreamState {
         Self {
             parser: BufferedSseParser::new(),
             finish_seen: false,
+            incomplete: None,
             terminal_emitted: false,
             usage: None,
             pending_tool_calls: Vec::new(),
@@ -252,6 +254,10 @@ impl GoogleStreamState {
             return Vec::new();
         }
         self.terminal_emitted = true;
+        if let Some(reason) = self.incomplete {
+            self.pending_tool_calls.clear();
+            return vec![Err(ProviderError::incomplete_response(reason, self.usage.take()))];
+        }
         let replay = GeminiReplay::capture(
             std::mem::take(&mut self.replay_parts),
             &self.replay_text,
@@ -368,6 +374,12 @@ impl GoogleStreamState {
             }
         });
         if let Some(fc) = part.get("functionCall") {
+            if fc["name"].as_str().is_none_or(|name| name.trim().is_empty()) {
+                return Err(ProviderError::incomplete_response(
+                    concerto_core::error::IncompleteReason::InvalidToolCall,
+                    self.usage.take(),
+                ));
+            }
             let call = parse_function_call_part(fc, part, fc_counter, tool_adapted);
             self.replay_calls.push(call.clone());
             self.pending_tool_calls
@@ -405,13 +417,48 @@ impl GoogleStreamState {
         if data == "[DONE]" {
             return self.finish_stream();
         }
-        let parsed: serde_json::Value = match serde_json::from_str(&data) {
-            Ok(v) => v,
-            Err(_) => return items,
+        if data.trim().is_empty() || event.event.as_deref() == Some("ping") {
+            return items;
+        }
+        let parsed = match serde_json::from_str::<serde_json::Value>(&data) {
+            Ok(value) if value.is_object() => value,
+            _ => {
+                self.incomplete.get_or_insert(concerto_core::error::IncompleteReason::Malformed);
+                self.finish_seen = true;
+                return items;
+            }
         };
         self.capture_usage(&parsed);
+        if !parsed["error"].is_null() {
+            self.incomplete.get_or_insert(concerto_core::error::IncompleteReason::Failed);
+            self.finish_seen = true;
+            return items;
+        }
+        if parsed["promptFeedback"]["blockReason"]
+            .as_str()
+            .is_some_and(|code| !code.is_empty() && code != "BLOCK_REASON_UNSPECIFIED")
+        {
+            self.finish_seen = true;
+            self.incomplete.get_or_insert(concerto_core::error::IncompleteReason::Filtered);
+            return items;
+        }
         if let Some(candidates) = parsed["candidates"].as_array() {
             if let Some(candidate) = candidates.first() {
+                let finish = match crate::termination::stop_code(&candidate["finishReason"]) {
+                    Ok(code) => code.filter(|code| *code != "FINISH_REASON_UNSPECIFIED"),
+                    Err(reason) => {
+                        self.finish_seen = true;
+                        self.incomplete.get_or_insert(reason);
+                        return items;
+                    }
+                };
+                if let Some(reason) = finish.and_then(crate::termination::gemini) {
+                    self.finish_seen = true;
+                    self.incomplete.get_or_insert(reason);
+                }
+                if self.finish_seen {
+                    return items;
+                }
                 if let Some(content) = candidate["content"].as_object() {
                     // `content` is a `serde_json::Map`, whose `Index` impl
                     // panics on a missing key (unlike `Value` indexing, which
@@ -433,15 +480,9 @@ impl GoogleStreamState {
                         }
                     }
                 }
-                if let Some(finish) = candidate["finishReason"].as_str() {
-                    if !finish.is_empty() && finish != "FINISH_REASON_UNSPECIFIED" {
-                        self.finish_seen = true;
-                        if finish == "STOP" {
-                            items.extend(self.flush_pending_tool_calls());
-                        } else {
-                            items.extend(self.finish_stream());
-                        }
-                    }
+                if finish.is_some() {
+                    // A later frame may still invalidate the turn.
+                    self.finish_seen = true;
                 }
             }
         }
@@ -477,8 +518,12 @@ where
                         for item in state.handle_event(event, &mut fc_counter, tool_adapted) {
                             yield item;
                         }
+                        if state.terminal_emitted {
+                            return;
+                        }
                     }
                 }
+                Err(_) if state.incomplete.is_some() => break,
                 Err(error) => { yield Err(error); return; }
             }
         }
@@ -1040,6 +1085,7 @@ mod tests {
         let chunks: Vec<CompletionChunk> = state
             .handle_event(event(&payload.to_string()), &mut fc_counter, false)
             .into_iter()
+            .chain(state.finish_at_eof())
             .map(|r| r.expect("chunk emitted"))
             .collect();
 
@@ -1107,6 +1153,7 @@ mod tests {
             state
                 .handle_event(event(&second.to_string()), &mut fc_counter, false)
                 .into_iter()
+                .chain(state.finish_at_eof())
                 .map(|r| r.expect("chunk emitted")),
         );
 
@@ -1154,6 +1201,7 @@ mod tests {
         let chunks: Vec<CompletionChunk> = state
             .handle_event(event(&payload.to_string()), &mut fc_counter, false)
             .into_iter()
+            .chain(state.finish_at_eof())
             .map(|r| r.expect("chunk emitted"))
             .collect();
 
@@ -1196,12 +1244,19 @@ mod tests {
         let chunks: Vec<CompletionChunk> = state
             .handle_event(event(&payload.to_string()), &mut fc_counter, false)
             .into_iter()
+            .chain(state.finish_at_eof())
             .map(|r| r.expect("chunk emitted"))
             .collect();
         let calls: Vec<&ToolCall> = chunks.iter().filter_map(|c| c.tool_call.as_ref()).collect();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].thought_signature.as_deref(), Some("sib-snake"));
 
+        // A completed choice accepts only trailing usage. A second
+        // signature spelling belongs to a separate response.
+        assert!(state.handle_event(event(&payload.to_string()), &mut fc_counter, false).is_empty());
+        assert!(state.finish_at_eof().is_empty());
+        let mut state = GoogleStreamState::new();
+        let mut fc_counter = 0;
         // camelCase sibling — the confirmed wire spelling.
         let payload = serde_json::json!({
             "candidates": [{
@@ -1216,6 +1271,7 @@ mod tests {
         let chunks: Vec<CompletionChunk> = state
             .handle_event(event(&payload.to_string()), &mut fc_counter, false)
             .into_iter()
+            .chain(state.finish_at_eof())
             .map(|r| r.expect("chunk emitted"))
             .collect();
         let calls: Vec<&ToolCall> = chunks.iter().filter_map(|c| c.tool_call.as_ref()).collect();
@@ -1451,24 +1507,54 @@ mod tests {
 
     #[tokio::test]
     async fn premature_eof_google_non_stop_terminal_is_not_duplicated() {
-        let frames = vec![
-            eof_wire(serde_json::json!({"candidates":[{"finishReason":"MAX_TOKENS"}],
-                "usageMetadata":{"candidatesTokenCount":4}})),
-            b"data: [DONE]\n\n".to_vec(),
-        ];
-        let chunks = decode_google_stream(
-            futures::stream::iter(frames.into_iter().map(Ok)),
+        use concerto_core::error::IncompleteReason;
+        for (done, first_stop) in [(false, None), (true, None), (true, Some("STOP"))] {
+            let mut frames = vec![
+                eof_wire(serde_json::json!({"candidates":[{"content":{"parts":[
+                    {"functionCall":{"name":"read","args":{"path":"note"}}}
+                ]},"finishReason":first_stop}]})),
+                eof_wire(serde_json::json!({"candidates":[{"finishReason":"MAX_TOKENS"}]})),
+                eof_wire(serde_json::json!({"usageMetadata":{"candidatesTokenCount":4}})),
+            ];
+            if done {
+                frames.push(b"data: [DONE]\n\n".to_vec());
+            }
+            let chunks = decode_google_stream(
+                futures::stream::iter(frames.into_iter().map(Ok)),
+                false,
+                CancellationToken::new(),
+            )
+            .collect::<Vec<_>>()
+            .await;
+            assert_eq!(chunks.len(), 1, "no partial tool, replay or second terminal");
+            let error = chunks[0].as_ref().unwrap_err();
+            assert!(matches!(
+                error,
+                ProviderError::IncompleteResponse { reason: IncompleteReason::OutputLimit, .. }
+            ));
+            assert_eq!(error.reported_usage().unwrap().completion_tokens, Some(4));
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_response_gemini_error_ends_at_done_even_on_open_transport() {
+        let error = eof_wire(serde_json::json!({"error":{"message":"private details"}}));
+        let mut chunks = decode_google_stream(
+            futures::stream::iter([Ok(error), Ok(b"data: [DONE]\n\n".to_vec())])
+                .chain(futures::stream::pending()),
             false,
             CancellationToken::new(),
-        )
-        .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
-        assert_eq!(chunks.len(), 1);
-        assert!(chunks[0].is_final);
-        assert_eq!(chunks[0].usage.as_ref().unwrap().completion_tokens, Some(4));
+        );
+        let result = chunks.next().await.unwrap().unwrap_err();
+        assert!(matches!(
+            result,
+            ProviderError::IncompleteResponse {
+                reason: concerto_core::error::IncompleteReason::Failed,
+                ..
+            }
+        ));
+        assert!(!result.to_string().contains("private details"));
+        assert!(matches!(futures::poll!(chunks.next()), std::task::Poll::Ready(None)));
     }
 
     #[tokio::test]
@@ -1568,41 +1654,66 @@ mod tests {
         crate::testing::assert_terminal_usage_contract(&chunks);
     }
 
-    /// ADR-48 §4: `finishReason` terminals other than `STOP` (e.g.
-    /// `MAX_TOKENS` / `SAFETY`) carry the usage captured from the same
-    /// chunk's `usageMetadata`.
     #[test]
-    fn stream_captures_usage_on_non_stop_finish() {
-        let mut state = GoogleStreamState::new();
-        let mut fc_counter = 0u64;
-        let event = |data: &str| crate::sse::SseEvent {
-            event: None,
-            data: Some(data.to_string()),
-            id: None,
-            keepalive: false,
-        };
+    fn incomplete_response_preserves_gemini_usage_on_non_stop_finish() {
+        use concerto_core::error::IncompleteReason;
+        for (payload, reason) in [
+            (serde_json::json!({"finishReason":false}), IncompleteReason::Malformed),
+            (serde_json::json!({"finishReason":"MAX_TOKENS"}), IncompleteReason::OutputLimit),
+            (serde_json::json!({"finishReason":"SAFETY"}), IncompleteReason::Filtered),
+            (
+                serde_json::json!({"finishReason":"MALFORMED_FUNCTION_CALL"}),
+                IncompleteReason::InvalidToolCall,
+            ),
+        ] {
+            let mut state = GoogleStreamState::new();
+            let data = serde_json::json!({
+                "candidates":[payload],
+                "usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":3}
+            });
+            let event = crate::sse::SseEvent {
+                event: None,
+                data: Some(data.to_string()),
+                id: None,
+                keepalive: false,
+            };
+            let mut next_call = 0;
+            assert!(state.handle_event(event, &mut next_call, false).is_empty());
+            let items = state.finish_at_eof();
+            assert_eq!(items.len(), 1);
+            let error = items[0].as_ref().unwrap_err();
+            assert!(matches!(error, ProviderError::IncompleteResponse {
+                reason: actual, ..
+            } if *actual == reason));
+            assert_eq!(
+                error.reported_usage(),
+                Some(CompletionUsage {
+                    prompt_tokens: Some(9),
+                    completion_tokens: Some(3),
+                    ..CompletionUsage::default()
+                })
+            );
+            assert!(state.finish_stream().is_empty());
+        }
+    }
 
-        let chunks: Vec<CompletionChunk> = state
-            .handle_event(
-                event(r#"{"candidates":[{"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":3}}"#),
-                &mut fc_counter,
-                false,
-            )
-            .into_iter()
-            .map(|r| r.expect("chunk emitted"))
-            .collect();
-        assert_eq!(chunks.len(), 1);
-        let terminal = chunks.last().expect("terminal chunk");
-        assert!(terminal.is_final);
-        assert_eq!(
-            terminal.usage,
-            Some(CompletionUsage {
-                prompt_tokens: Some(9),
-                completion_tokens: Some(3),
-                ..CompletionUsage::default()
-            })
-        );
-        crate::testing::assert_terminal_usage_contract(&chunks);
+    #[tokio::test]
+    async fn incomplete_response_rejects_blocked_prompts_without_candidates() {
+        let data = eof_wire(serde_json::json!({"promptFeedback":{"blockReason":"SAFETY"}}));
+        let result = decode_google_stream(
+            futures::stream::iter([Ok(data)]),
+            false,
+            CancellationToken::new(),
+        )
+        .collect::<Vec<_>>()
+        .await;
+        assert!(matches!(
+            result.as_slice(),
+            [Err(ProviderError::IncompleteResponse {
+                reason: concerto_core::error::IncompleteReason::Filtered,
+                ..
+            })]
+        ));
     }
 
     /// ADR-48 §4: a `usageMetadata` object with no token counts is not a

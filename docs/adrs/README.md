@@ -117,6 +117,7 @@ the 2026 remediation wave (33–63) keeps its genuine recent dates. Numbers 09,
 | [85](./ADR-85-compaction-instruction-continuity.md) | Compaction instruction continuity | 2026-11-14 | Accepted | Preserve conversational roles/text and active obligations through durable compaction and provider rendering; reject mandatory context that cannot fit. |
 | [86](./ADR-86-gemini-native-replay.md) | Gemini native response replay | 2026-11-15 | Accepted | Preserve bounded native parts alongside canonical messages, with terminal-only publication and explicit persistence. |
 | [87](./ADR-87-root-provider-transcript.md) | Root provider transcript persistence | 2026-11-16 | Proposed | Persist completed root turns and results independently of rendered summaries; annotate interrupted exchanges without fabricating execution evidence. |
+| [88](./ADR-88-project-settings-trust.md) | Project settings trust | 2026-12-21 | Accepted | Require an operator grant for the exact project and settings revision before applying guarded configuration. |
 
 > **Partial supersession note (2026-09-24):**
 > [ADR-71](./ADR-71-coordinator-supremacy.md) makes **scoped partial

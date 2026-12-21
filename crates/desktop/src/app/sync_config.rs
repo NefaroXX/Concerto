@@ -2,7 +2,41 @@
 //! effective configuration shared by the runtime.
 use super::*;
 
+fn same_endpoint(a: &concerto_config::ProviderConfig, b: &concerto_config::ProviderConfig) -> bool {
+    a.id == b.id
+        && a.provider == b.provider
+        && a.api_base == b.api_base
+        && a.keyring_key == b.keyring_key
+}
+
 impl App {
+    /// Provider IDs are profile-local. Only share a discovery result when
+    /// the operator row and the active project use the same destination.
+    pub(super) fn settings_uses_runtime_endpoint(&self, id: &str) -> bool {
+        let user = self.settings.providers.iter().find(|provider| provider.id == id);
+        let runtime = self.runtime_providers().iter().find(|provider| provider.id == id);
+        user.zip(runtime).is_some_and(|(a, b)| same_endpoint(a, b))
+    }
+
+    /// Drop in-flight result IDs before a different endpoint can reuse one.
+    fn retire_changed_discoveries(&mut self, next: &AppConfig) {
+        let providers = next.model_settings.as_ref().map(|s| s.providers.as_slice()).unwrap_or(&[]);
+        let retired: Vec<_> = self
+            .pending_refresh
+            .keys()
+            .filter(|id| {
+                let old = self.runtime_providers().iter().find(|p| &p.id == *id);
+                let new = providers.iter().find(|p| &p.id == *id);
+                !old.zip(new).is_some_and(|(a, b)| same_endpoint(a, b))
+            })
+            .cloned()
+            .collect();
+        for id in retired {
+            self.pending_refresh.remove(&id);
+            self.settings.end_provider_refresh(&id);
+        }
+    }
+
     /// Explicitly choosing an endpoint uses its own model. A specialist
     /// assignment cannot silently redirect the chat.
     pub(super) fn resolve_default_model(&self) -> String {
@@ -309,14 +343,20 @@ impl App {
         // consumes the new blueprint.
         let blueprint_unchanged = self.config.as_ref().and_then(|c| c.resolved_blueprint.as_ref())
             == reloaded.resolved_blueprint.as_ref();
-        if blueprint_unchanged && self.config.as_ref() == Some(&reloaded) {
-            // ADR-57 §3b: nothing changed — skip re-derivation. Self-induced
-            // events (our own saves) and project-layer overrides that leave
-            // the merged result unchanged become deterministic no-ops.
+        // A project override can hide a global edit. Reload the form even
+        // when the effective runtime happens to have stayed the same.
+        if blueprint_unchanged
+            && self.config.as_ref() == Some(&reloaded)
+            && self.global_config == reloaded_global
+        {
             self.config_broken = false;
             return;
         }
         self.config_broken = false;
+        self.retire_changed_discoveries(&reloaded);
+        if self.global_config != reloaded_global {
+            self.settings.sync_profile_fields(&reloaded_global);
+        }
         self.global_config = reloaded_global;
         self.config = Some(reloaded.clone());
         // Re-derive run-mode flags — the file is truth (ADR-57 §6).
@@ -347,16 +387,13 @@ impl App {
             }
         }
         let _ = self.terminal.set_config(reloaded.clone(), &self.current_theme);
-        // Provider rows first, then the derived caches: the row sync rebuilds
-        // the caches from the refreshed rows (and is a no-op while the user
-        // has in-flight edits, ADR-57 §3d); the cache-only refresh below then
-        // re-derives the pickers/Studio caches from the config even when the
-        // row sync was blocked. Neither the Settings form nor Studio drafts
-        // are ever rebuilt against in-flight edits.
-        self.settings.sync_providers_from_config(&reloaded);
-        self.settings.refresh_provider_cache_from_config(&reloaded);
-        self.settings.sync_display_from_config(&reloaded);
-        self.settings.sync_project_context_from_config(&reloaded);
+        // Settings and the Studio publish to the user profile. Project
+        // provider rows and policy overrides stay on the runtime side.
+        self.settings.sync_providers_from_config(&self.global_config);
+        self.settings.refresh_provider_cache_from_config(&self.global_config);
+        self.settings.sync_display_from_config(&self.global_config);
+        self.settings.sync_project_context_from_config(&self.global_config);
+        self.settings.sync_relationships_from_config(&self.global_config);
         self.orchestration_studio.sync_models(self.settings.cached_models_by_provider());
         self.refresh_effective_roots_from_config();
     }

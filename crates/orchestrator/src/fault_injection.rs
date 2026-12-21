@@ -492,7 +492,7 @@ async fn run_coordinator_with_cancel(
     cancel: CancellationToken,
 ) -> (Result<AgentOutput, OrchestratorError>, RunEvents, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("test workspace tempdir");
-    let mut rx = bus.subscribe();
+    let rx = bus.subscribe_durable();
     let session = concerto_core::ids::Ulid::new();
     let task = concerto_core::types::AgentTask::new(session, "fault-injection scenario");
     let context = AgentContext::new(concerto_core::types::SessionContext::new(
@@ -500,10 +500,7 @@ async fn run_coordinator_with_cancel(
         dir.path().to_owned(),
     ));
     let outcome = coordinator.run(task, context, cancel, None).await;
-    let mut events: RunEvents = Vec::new();
-    while let Ok(event) = rx.try_recv() {
-        events.push(event.kind.clone());
-    }
+    let events = crate::testing::finish_event_capture(rx);
     (outcome, events, dir)
 }
 
@@ -518,16 +515,13 @@ async fn run_scoped(
     dir: &std::path::Path,
     cp_json: Option<String>,
 ) -> (Result<AgentOutput, OrchestratorError>, RunEvents) {
-    let mut rx = bus.subscribe();
+    let rx = bus.subscribe_durable();
     let task =
         concerto_core::types::AgentTask::new_action_required(session_id, "fault-injection restart");
     let context =
         AgentContext::new(concerto_core::types::SessionContext::new(session_id, dir.to_owned()));
     let outcome = coordinator.run(task, context, CancellationToken::new(), cp_json).await;
-    let mut events = Vec::new();
-    while let Ok(event) = rx.try_recv() {
-        events.push(event.kind.clone());
-    }
+    let events = crate::testing::finish_event_capture(rx);
     (outcome, events)
 }
 
@@ -551,16 +545,13 @@ async fn run_resumed_in_dir(
     dir: &std::path::Path,
     cp_json: Option<String>,
 ) -> (Result<AgentOutput, OrchestratorError>, Vec<EventKind>) {
-    let mut rx = bus.subscribe();
+    let rx = bus.subscribe_durable();
     let session = concerto_core::ids::Ulid::new();
     let task = concerto_core::types::AgentTask::new(session, "fault-injection resume");
     let context =
         AgentContext::new(concerto_core::types::SessionContext::new(session, dir.to_owned()));
     let outcome = coordinator.run(task, context, CancellationToken::new(), cp_json).await;
-    let mut events = Vec::new();
-    while let Ok(event) = rx.try_recv() {
-        events.push(event.kind.clone());
-    }
+    let events = crate::testing::finish_event_capture(rx);
     (outcome, events)
 }
 

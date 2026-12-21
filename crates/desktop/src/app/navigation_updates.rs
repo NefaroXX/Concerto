@@ -59,10 +59,10 @@ impl App {
                 // page-entry path did.
                 if page == Page::Settings {
                     self.show_settings_modal = true;
-                    if let Some(config) = &self.config {
-                        self.settings.sync_relationships_from_config(config);
-                        self.settings.sync_providers_from_config(config);
-                    }
+                    // Settings publishes to the user profile. The effective
+                    // project route belongs to chat and must stay out of it.
+                    self.settings.sync_relationships_from_config(&self.global_config);
+                    self.settings.sync_providers_from_config(&self.global_config);
                     // ADR-43 — one lazy skill discovery pass the first time the
                     // surface opens. Discovery is blocking filesystem work, so
                     // it runs inside `Task::perform` (the same pattern as the

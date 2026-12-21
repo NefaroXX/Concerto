@@ -472,6 +472,44 @@ fn runtime_inspection_reads_saved_state_while_another_frontend_holds_the_lock() 
 }
 
 #[test]
+fn project_trust_controls_provider_selection_and_revokes_changed_files() {
+    let f = Fixture::new();
+    let project = f.dir.path().join("project");
+    let file = project.join(".concerto.toml");
+    let document = r#"[model_settings]
+global_default_model="fixture"
+[[model_settings.providers]]
+id="local-choice"
+name="test"
+provider="openai"
+model="fixture"
+api_base="https://project.invalid/v1"
+keyring_key="example-only"
+timeout_seconds=30
+"#;
+    std::fs::write(&file, document).unwrap();
+    let providers = ["providers", "list", "--json"];
+    let response = f.command(&providers);
+    assert!(!response.status.success());
+    assert!(String::from_utf8_lossy(&response.stderr).contains("workspace trust status"));
+    let status = f.success(&["workspace", "trust", "status", "--json"]);
+    assert!(!status.contains("project.invalid") && !status.contains("example-only"));
+    let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+    assert_eq!(status["guarded_keys"], serde_json::json!(["model_settings"]));
+    let revision = status["revision"].as_str().unwrap();
+    let approval = ["workspace", "trust", "approve", revision, "--json"];
+    f.success(&approval);
+    let selected: serde_json::Value = serde_json::from_str(&f.success(&providers)).unwrap();
+    assert_eq!(selected["default"]["provider_id"], "local-choice");
+    std::fs::write(&file, format!("{document}\n# new version\n")).unwrap();
+    assert!(!f.command(&providers).status.success());
+    assert!(!f.command(&approval).status.success());
+    f.success(&["workspace", "trust", "revoke"]);
+    std::fs::write(&file, document).unwrap();
+    assert!(!f.command(&providers).status.success());
+}
+
+#[test]
 fn workspace_recursive_search_and_line_ranges_need_no_provider() {
     let fixture = Fixture::new();
     let root = fixture.dir.path().join("project");
@@ -579,4 +617,52 @@ fn workspace_stdin_edits_are_exact_and_bad_language_targets_are_explicit() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("Rust (.rs)"));
     let output = fixture.command(&["workspace", "hover", "notes.txt", "-1", "0"]);
     assert!(!output.status.success());
+}
+
+#[test]
+fn workspace_patterns_match_explicit_files_directories_and_paths_without_a_provider() {
+    let fixture = Fixture::new();
+    let root = fixture.dir.path().join("project");
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(root.join("src/lib.rs"), "π Fn build() {}\nfn Build2() {}\n").unwrap();
+    std::fs::write(root.join("notes.txt"), "fn build() {}").unwrap();
+    let run =
+        |args: &[&str]| serde_json::from_str::<serde_json::Value>(&fixture.success(args)).unwrap();
+    for scope in [vec!["src/lib.rs"], vec![".", "--recursive", "--glob", "*.rs"]] {
+        let mut args = vec![
+            "workspace",
+            "search",
+            r"fn\s+build\d*\(",
+            "--regex",
+            "--ignore-case",
+            "--max-results",
+            "1",
+            "--json",
+        ];
+        args.extend(scope);
+        let result = run(&args);
+        assert_eq!(result["truncated"], true, "{result}");
+        let hits = result["matches"].as_array().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["path"], "src/lib.rs");
+        assert_eq!(hits[0]["column"], 3);
+        assert_eq!(hits[0]["line"], 1);
+    }
+    let paths = run(&[
+        "workspace",
+        "search",
+        r"LIB\.RS$",
+        "src",
+        "--recursive",
+        "--paths",
+        "--regex",
+        "--ignore-case",
+        "--json",
+    ]);
+    assert_eq!(paths["matches"], serde_json::json!([{"path":"src/lib.rs"}]));
+    assert_eq!(paths["bytes_read"], 0);
+    let bad = fixture.command(&["workspace", "search", "(", "src/lib.rs", "--regex"]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("search pattern"));
+    assert!(!fixture.config_path().exists());
 }

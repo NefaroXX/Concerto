@@ -190,6 +190,11 @@ impl From<OrchestratorError> for ClassifiedFailure {
                 code = "INVALID_TASK_GRAPH".to_string();
                 user_message = format!("The task graph is invalid: {reason}");
             }
+            OrchestratorError::SpendLimit { reason } => {
+                audience = FailureAudience::User;
+                code = "BUDGET_EXHAUSTED".to_string();
+                user_message = format!("Session spend cap reached. {reason}");
+            }
             OrchestratorError::NoBudgetForDelegation => {
                 audience = FailureAudience::User;
                 code = "BUDGET_EXHAUSTED".to_string();
@@ -277,6 +282,21 @@ impl From<OrchestratorError> for ClassifiedFailure {
                     code = "PROVIDER_SERIALIZATION".to_string();
                     user_message =
                         format!("The model provider response could not be parsed: {message}");
+                }
+                ProviderError::IncompleteResponse { reason, .. } => {
+                    use crate::error::IncompleteReason;
+                    audience = FailureAudience::User;
+                    code = match reason {
+                        IncompleteReason::OutputLimit => "PROVIDER_OUTPUT_LIMIT",
+                        IncompleteReason::Filtered => "PROVIDER_RESPONSE_FILTERED",
+                        IncompleteReason::Paused => "PROVIDER_TURN_PAUSED",
+                        IncompleteReason::InvalidToolCall => "PROVIDER_INVALID_TOOL_CALL",
+                        IncompleteReason::Failed => "PROVIDER_RESPONSE_FAILED",
+                        IncompleteReason::Malformed => "PROVIDER_MALFORMED_RESPONSE",
+                        IncompleteReason::Unknown => "PROVIDER_INCOMPLETE_RESPONSE",
+                    }
+                    .into();
+                    user_message = reason.to_string();
                 }
                 ProviderError::InvalidResponse(message) => {
                     audience = FailureAudience::User;
@@ -593,6 +613,7 @@ mod tests {
             ProviderError::StreamTransport("connection reset mid-stream".into()),
             ProviderError::Timeout { phase: "connect", timeout: std::time::Duration::from_secs(1) },
             ProviderError::Serialization("bad json".into()),
+            ProviderError::incomplete_response(crate::error::IncompleteReason::OutputLimit, None),
             ProviderError::InvalidResponse("malformed".into()),
             ProviderError::Other("vendor hiccup".into()),
             ProviderError::RetryExhausted {

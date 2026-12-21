@@ -60,8 +60,11 @@ for competing edits before publishing the approved result.
 a diff viewer, an in-app code editor, an integrated terminal panel, a memory
 explorer and graph, an agent graph, settings, an orchestration studio, a tool
 activity log, and a spend log. The `concerto-cli` ratatui 0.30 TUI provides an
-independent chat, approvals, diff review, provider setup, and single/multi-agent
-execution.
+chat, approvals, diff review and provider setup. Both interfaces use the
+same conversation controller. Type `/ask Where is this setting used?` to
+inspect files or `/plan Add a request timeout` for an advisory plan.
+[Read-only turns](docs/cli-settings.md#inspection-and-planning) leave
+pending execution checkpoints in place.
 
 **Single- and multi-agent execution.** A streaming plan/act/observe loop with
 bounded continuation, cancellation, cycle detection, and recoverable-error
@@ -319,7 +322,7 @@ status code an external orchestrator can branch on
 ```bash
 concerto run [PROMPT] [-p|--project DIR] [-m|--multi-agent] [-f|--fast] \
     [--new | --resume ID|active] [--provider ID] [--model MODEL] \
-    [--read-only | --plan] \
+    [--read-only | --plan] [--file PATH]... \
     [--json] [--approvals deny|auto] [--timeout SECS] [--run-id LABEL] \
     [--events-json PATH] [--report-path FILE]
 ```
@@ -340,9 +343,20 @@ concerto run --plan --resume "$(jq -er .session_id analysis.json)" "Plan a fix f
 concerto sessions list --json
 ```
 
+Use `concerto sessions search "parser"` to find an earlier discussion.
+`concerto sessions fork ID --through 4` creates a new conversation from the
+first four messages, leaving the original and the files in place. Read the
+[recovery guide](docs/cli-settings.md#reading-test-results-and-recovering-a-run)
+for interpreting the `verification` results in JSON and resuming a failed test.
+
 Use `--resume active` to require a current session. A missing session, wrong
 project or unreadable history stops the run before a provider request.
 See [session commands](docs/cli-settings.md#session-selection) for details.
+
+**Selecting context.** Use `--file` once per project file or line range.
+For example, `concerto run --read-only --file 'Cargo.toml#L1-L15' --file README.md "Compare the project metadata"`.
+The selected text goes to the model for this turn under the project's
+read policy. See [file limits and privacy](docs/cli-settings.md#attaching-project-files).
 
 **Inspecting a project.** Use `run --read-only` for questions or `run --plan`
 for an advisory proposal. Both allow recursive text and path searches,
@@ -355,7 +369,9 @@ a separate work request. See
 To inspect files locally without choosing a provider, run
 `concerto workspace search "AgentLoop" crates --recursive --json` or
 `concerto workspace read Cargo.toml --lines 1-25 --json`. Check `complete`
-before relying on an empty search. See the
+before relying on an empty search. Add `--regex` to match patterns,
+`--ignore-case` for case-insensitive matching, or `--glob '*.rs'` to narrow
+a directory search to Rust files. See the
 [search limits](docs/cli-settings.md#workspace-files-and-context).
 
 **Choosing a model for one turn.** Run `concerto providers list --json`
@@ -388,6 +404,11 @@ for specialist assignments and fallback behavior.
   [Interrupted runs](docs/cli-settings.md#interrupted-runs) retain the session
   ID once available and report observed usage and single-agent edits.
   Inspect the workspace before retrying an interrupted action.
+- **[Session spending](docs/cli-settings.md#session-spending)** is estimated
+  across resumes. Set `session_spend_cap_usd` to a positive amount. The
+  default multi-agent multiplier is 3. Set `multi_agent.spend_cap_multiplier`
+  to `1.0` for the same limit across modes. A response can exceed its
+  estimate. The next request stops if the balance is exhausted.
 - **Observability for orchestrators.** Three opt-in, file-based side channels —
   stdout stays reserved for the single result object. A value starting with
   `-` is rejected for all three (mid-form missing-value guard), and
@@ -474,14 +495,23 @@ jq '.tool_calls | length' /tmp/run.json             # per-call trace ([] for mul
 
 ## Configuration
 
-Configuration is layered in this order:
+Concerto loads built-in defaults, your profile (`~/.config/concerto/config.toml`
+on Linux), allowed project settings, then `CONCERTO_*` environment overrides.
+Shell settings, shell security and project approvals come from the profile.
 
-1. built-in defaults;
-2. the platform configuration file — `~/.config/concerto/config.toml` on Linux;
-3. a project-root `.concerto.toml` file;
-4. `CONCERTO_*` environment overrides (env always wins).
+**Review project settings before sending a prompt.** A repository can
+include a `.concerto.toml` that selects a provider, activates extensions
+or changes tool permissions. Run `concerto workspace trust status` and
+inspect the file. If you trust it, use
+`concerto workspace trust approve REVISION` with the revision you reviewed.
+Each approval covers one project directory and the exact file bytes.
+Use `concerto workspace trust revoke` to remove it. See
+[project settings and trust](docs/cli-settings.md#project-settings-and-trust).
 
-The `CONCERTO_` prefix is the only recognized environment override prefix.
+[Project instructions](docs/cli-settings.md#project-instructions) are
+opt-in. When enabled, Concerto reads regular user and project `AGENTS.md`
+files into a shared 32 KiB prompt section by default. Check the files
+before enabling this for unfamiliar projects.
 
 The optional `project_roots` list restricts which project directories can be
 opened. Set it as an array in the config file

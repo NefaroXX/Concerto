@@ -18,21 +18,32 @@ def smoke(binary):
         root = Path(directory)
         project = root / "project"
         project.mkdir()
-        (project / ".concerto.toml").write_text(
+        prices = (
             '[cache_pricing."fixture / model"]\n'
             'version = "smoke-v1"\ninput = 3.0\noutput = 15.0\n'
-            'cache_read = 0.3\nwrites_charged_as_input = true\n',
-            encoding="utf-8",
+            'cache_read = 0.3\nwrites_charged_as_input = true\n'
         )
-        environment = dict(os.environ, XDG_DATA_HOME=str(root / "data"),
+        settings = project / ".concerto.toml"
+        settings.write_text(prices, encoding="utf-8")
+        environment = dict(os.environ, HOME=str(root), XDG_DATA_HOME=str(root / "data"),
                            XDG_CONFIG_HOME=str(root / "config"))
 
+        def invoke(*arguments, check=True):
+            result = subprocess.run(
+                [str(binary), "--project", str(project), *arguments],
+                env=environment, cwd=project, text=True, capture_output=True, timeout=30,
+            )
+            if check and result.returncode != 0:
+                raise RuntimeError(f"{arguments} failed ({result.returncode}) {result.stderr}")
+            return result
+
         def cli(*arguments):
-            return subprocess.run(
-                [str(binary), "--project", str(project), "sessions", *arguments],
-                env=environment, cwd=project, text=True, capture_output=True,
-                check=True, timeout=30,
-            ).stdout
+            return invoke("sessions", *arguments).stdout
+
+        # Only the synthetic document and isolated user profile belong to this test.
+        profile = Path(invoke("config", "path", "--global").stdout.strip()).resolve()
+        if profile != (root / "config/concerto/config.toml").resolve():
+            raise RuntimeError("cache smoke requires an isolated XDG profile")
 
         # Let the application initialize and migrate its own isolated database.
         cli("list")
@@ -69,6 +80,14 @@ def smoke(binary):
 
             event(1, "ProviderCallFinished", call)
             database.commit()
+            refused = invoke("sessions", "cache", session_id, "--json", check=False)
+            assert refused.returncode == 1 and "workspace trust status" in refused.stderr, refused
+            status = json.loads(invoke("workspace", "trust", "status", "--json").stdout)
+            if (status["guarded_keys"] != ["cache_pricing"] or status["approved"]
+                    or Path(status["project"]) != project.resolve()
+                    or settings.read_text(encoding="utf-8") != prices):
+                raise RuntimeError("unexpected fixture settings or grant")
+            invoke("workspace", "trust", "approve", status["revision"], "--json")
             measured = json.loads(cli("cache", session_id, "--json"))
             assert measured["token_hit_rate"] == 0.9, measured
             assert measured["measurement_coverage"] == 1.0, measured

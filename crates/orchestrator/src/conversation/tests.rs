@@ -1,6 +1,48 @@
 use super::*;
 use concerto_core::types::{AgentCompletionStatus, TaskId};
 
+#[test]
+fn project_trust_rejects_new_prompts_and_follow_ups_after_revocation() {
+    use concerto_config::project_trust::{set_approval, status};
+    let dir = tempfile::tempdir().unwrap();
+    let global = dir.path().join("config.toml");
+    let project_dir = dir.path().join("project");
+    std::fs::create_dir(&project_dir).unwrap();
+    std::fs::write(project_dir.join(".concerto.toml"), "[project_context]\nenabled=true").unwrap();
+    let current = status(&global, &project_dir).unwrap();
+    set_approval(&global, &project_dir, current.revision.as_deref()).unwrap();
+    let config = concerto_config::load_config(Some(&global), Some(&project_dir)).unwrap();
+    set_approval(&global, &project_dir, None).unwrap();
+    let options = ConversationOptions { project_dir, provider_id: None, model: None, fast: true };
+    let mut controller = ConversationController::default();
+    for active in [false, true] {
+        let _turn = active.then(|| start(&mut controller, "existing turn"));
+        let result = controller.submit_configured("private prompt".into(), &config, &options);
+        assert!(matches!(result, Err(ref message) if message.contains("workspace trust status")));
+        assert_eq!(controller.is_running(), active);
+    }
+}
+
+#[test]
+fn project_trust_keeps_follow_ups_on_the_original_settings_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let global = dir.path().join("config.toml");
+    let options = ConversationOptions {
+        project_dir: dir.path().into(),
+        provider_id: None,
+        model: None,
+        fast: true,
+    };
+    let mut controller = ConversationController::default();
+    let turn = start(&mut controller, "original");
+    std::fs::write(dir.path().join(".concerto.toml"), "[display]\nreduced_motion=true").unwrap();
+    let new_config = concerto_config::load_config(Some(&global), Some(dir.path())).unwrap();
+    let result = controller.submit_configured("new private prompt".into(), &new_config, &options);
+    assert!(matches!(result, Err(ref msg) if msg.contains("changed during this turn")));
+    assert!(controller.settle(&completion(&turn, concerto_core::ids::new_id())));
+    assert!(controller.active_project_source.is_none());
+}
+
 fn start(controller: &mut ConversationController, input: &str) -> ConversationTurn {
     match controller.submit(input.to_owned()) {
         Ok(Submission::Start(turn)) => turn,
@@ -31,6 +73,78 @@ fn completion(turn: &ConversationTurn, session_id: Ulid) -> ConversationCompleti
             recording_integrity: None,
         }),
     }
+}
+
+#[test]
+fn interactive_inspection_parsing_preserves_the_task_and_rejects_empty_commands() {
+    for input in ["/ask", "/PLAN\n ", "/read-only:", "/plan: "] {
+        let mut state = ConversationController::default();
+        assert!(state.submit(input.to_owned()).is_err());
+        assert!(!state.is_running());
+    }
+    for (input, mode) in [
+        (" /aSk   check", InspectionMode::ReadOnly),
+        ("/read-only\ncheck", InspectionMode::ReadOnly),
+        ("/PLAN:check", InspectionMode::Plan),
+    ] {
+        let mut state = ConversationController::default();
+        let turn = start(&mut state, input);
+        assert_eq!(turn.input, "check");
+        assert_eq!(turn.inspection(), Some(mode));
+        assert_eq!(state.inspection(), Some(mode));
+    }
+    for input in ["explain /plan", "/plan/archive", "/ask_user", "ordinary"] {
+        let mut state = ConversationController::default();
+        let turn = start(&mut state, input);
+        assert_eq!(turn.input, input);
+        assert_eq!(turn.inspection(), None);
+        assert!(state.submit("/plan must be read-only".into()).is_err());
+    }
+}
+
+#[test]
+fn interactive_inspection_keeps_the_original_checkpoint_and_limits_modes_to_a_turn() {
+    let mut state = ConversationController::default();
+    let session = Ulid::new();
+    state.select_session(Some(session));
+    state.checkpoint_json = Some("pending-work".into());
+    let turn = start(&mut state, "/plan investigate");
+    assert!(state.submit("/ask change mode".into()).is_err());
+    assert!(matches!(state.submit("more detail".into()), Ok(Submission::Delivered)));
+    assert!(state.settle(&completion(&turn, session)));
+    assert_eq!(state.inspection(), None);
+    let next = start(&mut state, "Continue");
+    assert_eq!(next.inspection(), None);
+    assert_eq!(next.checkpoint_json.as_deref(), Some("pending-work"));
+}
+
+#[tokio::test]
+async fn interactive_inspection_preserves_restricted_retries_on_failure() {
+    use crate::harness_service::DenyApprovalSink;
+    use crate::services::ServicesBuilder;
+    use concerto_sessions::SqliteSessionStore;
+    let root = tempfile::tempdir().unwrap();
+    let store = SqliteSessionStore::connect_path(&root.path().join("sessions.db")).await.unwrap();
+    let services =
+        ServicesBuilder::new(EventBus::new(32), Default::default(), Arc::new(DenyApprovalSink))
+            .with_session_manager(Arc::new(ProjectSessionManager::from_store(Arc::new(store))))
+            .build_for(Some(InspectionMode::Plan));
+    let mut state = ConversationController::default();
+    state.checkpoint_json = Some("pending".into());
+    let turn = start(&mut state, "/plan missing provider");
+    state.submit("describe edits".into()).unwrap();
+    let options = ConversationOptions {
+        provider_id: Some("missing".into()),
+        model: None,
+        project_dir: root.path().into(),
+        fast: false,
+    };
+    let outcome = turn.execute(options, services).await;
+    assert!(outcome.result.is_err());
+    assert_eq!(outcome.undelivered, ["/plan describe edits"]);
+    assert!(state.settle(&outcome));
+    assert_eq!(state.checkpoint_json.as_deref(), Some("pending"));
+    assert!(!root.path().join(".git").exists());
 }
 
 #[tokio::test]

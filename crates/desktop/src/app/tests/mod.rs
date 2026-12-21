@@ -332,6 +332,197 @@ fn apply_reloaded_config_rederives_on_differing_config() {
     assert!(!app.config_broken);
 }
 
+fn desktop_profile(route: &str, project: bool) -> AppConfig {
+    let mut profile = AppConfig::default();
+    let models = profile.model_settings.get_or_insert_with(Default::default);
+    models.providers = vec![ProviderConfig {
+        id: "fixture".into(),
+        provider: "openai".into(),
+        model: route.into(),
+        api_base: Some(format!("https://{route}.invalid/v1")),
+        ..Default::default()
+    }];
+    models.global_default_model = Some(route.into());
+    profile.display.reduced_motion = project;
+    profile.project_context = Some(concerto_config::ProjectContextConfig {
+        enabled: project,
+        max_bytes: Some(if project { 2048 } else { 4096 }),
+        ..Default::default()
+    });
+    profile
+}
+
+#[test]
+fn settings_scope_uses_global_rows_on_reload_navigation_and_discard() {
+    let (mut app, _) = App::new();
+    let global = desktop_profile("operator", false);
+    let project = desktop_profile("checkout", true);
+    app.apply_reloaded_config(global.clone(), project.clone());
+    for action in
+        [None, Some(Message::Navigate(Page::Settings)), Some(Message::SettingsDiscardConfirmed)]
+    {
+        if let Some(action) = action {
+            let _ = app.update(action);
+        }
+        assert_eq!(app.runtime_providers()[0].model, "checkout");
+        assert!(app.reduced_motion);
+        let published = app.settings.to_config(&app.global_config);
+        assert_eq!(
+            published.model_settings.as_ref().unwrap().providers,
+            global.model_settings.as_ref().unwrap().providers
+        );
+        assert_eq!(app.settings.global_default_model.as_deref(), Some("operator"));
+        assert!(!app.settings.project_context_enabled);
+        assert_eq!(app.settings.project_context_max_bytes_input, "4096");
+        assert!(!published.display.reduced_motion);
+    }
+}
+
+#[test]
+fn settings_scope_refreshes_global_rows_even_when_a_project_masks_the_change() {
+    let (mut app, _) = App::new();
+    let project = desktop_profile("checkout", true);
+    app.apply_reloaded_config(desktop_profile("first", false), project.clone());
+    let mut revised = desktop_profile("second", false);
+    revised.session_spend_cap_usd = Some(3.5);
+    revised.memory.enabled = false;
+    app.apply_reloaded_config(revised, project);
+    let saved = app.settings.to_config(&app.global_config);
+    assert_eq!(saved.session_spend_cap_usd, Some(3.5));
+    assert!(!saved.memory.enabled);
+    assert_eq!(app.settings.project_context_max_bytes_input, "4096");
+    assert_eq!(app.runtime_providers()[0].model, "checkout");
+    assert_eq!(app.global_config.model_settings.as_ref().unwrap().providers[0].model, "second");
+    assert_eq!(app.settings.providers[0].model, "second");
+    assert_eq!(app.settings.global_default_model.as_deref(), Some("second"));
+}
+
+#[test]
+fn settings_scope_discard_restores_budget_permissions_and_extension_toggles() {
+    let mut profile = desktop_profile("operator", false);
+    profile.session_spend_cap_usd = Some(4.0);
+    let mut state = crate::views::settings::State::from_config(&profile);
+    state.settings_dirty = true;
+    state.project_context_dirty = true;
+    state.project_context_max_bytes_input = "12345".to_string();
+    state.session_spend_cap_usd.clear();
+    state.mcp_enabled = true;
+    state.skills_enabled = true;
+    state.policy_time_window_enabled = true;
+    state.discard_edits(&profile);
+    let published = state.to_config(&profile);
+    assert_eq!(published.session_spend_cap_usd, Some(4.0));
+    assert!(!published.mcp.as_ref().unwrap().enabled);
+    assert!(!published.skills.as_ref().unwrap().enabled);
+    assert!(published.policy.as_ref().unwrap().time_window.is_none());
+    assert_eq!(state.project_context_max_bytes_input, "4096");
+}
+
+#[test]
+fn settings_scope_persists_drafts_only_after_a_successful_user_profile_save() {
+    let (mut app, _) = App::new();
+    let mut global = desktop_profile("operator", false);
+    global.policy = Some(concerto_config::PolicyConfig {
+        rules: Vec::new(),
+        time_window: None,
+        approval_timeout_secs: Some(81),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("profile.toml");
+    concerto_config::save_config(&global, &profile).unwrap();
+    let original = std::fs::read(&profile).unwrap();
+    app.apply_reloaded_config(global, desktop_profile("checkout", true));
+    app.settings.settings_dirty = true;
+    app.settings.relationship_dirty = true;
+    app.settings.relationship_rules = vec![concerto_config::AgentRelationshipConfig {
+        from: "planner".into(),
+        to: "coder".into(),
+        relationship: "supervises".into(),
+        max_cycles: None,
+    }];
+    for bad in ["NaN", "inf", "-1", "0", "oops"] {
+        app.settings.session_spend_cap_usd = bad.into();
+        assert!(!app.save_settings_to(Some(&profile)));
+        assert!(app.settings.settings_save_error.is_some());
+        assert!(!app.settings.settings_saved_notice);
+        assert!(app.settings.settings_dirty && app.settings.relationship_dirty);
+        assert_eq!(std::fs::read(&profile).unwrap(), original);
+    }
+    app.settings.session_spend_cap_usd = "4.75".into();
+    // Both an unavailable profile directory and a real I/O error must
+    // preserve the draft and avoid showing a successful save.
+    for invalid in [None, Some(dir.path())] {
+        assert!(!app.save_settings_to(invalid));
+        assert!(!app.settings.settings_saved_notice);
+        assert!(app.settings.settings_dirty && app.settings.relationship_dirty);
+        assert_eq!(app.settings.session_spend_cap_usd, "4.75");
+    }
+    assert!(app.save_settings_to(Some(&profile)), "{:?}", app.settings.settings_save_error);
+    assert!(app.settings.settings_saved_notice);
+    assert!(app.settings.settings_save_error.is_none());
+    assert!(!app.settings.settings_dirty && !app.settings.relationship_dirty);
+    let saved = concerto_config::load_global_config(Some(&profile)).unwrap();
+    assert_eq!(saved.session_spend_cap_usd, Some(4.75));
+    assert_eq!(saved.multi_agent.unwrap().relationships, app.settings.relationship_rules);
+    assert_eq!(saved.model_settings.unwrap().providers[0].model, "operator");
+    assert_eq!(saved.policy.unwrap().approval_timeout_secs, Some(81));
+    assert_eq!(app.runtime_providers()[0].model, "checkout");
+}
+
+#[test]
+fn settings_scope_validation_rejects_bad_numbers_without_coercing_them_to_defaults() {
+    use crate::views::settings::AdvancedField;
+    let mut state = crate::views::settings::State::from_config(&desktop_profile("operator", false));
+    for (field, invalid, valid) in [
+        (AdvancedField::ProjectContextMaxBytes, "1048577", "1048576"),
+        (AdvancedField::ProjectContextUpdateFrequency, "0", ""),
+        (AdvancedField::AuditRetentionDays, "NaN", "30"),
+        (AdvancedField::ObservabilityPrometheusPort, "65536", "8080"),
+        (AdvancedField::ContextRetainUserTurns, "-3", "6"),
+        (AdvancedField::MemorySummaryRetentionDays, "144444", "0"),
+        (AdvancedField::SessionSpendCapUsd, "9e999", "1.5"),
+    ] {
+        let _ = state.update(SettingsMessage::AdvancedFieldChanged(field, invalid.into()));
+        assert!(state.validate_settings_inputs().is_err(), "{field:?}");
+        let _ = state.update(SettingsMessage::AdvancedFieldChanged(field, valid.into()));
+        state.validate_settings_inputs().unwrap();
+    }
+    let settings = state.to_config(&AppConfig::default());
+    let context = settings.project_context.unwrap();
+    assert_eq!(context.update_frequency, 1);
+    assert_eq!(context.max_bytes, Some(1048576));
+}
+
+#[test]
+fn settings_scope_isolates_model_refreshes_under_a_shared_provider_id() {
+    let (mut app, _) = App::new();
+    let user = desktop_profile("operator", false);
+    app.apply_reloaded_config(user.clone(), desktop_profile("first", true));
+    app.pending_refresh.insert("fixture".into(), 1);
+    app.settings.begin_provider_refresh("fixture");
+    app.apply_reloaded_config(user.clone(), desktop_profile("second", true));
+    assert!(!app.pending_refresh.contains_key("fixture"));
+    let result = |request_id| {
+        Message::Settings(SettingsMessage::ProviderModelsRefreshed {
+            provider_id: "fixture".into(),
+            request_id,
+            result: Ok(vec!["only-on-second".into()]),
+        })
+    };
+    let _ = app.update(result(1));
+    assert!(app.runtime_providers()[0].cached_models.is_empty());
+    app.pending_refresh.insert("fixture".into(), 2);
+    let _ = app.update(result(2));
+    assert_eq!(app.runtime_providers()[0].cached_models, ["only-on-second"]);
+    assert!(app.settings.providers[0].cached_models.is_empty());
+    assert!(!app.settings.refreshing_providers.contains("fixture"));
+    let _ = app.update(Message::Settings(SettingsMessage::ProviderModelsRefreshRequested(
+        "fixture".into(),
+    )));
+    assert!(app.settings.provider_refresh_errors.contains_key("fixture"));
+    assert!(!app.pending_refresh.contains_key("fixture"));
+}
+
 #[test]
 fn apply_reloaded_config_refreshes_settings_provider_rows() {
     let (mut app, _) = App::new();
@@ -1150,6 +1341,22 @@ fn project_dir_picker_opens_and_cancels() {
     assert_eq!(app.project_dir_input, app.project_dir.to_string_lossy());
     let _ = app.update(Message::ProjectDirCancel);
     assert!(!app.show_dir_picker);
+}
+
+#[test]
+fn project_trust_failed_switch_keeps_the_active_project_and_forgets_the_pending_session() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".concerto.toml"), "[project_context]\nenabled=true").unwrap();
+    let (mut app, _) = App::new();
+    let current = app.project_dir.clone();
+    let id = concerto_core::ids::new_id();
+    app.conversation.select_session(Some(id));
+    app.pending_tree_session = Some(concerto_core::ids::new_id().to_string());
+    let _ = app.switch_project_dir(dir.path());
+    assert_eq!(app.project_dir, current);
+    assert_eq!(app.conversation.session_id, Some(id));
+    assert!(app.pending_tree_session.is_none());
+    assert!(app.toasts.has_toasts());
 }
 
 #[test]

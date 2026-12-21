@@ -21,10 +21,18 @@ preflight, request construction, cancellation, checkpoint state and stale
 completion rejection have one implementation. Renderers retain widget state,
 keyboard handling, native dialogs and approval presentation.
 
-Interactive messages always address the coordinator. Users do not select a
-single/multi-agent mode to move between discussion and work. Typed conversation
-history accompanies each message; the coordinator chooses whether to answer
-or use its tools. Headless execution retains its explicit mode contract.
+Ordinary interactive messages address the coordinator. It sees the typed
+conversation history and chooses whether to answer or use tools.
+
+**Amendment, 2026-12-21.** The shared controller also recognizes `/ask`,
+`/read-only` and `/plan` at the beginning of user input. These use the
+inspection runner and selected provider directly. Neither specialist
+setup nor a work checkpoint participates. Session restoration at startup
+loads only existing sessions. Inspection disables Git initialization on
+both new and resumed sessions. A follow-up queued during inspection uses
+the same restriction, including a recovered draft. Switching modes
+requires a separate submission after the turn settles. The headless CLI
+keeps its explicit flags.
 
 An unfinished checkpoint stays attached to its conversation. A follow-up
 re-enters the coordinator with the original objective, graph and history.

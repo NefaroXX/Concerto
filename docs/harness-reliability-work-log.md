@@ -4273,3 +4273,371 @@ user workflows in the [harness review](harness-review.md).
   cases and 13 Python checks. Both supply-chain gates passed. The direct
   core use of `ignore` changed no resolved versions. All 68 H28 warnings
   matched the H54 run.
+
+## 2026-12-21 — H57, project configuration trust before attachments
+
+- Closed the provider override demonstrated in `h57-before.log`. A project
+  needs approval for its exact bytes and canonical directory before it can
+  choose a route, change policy, enable extensions or raise limits. Added
+  `workspace trust status`, `approve REVISION` and `revoke`. Only the
+  user profile supplies grants. Covered inline TOML so global-only
+  orchestration keys stay global. ADR-88 explains the compatibility change.
+- Added a shared regular-file opener. Bound the single settings read and
+  refuse links, directories and special files. Prevent generic settings
+  writes from restoring stale grants. Keep approval records out of settings
+  output. Check the current source and grants at interactive submission and
+  again at the shared runtime. Preserve the active project, pending draft
+  and session if switching fails.
+- All 150 initial focused tests and the expanded set of 152 passed, including
+  separate desktop and TUI switch regressions. Repeated the offline provider
+  experiment. The project route was rejected before approval, accepted for
+  the reviewed bytes, then rejected on a change. A stale digest failed.
+  Revocation worked with a malformed project file and denied the original
+  document after restoration. Removing it restored the user route. See
+  `h57-after.log` and `h57-focused2.log` under `target/harness-reliability/`.
+
+### GitHub runner status
+
+- The first macOS job on #390 (`156821260350`) was cancelled without a
+  runner or any test steps. The check annotations reported Apple Silicon
+  runner capacity and failure to acquire a hosted runner. Kept the merge
+  blocked pending a successful run of the same check.
+
+### H57 full-suite corrections
+
+- The first run stopped in the configuration tests. One additional case
+  expected a project to raise a $1 cap to $2 without review. Retained the
+  precedence assertion after approval. Added rejection before review and
+  an allowed $0.50 limit that leaves the global $1 value intact. All 284
+  configuration tests passed.
+- The second run passed the Rust suite and stopped in the cache smoke test.
+  Its synthetic project supplied unapproved prices. The smoke now checks
+  that the CLI refuses those prices, verifies the isolated user profile
+  and exact synthetic input, then grants only that fixture revision and
+  performs all existing cost and coverage assertions. The standalone smoke
+  passed. Started the complete `h57-ci3` rerun.
+
+### Linked instruction file investigation
+
+- With instruction loading explicitly enabled in a test profile, linked
+  the isolated project's `AGENTS.md` to a synthetic marker in its parent.
+  The read-only CLI sent that marker to the local test provider. No private
+  file or external endpoint was involved. A separate regular file showed
+  multibyte content counted in characters against a byte setting. See
+  `target/harness-reliability/h58-before.log`. Prioritized H58 before H56.
+
+### H57 verification
+
+- Committed the implementation and regression tests as `fd40db3`.
+  The final `h57-ci3` run passed all 18 stages. Rechecked 885 source and
+  configuration inputs. Rust reported 6,345 passed, zero failed and 17
+  ignored. All 65 benchmark smoke cases across nine targets and all 13
+  Python tests passed.
+- Rust and Clippy treated warnings as errors. Both supply-chain checks
+  and the complete audit gate passed. Compared the 68 duplicate-version
+  warnings with the H55 run and H28 tracking. No additions, removals or
+  suppressions. The two new direct platform bindings were already in the
+  lockfile. See ADR-88 for the operator procedure and its limits.
+
+## 2026-12-21 — H58, instruction file scope and size limits
+
+- Replaced unbounded reads with a regular-file check and one lookahead
+  byte per source. Enforced a shared UTF-8 byte limit including headings,
+  paths and truncation markers. A short source frees room for the other.
+  The default is 32 KiB, capped at 1 MiB. Empty and missing files clear
+  their own entries. A failed refresh preserves each usable source
+  independently. No update reminder for a failed or partial project file.
+- All 48 initial focused tests passed. The isolated read-only CLI included
+  both instruction markers once, used 599 of 600 bytes, then refused the
+  linked file without making another request. Work-mode regression tests
+  check that valid global rules remain on the wire. See `h58-after.log`.
+- Reproduced a separate path mismatch. A literal `~/rules/AGENTS.md`
+  inside the checkout supplied the global instructions instead of the
+  operator's home file (`h58-home-before.log`). Expanded the home path in
+  the shared loader and rejected other relative paths. Updated the desktop
+  labels and operator docs. Invalid file locations, budgets and reminder
+  intervals cannot replace a valid saved profile.
+
+### GitHub runner recovery
+
+- Windows passed on #390. Retried only the unassigned macOS job on the
+  same revision `c100be7`. Replacement job `156847034402` acquired a
+  hosted runner and started executing the native checks.
+
+### H58 follow-up verification
+
+- The expanded focused build caught an obsolete boolean argument in a
+  second desktop path-label caller. Corrected it and reran the expanded
+  suite. All 64 tests passed. Repeated both loopback checks. The user home
+  marker was present, the checkout marker was absent and the symlink and
+  599-byte results held. See `h58-focused3.log`, `h58-home-after.log` and
+  `h58-after2.log`.
+- Post-merge CI on #389 (`635c1cc2`) passed 14/14. GitHub runs
+  `50814583567`, `50814583588` and `50814583793` completed successfully.
+
+- Implementation `7c60310` passed all 18 local stages in `h58-ci`.
+  Rechecked 885 inputs and compared all 68 duplicate-version warnings
+  with H57. No changes or suppressions. Rust passed 6,354 tests with
+  zero failures and 17 ignored. All 65 benchmark smoke cases and 13
+  Python tests passed. Both audit views and the desktop palette check
+  passed with compiler warnings denied throughout.
+
+## 2026-12-21 — H60, desktop profile scope and settings saves
+
+Brought this forward while checking H57–H58. A user profile could receive
+project provider settings from the desktop form despite the shared
+configuration writer correctly rejecting a project-sourced profile.
+
+- Applied the three initial regression tests alone to `c204d1f`. All
+  three failed. The form prepared to save the project endpoint under
+  the user's provider ID. An effective project override hid a new global
+  provider on reload. Discard left a $4 spending limit blank, which
+  would have removed the cap on a later save. See `h60-before.log`.
+- Kept editable settings on the global profile through reload, navigation
+  and discard. Chat uses the effective project. Retire obsolete discovery
+  request IDs, check the endpoint and credential reference before sharing
+  results and avoid refreshing the wrong endpoint from the global form.
+- Restore the full saved form on discard. Preserve the applied theme,
+  in-flight work and service handles. On save, validate numeric inputs
+  before conversion. Serialize edits before clearing the ownership flags.
+  Keep the approval timeout, report a failed write in the footer and
+  retain correctable drafts. Apply shared runtime validation to profile
+  saves and reject non-positive or non-finite spending limits.
+- The three original cases passed after the fix, along with new coverage
+  of failed writes and retries, bad input, hidden overrides, retained
+  relationship edits, discovery responses and configuration round trips.
+  All 342 focused tests passed in `h60-focused.log`.
+
+### H60 verification
+
+- `18e4706` passed all 18 local stages in `h60-ci`, including both
+  standalone frontend builds, the launcher and cache smoke checks and
+  four WASM targets. Rechecked 885 inputs. Rust reported 6,361 passed,
+  zero failed and 17 ignored. The benchmark smoke suite passed all 65
+  cases, and all 13 Python tests passed.
+- Both supply-chain checks and complete audit validation passed. Compared
+  all 68 duplicate-version warnings with H58. No differences or added
+  exceptions. Compiler warnings remained fatal.
+
+### GitHub integration
+
+- The replacement native macOS job `156847034402` succeeded. Reviewed
+  [#390](https://github.com/NefaroXX/Concerto/pull/390) with 12 passing
+  checks and merged H52 and H53 into `dev` at `11aaeb8`. Verified both
+  parents and exact tree equality. Watching post-merge CI.
+- Opened [#391](https://github.com/NefaroXX/Concerto/pull/391) for the
+  governed line reads and recursive search at `4fc5501`. H57, H58 and
+  H60 are verified on topic branches behind that change.
+
+## 2026-12-21 — H56, explicit project context for a single turn
+
+- Added `run --file PATH[#L12-L23]` to work, inspection, plan and
+  coordinator turns. Resolve all reads through the authorized executor,
+  including its audit log. Reject invalid paths, duplicate selections,
+  incomplete ranges, output collisions, binary files and excessive sizes.
+  Limit each request to eight selections, 64 KiB of text and 96 KiB
+  after encoding. Any failed selection blocks the entire submission.
+- Keep untrusted data separate from the task, approval parser, checkpoint
+  and durable conversation. Report the path, full content revision, byte
+  count and line numbers. A model can still quote or act on the text.
+- Fixed a moved path in the new coordinator test during compilation.
+  All 49 focused tests passed in `h56-focused3.log`. The explicit
+  denial test covers inspection, planning and work with automatic
+  approvals, including the filesystem audit row in each mode.
+- An isolated CLI and loopback provider received one 29-byte CRLF line
+  and one 11-byte whole file exactly once. The marker was absent from
+  stdout JSON, the report, progress stream, session files and the next
+  resumed request. A missing file, short range, outside link, report
+  collision and denied read produced no further provider requests
+  (`h56-after2.log`).
+
+### H56 verification
+
+- `d9eff82` passed all 18 stages in `h56-ci`. Verified 886 source and
+  configuration inputs. Rust reported 6,369 passed, zero failed and 17
+  ignored. All 65 benchmark cases across nine targets and all 13 Python
+  tests passed. Both standalone frontends, the workspace, launcher,
+  cache checks and four WASM builds passed.
+- Denied compiler and Clippy warnings. Both supply-chain gates and the
+  complete audit check passed. Compared the 68 duplicate-version
+  diagnostics with H60 and found no changes. No exception was added.
+
+## 2026-12-21 — H59, interactive inspection and session restoration
+
+- Added `/ask`, `/read-only` and `/plan` to both frontends through the
+  shared conversation controller. Restrict the selected provider, tool
+  registry and service construction before running a turn. Keep the
+  checkpoint untouched. Queued follow-ups and recovered drafts retain
+  the restriction. Refuse mode changes while busy.
+- Match credential readiness to the provider factory, including a real
+  environment lookup. Inspection skips specialist preflight. Tests use
+  an isolated Linux child process, temporary SQLite store and loopback
+  listener with an unusable specialist. Check the same session, three
+  actual requests, tools, mode, plan guidance and checkpoint retention.
+- Fixed a Rust ownership error in preparation. The first 77 focused
+  tests passed, but a real pseudo-terminal exposed a separate startup
+  side effect. After adding a cursor-position reply to the PTY driver,
+  `h59-tty2.log` found a new `.git`. A follow-up check found it before
+  the first keystroke (`h59-start-before.log`). The startup regression
+  test independently failed at that assertion (`h59-startup-before.log`).
+- Terminal startup now validates and loads an active selection without
+  creating a session or starting Git. A supplied session manager cannot
+  re-enable initialization when disabled by the effective settings.
+  The same PTY check in `h59-start-after.log` found an empty project on
+  startup and after both messages, only the filesystem tool, the expected
+  prior question on the second request and exit status zero. All 84
+  focused tests passed in `h59-focused3.log`.
+
+### GitHub checks in progress
+
+- macOS jobs `156867444231` on the #390 merge and `156867573215` on
+  #391 were both cancelled without a runner or steps. Both annotations
+  report macOS arm64 capacity and no assigned runner. Retried only the
+  PR job after its native siblings passed. Its replacement is
+  `156880942078`. The merge remains gated on the actual results.
+
+### H59 verification
+
+- `8405d0c` passed all 18 stages in `h59-ci`. Rechecked 886 inputs.
+  Rust reported 6,374 passed, zero failed and 17 ignored. All 65
+  benchmark cases and all 13 Python tests passed. Checked both single
+  frontend builds, the workspace, four WASM guests, startup, launcher,
+  cache and palette checks.
+- Both supply-chain gates and complete audit validation passed. All
+  68 duplicate-version diagnostics matched H56. Compiler warnings were
+  denied. Checked SQLCipher rejection output against the passing
+  wrong-key tests.
+- Retried only the unassigned macOS job on the #390 merge after its
+  Windows and Linux siblings passed. Job `156883156909` acquired a
+  runner. Both #390 and #391 still require final macOS results.
+
+### Spending-control investigation
+
+- A local mock provider reported 5,000 input and 500 output tokens.
+  With a $0.01 cap, estimated session usage reached $0.0175. Four
+  additional requests were sent while resuming in read-only, plan
+  and normal work modes. A fresh ordinary work turn also paid for
+  an unnecessary second response in the simulation. No live service
+  or credentials were used. See `h63-budget-before.log`. Prioritize
+  admission, settlement and regression coverage for this path.
+
+## 2026-12-21 — H63, session spending at request boundaries
+
+- Added three headless regressions and observed all three fail in
+  `h63-before.log`. They exercise a resumed session, a paid response
+  before a correction, and an unaffordable first request.
+- Single-agent work and inspection share the policy tracker's balance.
+  Charge every completed model turn before deciding on another call,
+  including repairs. Check the coordinator's live balance before its
+  next decision. A capped request can reduce its output allowance.
+- Recheck saved session cost before dispatch. Preserve the session ID
+  and completed usage on refusal. Reject invalid limits and multiplier
+  overflow. Document the default 3× multi-agent limit, estimates, and
+  the remaining risk of unreported charges and concurrent sessions.
+- All 113 focused tests passed. The loopback server saw a 906-token
+  request limit, then reported $0.0175 in estimated usage. It received
+  zero further requests across four resumes at a $0.01 limit and a
+  separate unaffordable fresh run. Each refusal returned exit 4 with
+  zero new spend. See `h63-focused2.log` and `h63-limit-after2.log`.
+
+### Integration hold on #391
+
+- GitHub mutation job `156867575141` reached the 1,800-second limit.
+  Its partial artifact recorded 142 of 239 cases, with 33 missed, 33
+  caught and 76 that could not compile. The replacement macOS job
+  also failed to acquire a runner. The other 12 checks passed.
+- Hold the merge while reproducing the policy cases and measuring an
+  isolated incremental build with debug symbols disabled. Keep the
+  one-worker contract, tool pin, target selection, full tests and budget.
+
+### H63 verification
+
+- `0ef0111` passed `h63-ci2`, all 18 stages with the same 887
+  executable and configuration inputs verified. Rust reported 6,382
+  passed, zero failed and 17 ignored. Ran the ignored fan-out stress
+  case separately and it passed. All 65 benchmark cases and 13 Python
+  tests passed. The workspace, CLI, desktop and four WASM builds passed
+  alongside launcher, cache, startup and palette checks.
+- The first full run exposed a loss of evidence in two long coordinator
+  scenarios. New spending events filled their 256-slot live broadcast
+  channel before the tests read it. The collectors now use bounded
+  recorder subscriptions and assert zero drops before inspecting the
+  events. The expected six guard events remain required. Focused rerun
+  passed 140 tests, then the full battery passed. See
+  `h63-ci-test.log`, `h63-focused3.log` and `h63-stress.log`.
+- Rust compiler warnings were denied and Clippy passed. Both supply-chain
+  checks and complete audit validation passed. The 68 duplicate-version
+  diagnostics matched H59 exactly. The #390 merge now has 14 successful
+  jobs including the replacement macOS job.
+- The H65 loopback probe identified a separate issue with response
+  limits. A reply marked as truncated or filtered returned success.
+  A truncated reply with a complete-looking read caused a tool attempt
+  and an extra request. Preserve costs while preventing both effects
+  before integrating the spending changes. See `h65-stop-before.log`.
+
+## 2026-12-21 — H65–H70, coding, testing and recovery
+
+- H68 completed all 18 Linux stages, including 65 benchmark smoke cases
+  and 13 Python tests. Pushed the shutdown and search fixture fixes to
+  #391 at `d651f8f`. The updated topic builds on those fixes, the reviewed
+  profiles at `1613987` and the earlier attachment, inspection and spending
+  work. Integrated the H65 and H66 candidates in an isolated worktree.
+- H65. Defer tool batches until the provider's terminal verdict. Reject
+  explicit incomplete responses, malformed stop codes and contradictory
+  late filters. Preserve usage across failure, including coordinator
+  dispatch. A logged diagnostic initially lost its parse location.
+  Keep the location while omitting the payload excerpt. The rerun passed
+  637 provider tests with one ignored.
+- H66. Search visible message text in a project. Copy provider history
+  transactionally up to an inclusive message number. A failed insert
+  midway through a copy left no session behind. Four store tests covered
+  rollback, scoping, sequence gaps, paging and independent pruning.
+- H67. The old stale-write output claimed zero calls. Attempt counts now
+  include failures, while action requirements count successes. A partial
+  run retains earlier edits, checks and tool events. All 160 focused
+  agent-loop tests passed. The CLI reported the conflict and blocked a
+  stale overwrite in a fork. A fresh read and write passed the project
+  test and left the source conversation unchanged.
+- H69. Added regex, Unicode case folding, file globs and adjustable
+  result caps to governed searches. The focused filesystem suite passed
+  11 tests. CLI tests cover ignored files, invalid patterns, Unicode
+  columns and the next request's actual context.
+- H70. Added compact verification records to headless JSON and reports.
+  A real Makefile check failed on an incorrect edit. A second process
+  resumed, repaired that edit, preserved an outside change and passed the
+  same test. A zero exit with truncated output stayed blocked. After
+  SIGKILL, the original session retained exactly one tool result and a
+  fork ending at the preceding call received a request-only unknown
+  outcome. Neither continuation reapplied the edit.
+- The final focused Linux rerun passed 43 CLI history cases and 16
+  settings commands. Inference used isolated loopback endpoints. These
+  results cover orchestration, side effects and recovery, without measuring
+  hosted model quality, latency or real billing.
+
+### H70 integration and verification
+
+- The first full integration run exposed a changed ledger order. The
+  Python file check followed the project result and consumers expected
+  the file check first. Restore the order while keeping an early snapshot
+  during the sweep. The original regression passes.
+- Added a real offline Rust package to the loopback workflow. Search,
+  read and exact edit produced code that compiled and failed an
+  integration test. The process returned blocked. Resume read the latest
+  bytes, kept an outside edit and passed the same test. A separate
+  direct Cargo invocation confirmed the result in the manual probe.
+- On Linux with Rust 1.96.0, compared 894 repository inputs with the
+  isolated build. All 18 stages passed. The final workspace rerun
+  including the Rust fixture passed 6,448 tests with zero failed and
+  17 ignored. This includes 44 headless process tests. Formatting,
+  warnings-denied Clippy, all frontend builds, launcher checks, the
+  cache smoke test, four WASM plugins, 65 benchmark smoke cases, the
+  desktop palette check and 13 Python tests passed. Both supply-chain
+  gates passed with the same 68 duplicate-version warnings as #391.
+- Four ignored tests passed separately. Ran the large cyclic fan-out,
+  both real BGE-small embedding tests and the released coverage check.
+  Verified the release archive digests for cargo-llvm-cov 0.9.1 and
+  cargo-tarpaulin 0.37.5 before running the latter fixture.
+- All 16 checks on #391 passed. Its mutation pilot caught 134 changes,
+  with 91 unviable, no misses and no timeouts. Merged into dev at
+  `11c3ec1`. The native write-version checks passed on Linux, macOS
+  and Windows. This platform result applies to #391.

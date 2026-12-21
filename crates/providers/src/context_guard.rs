@@ -188,7 +188,9 @@ impl LlmProvider for ContextGuardProvider {
     }
 }
 
-fn estimate_request_tokens(request: &CompletionRequest) -> u64 {
+/// Estimate the complete prompt, including the replay data and tool schemas
+/// that text-only estimates omit. Shared by context and spend admission.
+pub fn estimate_request_tokens(request: &CompletionRequest) -> u64 {
     let messages = request.messages.iter().map(estimate_message_tokens).sum::<u64>();
     let tools = request
         .tools

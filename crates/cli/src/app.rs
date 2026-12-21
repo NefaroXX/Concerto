@@ -689,9 +689,9 @@ impl App {
     /// The session manager is shared (project-agnostic store), so it is reused.
     pub fn switch_project(&mut self, new_dir: PathBuf, _rt: &tokio::runtime::Handle) {
         let canonical = concerto_core::helpers::canonical_project_path(&new_dir);
-        if !canonical.exists() {
+        if !canonical.is_dir() {
             self.push_line(Line::from(format!(
-                "Project directory does not exist: {}",
+                "Project directory does not exist or is not a folder: {}",
                 canonical.display()
             )));
             return;
@@ -706,19 +706,25 @@ impl App {
             self.push_line(Line::from("Stop the current work before switching projects."));
             return;
         }
+        // Preserve the current session and indexer if the destination needs
+        // approval or cannot be loaded.
+        let config_path = concerto_config::default_config_path();
+        let load = || -> Result<_, concerto_core::error::ConfigError> {
+            let global = concerto_config::load_global_config(config_path.as_ref())?;
+            let effective = concerto_config::load_config(config_path.as_ref(), Some(&canonical))?;
+            Ok((global, effective))
+        };
+        let (global_config, effective_config) = match load() {
+            Ok(settings) => settings,
+            Err(error) => {
+                self.push_line(Line::from(format!("Could not switch project. {error}")));
+                return;
+            }
+        };
         self.run_stage = None;
-
-        // Cancel memory indexer if active and clear it.
         if let Some(prev) = self.memory.lock().unwrap_or_else(|error| error.into_inner()).take() {
             prev.cancel.cancel();
         }
-
-        // Reload configs for the new project.
-        let config_path = concerto_config::default_config_path();
-        let global_config =
-            concerto_config::load_global_config(config_path.as_ref()).unwrap_or_default();
-        let effective_config = concerto_config::load_config(config_path.as_ref(), Some(&canonical))
-            .unwrap_or_else(|_| global_config.clone());
 
         // Update all project-dependent state.
         self.project_dir = canonical.clone();
@@ -761,18 +767,15 @@ impl App {
         ) else {
             return;
         };
-        let session = match rt.block_on(manager.get_or_create_active_session(
-            &project,
-            self.provider_label(),
-            self.model_label(),
-            CancellationToken::new(),
-        )) {
-            Ok(session) => session,
-            Err(error) => {
-                self.messages.push(Line::from(format!("Could not restore session: {error}")));
-                return;
-            }
-        };
+        let session =
+            match rt.block_on(manager.load_active_session(&project, CancellationToken::new())) {
+                Ok(Some(session)) => session,
+                Ok(None) => return,
+                Err(error) => {
+                    self.messages.push(Line::from(format!("Could not restore session: {error}")));
+                    return;
+                }
+            };
         // The durable typed transcript (ADR-36) is canonical for new sessions;
         // legacy sessions (empty transcript) fall back to the messages-only
         // view below.
@@ -1128,6 +1131,7 @@ impl App {
         let (Some(id), Some(manager)) =
             (self.conversation.session_id, self.session_manager.clone())
         else {
+            self.push_line(Line::from("There is no active session in this project."));
             return;
         };
         match rt.block_on(manager.store().load_orchestration_checkpoint(id)) {
@@ -1211,7 +1215,7 @@ impl App {
             .with_vfs(self.vfs.clone())
             .with_session_manager(session_manager)
             .with_memory(self.memory.clone())
-            .build();
+            .build_for(turn.inspection());
         let completion = self.completion_tx.clone();
         rt.spawn(async move {
             let _ = completion.send(turn.execute(options, services).await);
@@ -1793,12 +1797,17 @@ impl App {
                 KeyCode::Enter => {
                     let path = std::mem::take(&mut self.input);
                     self.input_cursor = None;
-                    self.project_draft = None;
+                    let source = self.project_dir.clone();
                     self.project_picker_mode = false;
                     if !path.trim().is_empty() {
                         let new_dir = PathBuf::from(path.trim());
                         let rt = tokio::runtime::Handle::current();
                         self.switch_project(new_dir, &rt);
+                    }
+                    let (draft, cursor) = self.project_draft.take().unwrap_or_default();
+                    if self.project_dir == source {
+                        self.input = draft;
+                        self.input_cursor = cursor;
                     }
                 }
                 KeyCode::Char(c) => self.input.push(c),
@@ -3761,6 +3770,58 @@ mod tests {
         app.handle_key(key_event(KeyCode::Esc, KeyModifiers::empty()));
         let action = app.handle_key(key_event(KeyCode::Char('n'), KeyModifiers::empty()));
         assert!(matches!(action, Action::NewSession));
+    }
+
+    #[test]
+    fn interactive_inspection_startup_restores_only_existing_sessions_without_git() {
+        use concerto_sessions::{SessionStore, SqliteSessionStore};
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let project = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let store = Arc::new(rt.block_on(SqliteSessionStore::connect_in_memory()).unwrap());
+        let mut app = App::new();
+        app.session_manager = Some(Arc::new(ProjectSessionManager::from_store(store.clone())));
+        app.project_dir = dir.path().to_owned();
+        app.restore_active_session(&rt);
+        assert!(!dir.path().join(".git").exists());
+        assert!(app.conversation.session_id.is_none());
+        assert!(rt
+            .block_on(store.get_active_session_for_project(project, CancellationToken::new()))
+            .unwrap()
+            .is_none());
+
+        let session = rt
+            .block_on(store.create_session(project, "provider", "model", CancellationToken::new()))
+            .unwrap();
+        rt.block_on(store.set_active_session_for_project(
+            project,
+            session.id,
+            CancellationToken::new(),
+        ))
+        .unwrap();
+        app.restore_active_session(&rt);
+        assert_eq!(app.conversation.session_id, Some(session.id));
+        assert!(!dir.path().join(".git").exists());
+    }
+
+    #[tokio::test]
+    async fn project_trust_failed_switch_preserves_the_current_draft_and_session() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".concerto.toml"), "[project_context]\nenabled=true")
+            .unwrap();
+        let mut app = App::new();
+        let current = app.project_dir.clone();
+        let id = concerto_core::ids::new_id();
+        app.conversation.select_session(Some(id));
+        app.project_draft = Some(("private draft".into(), Some(2)));
+        app.project_picker_mode = true;
+        app.input = dir.path().to_string_lossy().into_owned();
+        app.handle_chat_key(KeyCode::Enter);
+        assert_eq!(app.project_dir, current);
+        assert_eq!(app.conversation.session_id, Some(id));
+        assert_eq!(app.input, "private draft");
+        assert_eq!(app.input_cursor, Some(2));
+        assert!(!app.project_picker_mode);
     }
 
     #[test]

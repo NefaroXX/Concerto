@@ -35,6 +35,39 @@
 use super::*;
 
 impl App {
+    /// Keep the complete draft on errors. In particular, the relationship
+    /// and instruction ownership flags must survive through serialization.
+    pub(super) fn save_settings_to(&mut self, path: Option<&std::path::Path>) -> bool {
+        let save = || -> Result<AppConfig, String> {
+            self.settings.validate_settings_inputs()?;
+            let path = path.ok_or("No user configuration directory is available.")?;
+            let mut next = self.settings.to_config(&self.global_config);
+            next.display.theme = Some(self.settings.selected_theme.to_string());
+            concerto_config::save_config(&next, path).map_err(|error| {
+                tracing::error!(%error, "could not save user settings");
+                match error {
+                    concerto_core::error::ConfigError::InvalidValue(message) => message,
+                    _ => "Check the user profile and write permissions, then retry.".to_owned(),
+                }
+            })?;
+            Ok(next)
+        };
+        match save() {
+            Ok(profile) => {
+                self.global_config = profile;
+                let _ = self.settings.update(views::settings::Message::SaveSettings);
+                true
+            }
+            Err(reason) => {
+                self.settings.settings_dirty = true;
+                self.settings.settings_saved_notice = false;
+                self.settings.settings_save_error =
+                    Some(format!("Settings were not saved. {reason}"));
+                false
+            }
+        }
+    }
+
     /// The `Settings` dispatch arm (NORM S40): forwards into the child
     /// settings view state and runs the arm-specific App-level follow-up —
     /// the `SaveSettings` persist / reconcile / theme / model-cache
@@ -66,25 +99,10 @@ impl App {
                 }
 
                 views::settings::Message::SaveSettings => {
-                    let task = self.settings.update(msg).map(Message::Settings);
-                    // Prefs decide the theme the UI renders, so assert it onto
-                    // the config written here: without this, a save could
-                    // persist whatever `display.theme` the file happened to
-                    // carry (the UI never reads that key back).
-                    let mut base = self.global_config.clone();
-                    base.display.theme = Some(self.settings.selected_theme.to_string());
-                    let new_config = self.settings.to_config(&base);
-                    if let Some(path) = concerto_config::default_config_path() {
-                        if let Err(e) = concerto_config::save_config(&new_config, &path) {
-                            tracing::error!(error = %e, "failed to save config");
-                        } else {
-                            // Collapse the reload + full re-derivation onto the
-                            // shared helper (ADR-57 §4), so the on-disk file is
-                            // re-read and every config-derived field is derived
-                            // in exactly one place.
-                            self.reconcile_config_from_reload();
-                        }
+                    if !self.save_settings_to(concerto_config::default_config_path().as_deref()) {
+                        return iced::Task::none();
                     }
+                    self.reconcile_config_from_reload();
                     // Persist the picker's theme + font size through the one
                     // shared path (prefs AND config together), so a save can
                     // never write back a stale theme. Runs after the reload so
@@ -103,7 +121,7 @@ impl App {
                     // Plugin liveness: after a save (which may have added a
                     // provider or dropped a `.wasm` into the search path),
                     // re-discover plugins in the retained manager. Log-only.
-                    iced::Task::batch(vec![task, self.refresh_plugin_providers(), discovery_task])
+                    iced::Task::batch(vec![self.refresh_plugin_providers(), discovery_task])
                 }
                 views::settings::Message::ProviderModelsRefreshed {
                     provider_id,
@@ -122,11 +140,9 @@ impl App {
                         return iced::Task::none();
                     }
                     self.pending_refresh.remove(provider_id);
-                    // Write the discovery into the config-side cache too. The
-                    // outcome matters here exactly as it does in the Settings
-                    // view: an empty refresh must not clobber a good catalog
-                    // in the persisted config, and the user has to be told // which happened instead of the row reading as a fresh, empty
-                    // discovery.
+                    let share = self.settings_uses_runtime_endpoint(provider_id);
+                    // Update the runtime first. A project may share an ID with
+                    // a different destination in the user's global profile.
                     let mut empty_ignored = false;
                     if let (Some(model_settings), Ok(models)) = (
                         self.config.as_mut().and_then(|config| config.model_settings.as_mut()),
@@ -141,10 +157,12 @@ impl App {
                             );
                         }
                     }
+                    self.sync_chat_model_options();
+                    if !share {
+                        self.settings.end_provider_refresh(provider_id);
+                        return iced::Task::none();
+                    }
                     if empty_ignored {
-                        // Same inline channel the Settings row renders (the
-                        // forwarded handler below writes it as well), so the // app layer itself guarantees the "previous list kept"
-                        // outcome reaches the user.
                         self.settings.provider_refresh_errors.insert(
                             provider_id.clone(),
                             views::settings::EMPTY_DISCOVERY_KEPT.to_string(),
@@ -158,7 +176,6 @@ impl App {
                             result: result.clone(),
                         })
                         .map(Message::Settings);
-                    self.sync_chat_model_options();
                     self.orchestration_studio
                         .sync_models(self.settings.cached_models_by_provider());
                     task
@@ -182,6 +199,13 @@ impl App {
                             && provider_definition(&p.provider).supports_discovery()
                     });
                     if !supported {
+                        return iced::Task::none();
+                    }
+                    if !self.settings_uses_runtime_endpoint(provider_id) {
+                        self.settings.provider_refresh_errors.insert(
+                            provider_id.clone(),
+                            "This project uses a different provider endpoint. Refresh from a project using the user profile.".into(),
+                        );
                         return iced::Task::none();
                     }
                     self.settings.begin_provider_refresh(provider_id);

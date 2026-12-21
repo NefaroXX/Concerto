@@ -552,6 +552,22 @@ impl RunSettlement {
         Self { observer, ..Self::default() }
     }
 
+    async fn attach(
+        &self,
+        req: &AgentRunRequest,
+        executor: &ToolExecutor,
+        session_id: Ulid,
+    ) -> Result<Option<Message>, OrchestratorError> {
+        if req.files.is_empty() {
+            return Ok(None);
+        }
+        let (files, message) = crate::attachments::attach(req, executor, session_id).await?;
+        if let Some(progress) = &self.observer {
+            progress.attachments(files);
+        }
+        Ok(Some(message))
+    }
+
     fn recording(
         &self,
         event_log: concerto_core::recording::RecorderOutcome,
@@ -961,6 +977,8 @@ impl StageTracker {
 pub struct AgentRunRequest {
     /// Full user input string.
     pub input: String,
+    /// Explicit project files for the current turn, resolved after authorization.
+    pub files: Vec<crate::attachments::FileSelection>,
     /// Provider ID chosen by the UI (if any).
     pub selected_provider_id: Option<String>,
     /// Model selected for this run. Overrides the selected provider's default.
@@ -1234,17 +1252,7 @@ pub(crate) async fn setup_policy_and_audit(
         policy_rules = inject_intent_gate_rule(policy_rules);
     }
     let _rate_limiter = Arc::new(RpmLimiter::new(60));
-    let spend_cap = if force_single_agent {
-        config.session_spend_cap_usd
-    } else {
-        let multiplier = config
-            .multi_agent
-            .as_ref()
-            .map(|multi| multi.spend_cap_multiplier)
-            .filter(|multiplier| *multiplier > 0.0)
-            .unwrap_or(3.0);
-        config.session_spend_cap_usd.map(|cap| cap * multiplier)
-    };
+    let spend_cap = config.session_spend_limit(!force_single_agent);
     let spend_tracker = Arc::new(SpendTracker::new(spend_cap, None, None));
     // Approval deadline from `[policy] approval_timeout_secs` (default 30s).
     // The deadline rides the policy verdict for config/API compatibility, but
@@ -1394,6 +1402,7 @@ async fn execute_agent_loop(
     // level 2 / ADR-75). `Some(false)` engages the §4 fallback driver.
     advertised_tool_support: Option<bool>,
     executor: crate::exec_backend::SharedExecutionBackend,
+    spend_tracker: Arc<SpendTracker>,
     memory: Arc<dyn MemoryStore>,
     session_store: Option<Arc<dyn SessionStore>>,
     session_id: Ulid,
@@ -1486,6 +1495,7 @@ async fn execute_agent_loop(
         Some(concerto_memory::budget::ContextBudgetAllocator::default()),
     )
     .with_retry_policy(retry_policy)
+    .with_spend_tracker(spend_tracker)
     .with_usage_model(model)
     .with_advertised_tool_support(advertised_tool_support)
     .with_initial_messages(req.conversation_history)
@@ -2391,6 +2401,14 @@ pub(crate) async fn run_shared_agent(
         .await?;
     let session_id = session.id;
     let settlement = RunSettlement::start(observer, session_id);
+    let attachment = match settlement.attach(&req, &executor, session_id).await {
+        Ok(attachment) => attachment,
+        Err(error) => {
+            let transcript = transcript_recorder.stop().await;
+            settlement.recording(event_recorder.stop().await, transcript);
+            return Err(error);
+        }
+    };
     let session_store = Some(session_store);
 
     if let Some(context) = plugin_context {
@@ -2962,9 +2980,7 @@ pub(crate) async fn run_shared_agent(
     // needs THIS run's project dir, so one instance is built per run and
     // refreshed once at startup. The same handle then feeds both prompt
     // paths — the single-agent PromptBuilder and the coordinator dispatch
-    // assembly. Fail-soft: a refresh error logs at warn and the run proceeds
-    // without the section — an unreadable AGENTS.md can never fail an agent
-    // loop (ADR-70).
+    // assembly. A failed source leaves the others available in work mode.
     let project_context = Arc::new(crate::project_context::ProjectContext::from_config(
         services.config.project_context.as_ref(),
         &req.project_dir,
@@ -2972,8 +2988,7 @@ pub(crate) async fn run_shared_agent(
     if let Err(error) = project_context.refresh() {
         tracing::warn!(
             %error,
-            "project AGENTS.md context refresh failed at run start; prompts proceed \
-             without the project-context section (ADR-70)"
+            "could not load all AGENTS.md sources at run start. Retaining available instructions (ADR-70)"
         );
     }
 
@@ -2982,6 +2997,11 @@ pub(crate) async fn run_shared_agent(
     // loop — never by pre-scanning the user's words. `force_single_agent` is
     // the only explicit mode switch.
     if dispatches_to_coordinator(req.force_single_agent) {
+        req.conversation_history = conversation_history_for_run(
+            approved_context.as_ref(),
+            req.conversation_history,
+            attachment,
+        );
         return run_multi_agent(
             &req,
             &services,
@@ -3011,6 +3031,7 @@ pub(crate) async fn run_shared_agent(
     }
 
     // 8. Single-agent execution (explicit `force_single_agent` mode).
+    req.conversation_history.extend(attachment);
     // ADR-65 §3: this pool clone backs the single-agent loop's tool-evidence
     // writer (recorded via `.with_tool_facts` in `execute_agent_loop`).
     let d7_event_pool = gate_log_pool.clone();
@@ -3081,6 +3102,7 @@ pub(crate) async fn run_shared_agent(
         model,
         single_agent_advertised,
         single_agent_executor,
+        spend_tracker,
         memory,
         session_store.clone(),
         session_id,
@@ -3133,9 +3155,16 @@ pub(crate) async fn run_shared_agent(
 /// `tests::approved_plan_d7`.
 fn conversation_history_for_run(
     approved_plan: Option<&ApprovedPlanContext>,
-    history: &[Message],
-) -> Option<Vec<Message>> {
-    approved_plan.is_none().then(|| history.to_vec())
+    mut history: Vec<Message>,
+    attachment: Option<Message>,
+) -> Vec<Message> {
+    // A verified plan supersedes old rendered prose. Explicit selections
+    // belong to the new turn and are independent of that transcript.
+    if approved_plan.is_some() {
+        history.clear();
+    }
+    history.extend(attachment);
+    history
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3634,16 +3663,9 @@ async fn run_multi_agent(
         current_source_revision(&req.project_dir).await,
     );
     coordinator = coordinator.with_conversation_inbox(services.conversation_inbox.clone());
-    // ADR-60 D7: an approved-plan run injects no conversation transcript — the
-    // whiteboard-verified structured artifact governs instead. Every other run
-    // attaches the persisted messages as typed history, with or without an
-    // interactive inbox: headless one-shot runs have no inbox, and routing them
-    // through clipped task prose lost long and older obligations (H40). A
-    // degraded/legacy plan load yields `approved_plan == None`, which keeps the
-    // documented pre-D7 prose-mode behavior of supplying history.
-    if let Some(history) = conversation_history_for_run(approved_plan, &req.conversation_history) {
-        coordinator = coordinator.with_conversation_history(history);
-    }
+    // The dispatch boundary has already removed historical prose for
+    // approved plans. A user selection is still available for this turn.
+    coordinator = coordinator.with_conversation_history(req.conversation_history.clone());
     // ADR-65 §7: the checkpoint row's own updated_at backs the additive v4
     // backfill for pre-§7 (v3) checkpoints (fail-soft when absent).
     coordinator = coordinator.with_resume_cursor_hint_ms(resume_cursor_hint_ms);

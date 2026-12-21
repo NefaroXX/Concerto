@@ -16,6 +16,7 @@ pub mod error;
 pub mod event;
 pub mod executor;
 pub mod failures;
+pub mod file_io;
 pub mod helpers;
 pub mod ids;
 pub mod intent;

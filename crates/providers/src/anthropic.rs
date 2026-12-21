@@ -1,11 +1,9 @@
-use async_stream::stream;
 use async_trait::async_trait;
 use concerto_core::error::{describe_error_chain, ProviderError};
 use concerto_core::traits::{CompletionStream, LlmProvider};
 use concerto_core::types::{CompletionRequest, ModelInfo, TokenBudget};
 use concerto_core::CancellationToken;
 use concerto_core::SecretString;
-use futures::stream::StreamExt;
 use reqwest::header::CONTENT_TYPE;
 
 use crate::adapters::{AnthropicChatDialect, Dialect, ReasoningEcho};
@@ -202,52 +200,8 @@ impl LlmProvider for AnthropicProvider {
         }?;
 
         let mut state = AnthropicStreamState::new();
-        if tool_adapted {
-            state.tool_adapted = true;
-        }
-        let cancel = cancel.clone();
-
-        let s = stream! {
-            let mut state = state;
-            let mut byte_stream = response.bytes_stream();
-            while let Some(chunk) = byte_stream.next().await {
-                if cancel.is_cancelled() {
-                    yield Err(ProviderError::Cancelled);
-                    break;
-                }
-                let items = match chunk {
-                    Ok(bytes) => {
-                        let events = state.parser.push_bytes(&bytes);
-                        for event in events {
-                            state.handle_event(event);
-                        }
-                        let mut items = Vec::new();
-                        while let Some(item) = state.pending.pop_front() {
-                            items.push(item);
-                        }
-                        items
-                    }
-                    // Stream-retry: a transport fault
-                    // mid-stream is retriable (tools execute only
-                    // post-assembly — re-issue is side-effect-free within
-                    // the bounded attempt budget); framing/parse failures
-                    // inside a healthy stream stay fatal.
-                    Err(e) => vec![Err(ProviderError::StreamTransport(format!(
-                        "connection dropped mid-stream: {}",
-                        describe_error_chain(&e)
-                    )))]
-                };
-                for item in items {
-                    yield item;
-                }
-            }
-            while let Some(item) = state.pending.pop_front() {
-                yield item;
-            }
-        }
-        .boxed();
-
-        Ok(s)
+        state.tool_adapted = tool_adapted;
+        Ok(state.into_stream(response, cancel))
     }
 
     fn context_capacity(&self, model: &str) -> TokenBudget {

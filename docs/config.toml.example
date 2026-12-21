@@ -7,6 +7,9 @@
 #   ~/.config/concerto/config.toml        (Linux)
 # Project override:
 #   <project>/.concerto.toml
+# Run `concerto workspace trust status` to inspect which project sections
+# require approval. Review the file before using `workspace trust approve`.
+# Never copy a user profile or a project approval table into a repository.
 #
 # API keys are not stored here. `keyring_key` names an entry in the operating-
 # system credential store. Set credentials through Concerto Settings.
@@ -20,7 +23,8 @@ schema_version = 8
 # schema v6; the intent *gate* remains always-on but routes authorization, not
 # topology. See docs/agent-collaboration.md.
 
-# Per-session spend cap in USD. Omit for no cap.
+# Estimated session spending in USD. Omit for no cap. Must be finite and positive.
+# An individual response can cost more than estimated. See docs/cli-settings.md.
 session_spend_cap_usd = 5.0
 
 # Optional project-root allowlist (ADR-44). Empty (the default) is permissive.
@@ -96,6 +100,8 @@ provider_config_id = "local-provider"
 # described in docs/agent-collaboration.md.
 [multi_agent]
 default_enabled = false
+# Multiplies the session cap for multi-agent work. Set to 1.0 to use the
+# same cap as single-agent work, questions and plans.
 spend_cap_multiplier = 3.0
 max_concurrent_agents = 3
 max_concurrent_per_provider = 2
@@ -359,15 +365,15 @@ enabled = false
 
 # Project AGENTS.md injection (ADR-70). Reads the global AGENTS.md at
 # <config_dir>/concerto/AGENTS.md plus the project's <root>/AGENTS.md and
-# appends both to the system prompt, truncated independently to max_bytes.
+# appends both regular UTF-8 files to the system prompt. Avoid symlinks.
 # Default off until you opt in (injected into every prompt) — set
 # `enabled = true`. Conflicts are resolved project-over-global, with both
 # sources named in the prompt. <config_dir> is ~/.config on Linux and
 # %APPDATA% on Windows.
 [project_context]
 enabled = false
-# global_path = "~/.config/concerto/AGENTS.md"  # default when unset (per-platform)
-# max_bytes = 32768  # 32 KiB per file; per-file truncation with a marker
+# global_path = "~/rules/AGENTS.md"  # absolute or ~/ path. Unset uses the platform default.
+# max_bytes = 32768  # 32 KiB combined, including headings and truncation markers
 auto_update_agents_md = false  # coordinator nudge only; never edits files
 update_frequency = 1  # nudge every N dispatches when auto_update is on
 

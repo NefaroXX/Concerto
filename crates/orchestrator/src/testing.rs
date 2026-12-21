@@ -19,6 +19,18 @@ use concerto_core::types::{
 };
 use concerto_core::{CancellationToken, OrchestratorError};
 
+/// Scripted runs drain events after completion. A broadcast subscriber
+/// can lag on a long recovery sequence. Use the recorder channel and fail
+/// at the source if its own bounded queue ever loses evidence.
+#[cfg(test)]
+pub(crate) fn finish_event_capture(
+    mut receiver: concerto_core::event::DurableEventReceiver,
+) -> Vec<EventKind> {
+    receiver.close();
+    assert_eq!(receiver.dropped_events(), 0, "test lost coordinator events");
+    std::iter::from_fn(|| receiver.try_recv().ok().map(|event| event.kind.clone())).collect()
+}
+
 // ---------------------------------------------------------------------------
 // MockAgentLoop  (Phase 3 — existing, kept for backward compat)
 // ---------------------------------------------------------------------------

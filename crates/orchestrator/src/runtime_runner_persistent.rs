@@ -15,8 +15,9 @@ use crate::session_manager::{
     ProjectSessionManager, SessionManagerConfig, SessionSelection, SessionStart,
 };
 
+pub use crate::attachments::{AttachmentInfo, FileSelection, MAX_FILES};
 use crate::run_progress::RunObserver;
-pub use crate::run_progress::{RunEvidence, RunProgress};
+pub use crate::run_progress::{RunEvidence, RunProgress, VerificationCheck};
 pub use crate::runtime_runner_impl::{
     init_memory_system, memory_enabled, ActiveMemoryServices, AgentRunRequest, InspectionMode,
     SharedServices,
@@ -81,6 +82,8 @@ async fn run_with_session(
     if request.cancel_token.is_cancelled() {
         return Err(OrchestratorError::Cancelled);
     }
+    concerto_config::project_trust::verify_for_run(&services.config, &request.project_dir)
+        .map_err(|error| OrchestratorError::AgentLoopError(error.to_string()))?;
     if request.session_id.is_some_and(|id| selection != SessionSelection::Resume(id))
         || (request.session_id.is_none()
             && !request.conversation_history.is_empty()
@@ -96,9 +99,9 @@ async fn run_with_session(
             && services.config.tool_settings.as_ref().is_none_or(|settings| settings.git_auto_init),
     };
     let manager = match services.session_manager.clone() {
-        // A GUI can supply a manager configured for normal work. Preserve
-        // the store while removing permission to initialize Git for this turn.
-        Some(manager) if inspection.is_some() => {
+        // A frontend's manager can outlive a change of project or settings.
+        // A disabled setting on either the manager or the turn wins.
+        Some(manager) if !session_config.git_auto_init => {
             Arc::new(ProjectSessionManager::new(manager.store(), session_config))
         }
         Some(manager) => manager,
@@ -114,6 +117,15 @@ async fn run_with_session(
 
     if let SessionStart::Existing(session) = &start {
         request.session_id = Some(session.id);
+        let multi_agent = inspection.is_none() && !request.force_single_agent;
+        if let Some(cap) = services.config.session_spend_limit(multi_agent) {
+            if let Err(error) = crate::provider_budget::check_balance(session.total_cost_usd, cap) {
+                if let Some(progress) = &observer {
+                    progress.started(session.id);
+                }
+                return Err(error);
+            }
+        }
         request.conversation_history = ContextEngine::from_config(services.config.context.as_ref())
             .assemble(
                 manager.store(),

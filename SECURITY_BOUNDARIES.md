@@ -47,6 +47,37 @@ but is not a security boundary against a caller who already controls the
 api-server process or its environment, since such a caller can alter or unset
 the allowlist before startup.
 
+## Project configuration
+
+A project-root `.concerto.toml` needs operator approval for provider
+routing, tool policy, extension activation and other guarded settings.
+Grants bind the canonical project directory to the exact document bytes.
+The shared loader checks those bytes before merging the project layer.
+Active clients recheck before accepting a prompt. A failed load cannot
+authorize a fallback to a previously approved project route.
+See [ADR-88](docs/adrs/ADR-88-project-settings-trust.md) and the
+[review commands](docs/cli-settings.md#project-settings-and-trust).
+
+The user profile and processes running with the user's privileges remain
+trusted. A program with that access can change the profile or invoke the
+same CLI as the operator. These checks do not isolate executable code.
+An approval does not pin external resources referenced by the document,
+retract prompts already sent or terminate an ongoing request. Cancel the
+current run before withdrawing access. Review external resources separately.
+
+## Project instructions
+
+Enabling `project_context` shares global and project `AGENTS.md` contents
+with the provider. This is an explicit prompt input, loaded independently
+of tool calls and their read approvals. Root instruction files can change
+between runs even when `.concerto.toml` has an approved revision. Review
+unfamiliar checkouts and keep secrets out of instruction files.
+
+Concerto checks for regular files and refuses links at the final path
+component. The caller still controls ancestor directories. Hard links and
+in-place changes by another process remain possible. See the
+[loading rules](docs/cli-settings.md#project-instructions).
+
 ## Tool and policy boundary
 
 Registered calls pass through `ToolExecutor`, which applies spend checks,
@@ -121,6 +152,14 @@ malicious replacement executable at that path is outside Concerto's model-level
 policy boundary.
 
 ## Filesystem boundary
+
+A `run --file` selection authorizes sending that text to the model only
+after the filesystem policy allows the read. The attachment is separate
+from the user's prompt and any plan approval. Delimiting untrusted text
+cannot prevent a model from following malicious instructions in it.
+Review the destination and the selected text. Reports include filenames,
+ranges and hashes. Ordinary model responses, tool calls and saved edits
+may disclose the contents.
 
 `FilesystemTool` resolves agent paths under the selected project root and uses
 `VirtualFs` to stage/review changes. Root/path validation rejects traversal and

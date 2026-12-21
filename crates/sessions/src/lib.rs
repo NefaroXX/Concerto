@@ -10,6 +10,7 @@ pub mod audit;
 pub mod audit_retention;
 pub mod cache;
 pub mod file_checkpoints;
+pub mod history;
 pub mod plan_bindings;
 pub mod plans;
 pub mod query;

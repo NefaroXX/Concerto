@@ -33,13 +33,22 @@ pub struct FilesystemInput {
     pub operation: String,
     /// Path relative to project root. Use "." to list the workspace root.
     pub path: String,
-    /// Case-sensitive literal to search for recursively in text files under
+    /// Search query (case-sensitive literal by default) to find recursively under
     /// path. Use "." for the project. Returns file paths and 1-based locations.
     #[serde(default)]
     pub query: Option<String>,
     /// Search file content ("content", the default) or file paths ("paths").
     #[serde(default)]
     pub search_in: Option<String>,
+    /// Treat query as a Rust regular expression. Defaults to false.
+    #[serde(default)]
+    pub regex: Option<bool>,
+    /// Match query without regard to case. Defaults to false.
+    #[serde(default)]
+    pub ignore_case: Option<bool>,
+    /// Narrow search to one file glob, e.g. "*.rs" or "src/**/*.rs".
+    #[serde(default)]
+    pub glob: Option<String>,
     /// Maximum matching lines for a search, 1 to 100. Defaults to 40.
     #[serde(default)]
     pub max_results: Option<usize>,
@@ -382,7 +391,16 @@ fn effective_root<'a>(tool_root: &'a Utf8Path, session: &'a SessionContext) -> &
 /// a path that fails containment still yields facts with `resolved_path: None`
 /// so a rejected traversal remains attributable.
 fn filesystem_path_facts(root: &Utf8Path, input: &serde_json::Value) -> Option<PathPolicyFacts> {
-    let parsed = coerce_filesystem_input(input).ok()?;
+    // Search is validated separately by the executor. An invalid pattern
+    // option must not erase its directory from the policy and audit record.
+    let parsed = if input["operation"] == "search" {
+        coerce_filesystem_input(&serde_json::json!({
+            "operation": "search", "path": input["path"], "destination": input["destination"]
+        }))
+    } else {
+        coerce_filesystem_input(input)
+    }
+    .ok()?;
     let resolved_path = crate::common::resolve_path(root, Utf8Path::new(&parsed.path))
         .ok()
         .map(|path| path.to_string());
@@ -416,9 +434,9 @@ impl concerto_core::traits::tool::Tool for FilesystemTool {
 
     fn description(&self) -> &str {
         if self.read_only {
-            return "Search project text with a literal query, read a file or a line range, list a directory, or check whether a path exists.";
+            return "Search project text or paths by literal or regex, read a file or a line range, list a directory, or check whether a path exists.";
         }
-        "Search project text with a literal query, read, write, delete, list, and check project files. For a precise edit use write with old_string and new_string instead of whole-file content. Use list for directories."
+        "Search project text or paths by literal or regex, read, write, delete, list, and check project files. For a precise edit use write with old_string and new_string instead of whole-file content. Use list for directories."
     }
 
     fn input_schema(&self) -> serde_json::Value {
@@ -430,8 +448,11 @@ impl concerto_core::traits::tool::Tool for FilesystemTool {
                 "type": "object",
                 "properties": {
                     "operation": {"type": "string", "description": "Allowed operations are search, read, list and exists."},
-                    "query": {"type":"string","description":"Case-sensitive literal for a recursive text search under path."},
+                    "query": {"type":"string","description":"Recursive search under path, case-sensitive literal by default."},
                     "search_in": {"type":"string","enum":["content","paths"]},
+                    "regex": {"type":"boolean","description":"Interpret query as a Rust regular expression."},
+                    "ignore_case": {"type":"boolean","description":"Ignore case in query."},
+                    "glob": {"type":"string","description":"Narrow to one file glob, e.g. *.rs or src/**/*.rs."},
                     "max_results": {"type":"integer","minimum":1,"maximum":100,"description":"Maximum matching lines to return."},
                     "path": {"type": "string", "description": "Project-relative path. Use . for the root."},
                     "start_line": {"type":"integer","minimum":1,"description":"First line to read, inclusive. Pages hold up to 400 lines and 64 KiB."},
@@ -451,8 +472,11 @@ impl concerto_core::traits::tool::Tool for FilesystemTool {
                 "type": "object",
                 "properties": {
                     "operation": { "type": "string", "enum": ["read", "search", "write", "delete", "exists", "list", "move", "copy"] },
-                    "query": {"type":"string","description":"Literal text to search for."},
+                    "query": {"type":"string","description":"Search query, literal by default."},
                     "search_in": {"type":"string","enum":["content","paths"]},
+                    "regex": {"type":"boolean","description":"Interpret query as a Rust regular expression."},
+                    "ignore_case": {"type":"boolean","description":"Ignore case in query."},
+                    "glob": {"type":"string","description":"Narrow to one file glob, e.g. *.rs or src/**/*.rs."},
                     "max_results": {"type":"integer","minimum":1,"maximum":100},
                     "path": { "type": "string", "description": "Path relative to project root." },
                     "start_line": {"type":"integer","minimum":1,"description":"First line of a read."},

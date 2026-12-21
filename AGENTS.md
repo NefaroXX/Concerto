@@ -202,6 +202,18 @@ cargo audit
   (`crates/providers/src/provider_defs.rs`) holds the last hand-verified set
   and live discovery (`GET /zen/v1/models`) covers the rest.
 
+## Project settings and trust (ADR-88)
+
+Use `concerto_config::load_config` for effective settings and
+`load_global_config` for global edits. Project permissions are scoped to
+the canonical root and exact `.concerto.toml` revision. An operator reviews
+and explicitly approves guarded settings with `workspace trust`. Never grant
+trust automatically on behalf of a repo. Keep generic settings saves under
+the configuration lock, separate project data from global profiles, and
+recheck cached configuration with `project_trust::verify_for_run` before
+accepting prompts. An unapproved project must never choose a provider,
+enable tools or increase the user's spend cap.
+
 ## Provider history and runtime outcomes (ADR-87)
 
 Root single-agent and coordinator dispatch turns are persisted separately from

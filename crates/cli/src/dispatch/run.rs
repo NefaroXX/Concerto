@@ -32,8 +32,8 @@ use concerto_core::types::{
 use concerto_core::{CancellationToken, OrchestratorError};
 use concerto_orchestrator::harness_service::ApproveInvocationSink;
 use concerto_orchestrator::runtime_runner::{
-    memory_enabled, run_with_progress, AgentRunRequest, InspectionMode, RunEvidence, RunProgress,
-    SharedServices,
+    memory_enabled, run_with_progress, AgentRunRequest, FileSelection, InspectionMode, RunEvidence,
+    RunProgress, SharedServices, MAX_FILES,
 };
 use concerto_orchestrator::services::{RequestBuilder, ServicesBuilder};
 use concerto_orchestrator::session_manager::{
@@ -84,6 +84,7 @@ enum PromptSpec {
 #[derive(Debug, Clone)]
 pub(crate) struct RunOptions {
     pub(crate) prompt: String,
+    pub(crate) files: Vec<FileSelection>,
     pub(crate) project: PathBuf,
     pub(crate) session: SessionSelection,
     pub(crate) provider_id: Option<String>,
@@ -97,7 +98,7 @@ pub(crate) struct RunOptions {
     /// `--run-id` correlation label (already validated/trimmed), echoed into
     /// stdout JSON, the report file, and every events line (`null` when unset).
     pub(crate) run_id: Option<String>,
-    /// `--events-json` live NDJSON progress file, truncate-created at run start.
+    /// `--events-json` live NDJSON progress file, replaced at run start.
     pub(crate) events_json: Option<PathBuf>,
 }
 
@@ -105,6 +106,7 @@ pub(crate) struct RunOptions {
 #[derive(Debug)]
 struct RunRequest {
     prompt: PromptSpec,
+    files: Vec<FileSelection>,
     project: PathBuf,
     session: SessionSelection,
     provider_id: Option<String>,
@@ -144,6 +146,7 @@ fn usage() -> String {
          \x20       --resume <ID|active> Require a session in this project\n\
          \x20       --provider <ID>      Use this configured provider for the turn\n\
          \x20       --model <MODEL>      Choose an offered model for the turn\n\
+         \x20       --file <PATH>        Attach project text or PATH#L12-L20 (repeat up to 8)\n\
          \x20   -m, --multi-agent        Use coordinator multi-agent orchestration\n\
          \x20       --read-only          Answer using project file reads only\n\
          \x20       --plan               Propose a plan under the same read-only rules\n\
@@ -178,6 +181,8 @@ fn usage() -> String {
     \x20   \x20(plain-string event); {{\"seq\",\"ts\",\"run_id\",\"event\":\"run_finished\",\n\
     \x20   \"status\":...,\"exit_code\":...,\"session_id\":...}}\x20\n\
     \x20   ends the file — nothing follows; a hard kill may truncate it.\n\
+         \x20   JSON includes verification outcomes and exit codes when observed.\n\
+         \x20   A null verification value means no check snapshot was available.\n\
          \x20   `--report-path` writes the stdout JSON object plus a `tool_calls`\n\
          \x20   array of observed single-agent attempts, even on errors or cancellation.\n\
          \x20   Use `--events-json` for multi-agent tool traces.\n\
@@ -212,8 +217,17 @@ pub(crate) fn run_run_subcommand(
     let run_id = request.run_id.clone();
     let collision =
         outputs::collide(request.events_json.as_deref(), request.report_path.as_deref());
-    let report =
-        request.report_path.as_deref().filter(|_| !collision).map(outputs::Report::prepare);
+    let overwrites_input = request.files.iter().any(|file| {
+        let path = request.project.join(file.path());
+        [request.report_path.as_deref(), request.events_json.as_deref()]
+            .into_iter()
+            .any(|output| outputs::conflicts_with_input(output, &path))
+    });
+    let report = request
+        .report_path
+        .as_deref()
+        .filter(|_| !collision && !overwrites_input)
+        .map(outputs::Report::prepare);
 
     // Everything after a successful parse flows through `emit`, so failures
     // here (empty prompt, runtime creation, config/session/provider resolution)
@@ -221,7 +235,9 @@ pub(crate) fn run_run_subcommand(
     // Pre-parse usage errors are intentionally left to propagate: stdout JSON
     // cannot be promised when the flags themselves were unparseable.
     // Never overwrite the events file with a report, including an error report.
-    let result = if collision {
+    let result = if overwrites_input {
+        Err(anyhow::anyhow!("run outputs must be separate from --file attachments"))
+    } else if collision {
         Err(anyhow::anyhow!("--events-json and --report-path require distinct output files"))
     } else {
         run_request(request)
@@ -248,6 +264,7 @@ pub(crate) fn run_run_subcommand(
 fn run_request(request: RunRequest) -> anyhow::Result<RunOutcome> {
     let options = RunOptions {
         prompt: resolve_prompt(&request.prompt)?,
+        files: request.files,
         project: request.project,
         session: request.session,
         provider_id: request.provider_id,
@@ -285,6 +302,7 @@ fn parse_run_args(args: &[String], default_project: Option<&Path>) -> anyhow::Re
     let mut events_json: Option<PathBuf> = None;
     let mut report_path: Option<PathBuf> = None;
     let mut positionals: Vec<String> = Vec::new();
+    let mut files: Vec<FileSelection> = Vec::new();
 
     let mut index = 0;
     while index < args.len() {
@@ -307,6 +325,18 @@ fn parse_run_args(args: &[String], default_project: Option<&Path>) -> anyhow::Re
             "--" => {
                 positionals.extend_from_slice(&args[index + 1..]);
                 break;
+            }
+            "--file" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .filter(|name| !name.starts_with('-'))
+                    .ok_or_else(|| anyhow::anyhow!("--file requires a project-relative path"))?;
+                let selection =
+                    value.parse::<FileSelection>().map_err(|e| anyhow::anyhow!("--file: {e}"))?;
+                anyhow::ensure!(files.len() < MAX_FILES, "attach at most {MAX_FILES} files");
+                anyhow::ensure!(!files.contains(&selection), "duplicate --file selection");
+                files.push(selection);
             }
             "--provider" | "--model" => {
                 let target = if arg == "--provider" { &mut provider_id } else { &mut model };
@@ -442,6 +472,7 @@ fn parse_run_args(args: &[String], default_project: Option<&Path>) -> anyhow::Re
 
     Ok(ParsedRun::Options(Box::new(RunRequest {
         prompt,
+        files,
         project,
         session,
         provider_id,
@@ -709,22 +740,17 @@ async fn execute_with_signal(
     let bus_keepalive = bus.clone();
     let enable_memory =
         options.inspection.is_none() && memory_enabled(options.fast, config.memory.enabled);
-    let mut config = config;
-    if options.inspection.is_some() {
-        // ServicesBuilder performs eager skill discovery during construction.
-        config.skills = None;
-        config.mcp = None;
-    }
     let mut services_builder = ServicesBuilder::new(bus, config, sink);
     if let Some(manager) = session_manager {
         services_builder = services_builder.with_session_manager(manager);
     }
-    let services = services_builder.build();
+    let services = services_builder.build_for(options.inspection);
 
     let cancel = CancellationToken::new();
     let request =
         RequestBuilder::new(options.prompt.clone(), options.project.clone(), cancel.clone())
             .with_single_agent(!options.multi_agent)
+            .with_files(options.files.clone())
             .with_provider_model(options.provider_id.clone(), options.model.clone())
             .with_memory_enabled(enable_memory)
             .build();
@@ -738,8 +764,13 @@ async fn execute_with_signal(
     )
     .await;
     let stderr = diagnostics(&mut stderr, &denied, &first_action);
-    let outcome =
+    let files = progress.attachments();
+    let mut outcome =
         describe_exit(exit, progress, &options, mode, denied.load(Ordering::SeqCst), stderr);
+    if !options.files.is_empty() {
+        outcome.json["attachments"] = json!(files);
+        outcome.report_json["attachments"] = outcome.json["attachments"].clone();
+    }
 
     // Terminal events line on EVERY outcome path, then join so the last line
     // is flushed before the caller returns.
@@ -765,6 +796,9 @@ fn describe_exit(
             let message = output.summary();
             let class = output.provider_error_class.clone();
             (status, code, message, class, RunEvidence::from(output))
+        }
+        control::Exit::Finished(Err(error @ OrchestratorError::SpendLimit { .. })) => {
+            ("blocked", EXIT_BLOCKED, error.to_string(), None, progress.into_evidence())
         }
         control::Exit::Finished(Err(error)) => {
             let message = match &error {
@@ -952,7 +986,7 @@ fn build_json(
             output.tool_call_count,
             output.provider_metrics.iter().map(|metric| metric.tokens_in).sum::<u64>(),
             output.provider_metrics.iter().map(|metric| metric.tokens_out).sum::<u64>(),
-            output.provider_metrics.iter().map(|metric| metric.cost_usd).sum::<f64>(),
+            output.provider_metrics.iter().fold(0.0, |total, metric| total + metric.cost_usd),
         ),
         None => (Value::Array(Vec::new()), 0, 0, 0, 0.0),
     };
@@ -968,6 +1002,7 @@ fn build_json(
         "session_id": session_id.map(|id| id.to_string()),
         "run_id": run_id,
         "provider_error_class": provider_error_class,
+        "verification": output.and_then(|result| result.verification.as_deref()),
         "provider_metrics": output.map(|result| result.provider_metrics.as_slice()).unwrap_or_default(),
         "recording": {
             "status": recording_status,
@@ -1584,6 +1619,7 @@ mod tests {
     fn options(project: &Path, prompt: &str, json: bool) -> RunOptions {
         RunOptions {
             prompt: prompt.to_string(),
+            files: Vec::new(),
             project: project.to_path_buf(),
             session: SessionSelection::ProjectDefault,
             provider_id: None,
@@ -1776,6 +1812,7 @@ mod tests {
         assert_eq!(outcome.json["provider_error_class"], Value::Null);
         assert_eq!(outcome.report_json["tool_calls"], json!([]));
         assert_eq!(outcome.json["recording"]["status"], "unknown");
+        assert_eq!(outcome.json.get("verification"), Some(&Value::Null));
         assert!(
             outcome.json["final_message"].as_str().is_some_and(|m| m.contains("no LLM provider")),
             "error message missing: {}",
@@ -1932,6 +1969,38 @@ mod tests {
             assert!(parse(&[flag]).is_err());
             assert!(parse(&[flag, "one", flag, "two"]).is_err());
         }
+    }
+
+    #[test]
+    fn attachment_flags_are_repeatable_bounded_and_reject_duplicates() {
+        let dir = TempDir::new().unwrap();
+        let parse = |args: &[&str]| {
+            let args = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            parse_run_args(&args, Some(dir.path()))
+        };
+        for bad in [
+            "--file",
+            "--file --json",
+            "--file ./notes#L2 --file notes#L2-L2 task",
+            "--file a --file b --file c --file d --file e --file f --file g --file h --file i task",
+        ] {
+            assert!(parse(&bad.split_whitespace().collect::<Vec<_>>()).is_err(), "{bad}");
+        }
+        let ParsedRun::Options(request) = parse(&[
+            "--file",
+            "notes #1.md#L1",
+            "--file",
+            "notes #1.md#L2",
+            "--",
+            "--file",
+            "examples",
+        ])
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(request.files.len(), 2);
+        assert_eq!(request.files[0].path(), Path::new("notes #1.md"));
+        assert_eq!(request.prompt, PromptSpec::Literal("--file examples".into()));
     }
 
     #[test]

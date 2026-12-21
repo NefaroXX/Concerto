@@ -41,6 +41,73 @@ arrays to add/remove/reorder records, or use the lifecycle commands below.
 to effective values; writes default to global; `--project-scope` writes only
 the selected project's `.concerto.toml`. Inspection/dry runs redact env values.
 
+## Project settings and trust
+
+A checkout can supply a `.concerto.toml`. That file could route your source
+and conversation to another provider or configure a process to run. Review
+it in a local editor before using the project, including API destinations,
+credential references, paths, command arguments and spending limits.
+
+```sh
+concerto --project ./checkout workspace trust status --json
+# Read ./checkout/.concerto.toml and check the reported revision again.
+concerto --project ./checkout workspace trust approve REVISION
+concerto --project ./checkout workspace trust revoke
+```
+
+Replace `REVISION` with the reviewed BLAKE3 digest from `status`. Only
+approve settings you understand. Status returns the canonical directory,
+revision, approval and the names of guarded sections. It omits setting
+values. With no project file the revision is null. A file with an empty
+`guarded_keys` list needs no approval. The file must be a regular UTF-8
+document of at most 2 MiB. Links and special files are refused.
+
+- Most project settings require approval. These include providers, agents,
+  policies, plugins, MCP servers, skills, instruction loading, telemetry,
+  relationships and higher limits. A change to any byte, including a
+  comment, changes the revision. Review a changed file before retrying.
+- Ordinary display and conversation context preferences, disabling memory,
+  setting a positive spend cap within your limit and lowering concurrency
+  can apply automatically. The project cannot grant itself trust or set
+  your shell profile or shell security. Orchestration, custom agents and
+  model pins remain global.
+- Grants live in your user configuration. A grant is specific to one
+  directory and revision. Restoring those exact bytes there restores a
+  matching grant until you revoke or replace it. Revoke also works after
+  the project file is removed or damaged. Changing settings during a turn
+  can block follow-ups. Stop active work separately when revoking.
+- You can use `config show --global` and `workspace trust status` before
+  approval. Editing guarded project settings with `--project-scope` does
+  not approve them. In a script, stop if a revision is unapproved. Never
+  pipe an unchecked revision directly into the approval command.
+
+Approval covers the configuration document. Referenced programs, remote
+providers and file contents can change independently. Keep normal tool
+approvals, credential boundaries and operating-system protections in place.
+
+## Project instructions
+
+`concerto config set project_context.enabled true` includes the user
+configuration directory's `AGENTS.md` and the project root's `AGENTS.md`
+in prompts. This is off by default. Review both files before enabling it.
+Project instructions take precedence on conflicts. This setting is
+independent of approval for `.concerto.toml`.
+
+To override the global file, set `project_context.global_path` to an
+absolute path or use `~/` for your home directory. Other relative paths
+are rejected. The default follows the platform configuration directory.
+
+Use regular UTF-8 files. Concerto skips missing and empty files. A symlink,
+special file, invalid text or a byte budget too small for headings can
+cause a read error. Work mode warns and continues with available rules.
+`--read-only` and `--plan` stop before sending a prompt on such errors.
+
+`project_context.max_bytes` limits the combined section in bytes, including
+paths, headings and truncation markers. The default is 32,768 and the
+maximum is 1,048,576. When a file is shorter, the other can use its spare
+space. Truncating the project file disables the optional coordinator
+reminder to update it.
+
 ## Agents and advisory blueprints
 
 ```sh
@@ -86,6 +153,44 @@ For an existing route, read its `keyring_key` rather than assuming an account.
 `--stdin` supports secret-manager piping. Keys cannot be supplied as arguments.
 Remove agent/fallback assignments before removing a provider; deleting its
 configuration does not delete its keychain credential.
+
+## Desktop settings
+
+The desktop Settings dialog edits the global user profile. Chat can use
+other providers from an approved project. A provider ID alone cannot
+identify an endpoint across these two scopes. If the project overrides
+a destination, use a project that follows your global settings to refresh
+that provider's global model list.
+
+A session spending cap must be finite and greater than zero. Leave it
+blank for no cap. Invalid input or a write failure keeps the settings
+draft open. Correct the value and save again, or discard all changes,
+including hidden sections. Theme and font changes apply immediately.
+
+## Session spending
+
+Use `concerto config set session_spend_cap_usd 5.0` to set a five-dollar
+estimate for a session. Omit the setting for unlimited spending. For
+multi-agent work the default `[multi_agent]` value of
+`spend_cap_multiplier = 3.0` makes that limit $15. Set the multiplier to
+`1.0` to keep the same cap across modes. Questions and plans use the
+single-agent cap. Switching modes keeps the session's accumulated cost.
+
+A session at or above its effective limit stops before another request.
+Concerto estimates the cost of the full prompt, including history and
+tool schemas, before single-agent requests and coordinator decisions.
+It can lower the requested output limit to fit the remaining amount.
+If even one output token would be too expensive, try less context or a
+cheaper model. A blocked headless run exits with code 4 and returns
+`status = "blocked"`. The report covers usage in this invocation.
+A refusal before any provider call has empty provider metrics.
+
+Treat this as a local estimate. Provider tokenization, pricing and
+reported usage can differ, and the response in progress can exceed the
+cap. An interrupted call may have no reported usage. Resuming depends on
+saved usage and separate processes do not reserve a shared balance.
+Specialists have their own reservation checks. Set any hard billing
+limit at the provider.
 
 ## Structured TUI settings
 
@@ -196,14 +301,14 @@ an external orchestrator can branch on
 (`crates/cli/src/dispatch/run.rs`). `PROMPT` is one shell-quoted argument
 (several words are joined), `-`, or omitted — the last two read piped stdin;
 a terminal with no prompt exits 1. Options are `-p/--project DIR`,
-`--new` or `--resume ID|active`, `--provider ID`, `--model MODEL`,
+`--new` or `--resume ID|active`, `--provider ID`, `--model MODEL`, `--file PATH`,
 `--read-only` or `--plan`, `-m/--multi-agent`, `-f/--fast` (skip memory retrieval), `--json`,
 `--approvals deny|auto`, `--timeout SECS`, `--run-id LABEL`,
 `--events-json PATH`, and `--report-path FILE`; they must follow `run`.
 
 `--json` prints exactly one compact object on stdout with the keys `mode`
 (`single`/`multi`), `status`, `session_id`, `run_id`, `provider_error_class`,
-`provider_metrics`, `recording`, `final_message`, `files_modified`, `tool_call_count`, `tokens_in`,
+`provider_metrics`, `recording`, `verification`, `final_message`, `files_modified`, `tool_call_count`, `tokens_in`,
 `tokens_out`, `cost_usd`; diagnostics go to stderr. `run_id` echoes the
 `--run-id` label (`null` when not supplied). `provider_error_class` is a
 machine-readable class code for provider-family terminal failures (e.g.
@@ -220,6 +325,48 @@ Exit codes are `0` done, `1` error, `2` needs_user, `3` awaiting_approval,
 `4` blocked, `5` iteration_cap and `6` timeout. Ctrl+C exits `130` and
 Unix SIGTERM exits `143` during execution. See
 [interrupted runs](#interrupted-runs) for cancellation and cleanup.
+
+### Reading test results and recovering a run
+
+`verification` contains the checks observed for this invocation. A null value
+means no snapshot was available, for example after a startup failure. An
+empty array means the snapshot contained no checks. Neither establishes a
+pass. Each check includes its verifier, command label, relative path when
+available, typed outcome, consistency flag, exit code, duration in
+milliseconds and whether the project test output was incomplete. Metadata
+can be null. Raw test logs stay out of this array.
+
+Inspect the whole result before accepting a change. Even exit code zero
+from a test process can accompany a failed check if capture was incomplete.
+Outcomes include `passed`, `failed`, `skipped`, `unavailable`, `error` and
+`cancelled`. A missing typed outcome or `inconsistent: true` needs review.
+The array reports observed results. It does not certify freshness after
+subsequent workspace changes.
+
+```sh
+concerto run --new --json --report-path task.json "Fix the parser and run the tests"
+jq '{status, session_id, files_modified, verification, tool_calls}' task.json
+concerto run --resume "$(jq -er .session_id task.json)" --json \
+  "Read the current files, repair the failing check and rerun the tests"
+```
+
+Use the follow-up after inspecting the first result. `tool_call_count`
+includes failed attempts. Review each tool's `success` and `failure` in
+the report. For `workspace.conflict`, read the current contents and
+reconcile external edits before retrying a write. A blocked run can
+already have changed files.
+
+An explicit provider output limit, refusal, pause, invalid call or other
+incomplete response ends that turn with a provider error. Affected codes
+include `PROVIDER_OUTPUT_LIMIT`, `PROVIDER_RESPONSE_FILTERED`,
+`PROVIDER_TURN_PAUSED`, `PROVIDER_INVALID_TOOL_CALL`,
+`PROVIDER_MALFORMED_RESPONSE`, `PROVIDER_RESPONSE_FAILED` and
+`PROVIDER_INCOMPLETE_RESPONSE`. The harness accounts for reported usage
+and discards pending tools from that response. It does not automatically
+retry these verdicts. A provider transport interruption has its own retry
+rules. Before resuming, check what earlier turns already changed.
+
+### Run exports
 
 The three observability flags are opt-in, file-based side channels — stdout
 stays reserved for the single result object. A value starting with `-` is
@@ -304,7 +451,57 @@ on an error. An interrupted action may have an unknown result, especially
 if cleanup ran out of time. Check files and history before retrying.
 Cancellation leaves completed edits in place.
 
+## Attaching project files
+
+```sh
+concerto run --read-only --file README.md --file 'Cargo.toml#L1-L18' --json "Compare the descriptions"
+concerto run --file 'src/parser.rs#L97' "Fix the handling of escaped quotes"
+```
+
+Repeat `--file` up to eight times. Paths are relative to the selected
+project root. Quote paths with spaces. Use `./` before a leading dash.
+The optional `#L` suffix selects a line or an inclusive range of up to
+400 lines, starting at line 1. A range must fit completely. A range
+can come from a UTF-8 file up to 8 MiB. All selections together must fit
+in 64 KiB of text and 96 KiB after encoding the context as JSON.
+
+Each selection is a governed filesystem read. A denial, missing file,
+binary input or incomplete selection stops the request before inference.
+Use separate paths for event and report output. The attachment reads
+appear in the policy audit and are separate from the model's
+`tool_call_count`.
+
+The current turn sends the text to the selected model as untrusted data.
+In multi-agent mode the coordinator receives it and can share information
+with specialists. The original prompt remains separate. When files are
+requested, stdout JSON and the report include an `attachments` array
+with `path`, `bytes`, the full file's BLAKE3 `content_hash` and
+`start_line` and `end_line` (both null for whole files). The array is
+empty if resolution fails.
+
+The attachment itself stays out of saved chat history. A reply, an edit
+or a later tool result can still contain the same text. Review the files
+and provider before sending, especially if they contain private data.
+To send a file again on resume, supply `--file` again.
+
 ## Inspection and planning
+
+In terminal and desktop chat, begin a message with `/ask` (or
+`/read-only`) or `/plan`.
+
+```text
+/ask Where are request timeouts enforced?
+/plan Add a timeout option and cover it with tests.
+```
+
+These commands use only the selected provider. Any follow-up queued
+while the turn runs remains in the same mode. Wait for the turn to
+finish or stop it before switching modes. After it finishes, an ordinary
+message starts a work turn, which can use tools and resume pending work.
+Use the command again to keep inspecting. Opening the terminal restores
+an existing session without initializing Git or starting a new session.
+
+For a script, use the equivalent flags.
 
 ```sh
 concerto run --new --read-only "Where are request timeouts enforced?"
@@ -333,7 +530,7 @@ content. Sessions, audit and usage records are written as usual. Explicit
 paths you specify.
 
 For an actual edit, start a separate work turn without either flag. The
-default work loop requires evidence of a change. After two consecutive
+headless single-agent work loop requires evidence of a change. After two consecutive
 text replies without such evidence it stops. Its single corrective prompt
 stays out of the stored user history.
 
@@ -408,6 +605,37 @@ the displayed rows.
 with `role` and `content`. It omits reasoning, replay metadata and structured
 tool payloads. Treat the text as private since prompts and responses may
 contain source code or credentials. An unknown ID returns a nonzero exit code.
+
+### Search and fork a conversation
+
+```sh
+concerto sessions search "parser" --limit 5 --json
+concerto sessions show SESSION_ID
+concerto sessions fork SESSION_ID --through 4 --json > branch.json
+concerto run --resume "$(jq -er .session_id branch.json)" --plan "Review the next steps"
+```
+
+Search matches literal user and assistant text in the current project.
+Matching ignores ASCII case. Queries accept 1–160 characters and must
+contain nonblank text. Use `--` before a query starting with a dash.
+The default limit is 20 matches, with a maximum of 200. JSON returns
+`matches` and `has_more`. Each hit includes a session ID, role, excerpt
+(up to 240 characters) and one-based message number. The number counts
+all roles, matching `sessions show`. Reasoning and structured tool fields
+are excluded from the search. Treat excerpts as private.
+
+A fork copies the selected project's root conversation through the given
+message, inclusive. Omit `--through` to copy the entire conversation.
+The copy is transactional and preserves provider history, including private
+replay fields. `sessions show NEW_ID --json` records the source and fork
+point under `forked_from`. The source and active selection stay unchanged.
+
+The new session starts with its own spending totals and runtime state.
+It inherits no pending approvals or write permissions from previous file
+reads. Read files again before editing. An interrupted historical call may
+have an unknown outcome. Check the workspace before requesting another
+action. Both sessions share the same files. Forking a conversation creates
+no filesystem snapshot and rolls back no edits.
 
 ## Runtime inspection
 
@@ -592,6 +820,8 @@ concerto workspace read src/main.rs --lines 40-62 --json
 concerto workspace search "TODO" src/main.rs src/lib.rs --json
 concerto workspace search "AgentLoop" crates --recursive --json
 concerto workspace search "Cargo.toml" . --recursive --paths --json
+concerto workspace search 'fn +run_[a-z_]+' crates --recursive --regex --glob '*.rs' --max-results 10
+concerto workspace search 'FIXME' src/lib.rs --ignore-case --json
 concerto workspace context src/main.rs src/lib.rs --json
 concerto workspace write new.rs --stdin --create --yes < edited.rs
 concerto workspace write src/main.rs --stdin --expect REVISION --yes < edited.rs
@@ -627,16 +857,30 @@ up to 8 MiB. Positions start at 1 and include both endpoints. Follow
 `next_start_line` to continue. Use a complete read to obtain an editable
 revision. Raw export requires a complete document.
 
-Context accepts 1–32 explicit paths and at most 4 MiB total. A search over
-explicit files returns up to 1,000 matching lines. Use `--` before filenames
-or queries that start with a dash. Searches match case-sensitive literals
-and report the first match on each line. Line and character numbers start at 1.
+Context accepts 1–32 explicit paths and at most 4 MiB total. Search
+accepts 1–32 explicit files or one directory with `--recursive`. Use `--`
+before filenames or queries that start with a dash. Each matching line
+returns its first match with one-based line and character positions.
 
-Use `--recursive` to search one directory. Add `--paths` to match relative
-file paths. Only ignore files are opened in path mode. Agents can use
-`filesystem` with `operation="search"`, a directory `path`, a single-line
-`query` up to 256 bytes and optional `search_in="paths"`. Both interfaces
-use the same search. Every list and read receives a separate policy check.
+Search defaults to case-sensitive literals. Use `--regex` for a Rust regular
+expression or `--ignore-case` for Unicode case-insensitive matching. The two
+options work together. The query stays literal when only `--ignore-case` is
+set. Patterns match one line at a time. Recursive queries and patterns using
+either option are limited to 256 bytes. Overly complex regular expressions
+fail before scanning.
+
+For directories, use `--paths` to match project-relative file paths. Only
+ignore files are opened in path mode. Add `--glob '*.rs'` to consider Rust
+files at any depth or `--glob 'src/**/*.rs'` to narrow by project-relative
+path. Quote the glob to keep the shell from expanding it. One case-sensitive
+inclusion glob of up to 256 bytes is supported. It cannot restore ignored
+paths. Use `--max-results N` to select 1–1,000 matching lines for explicit
+files (default 1,000) or 1–100 directory hits (default 40).
+
+Agents use `filesystem` with `operation="search"`, a directory `path` and a
+single-line `query`. The optional fields are `search_in="paths"`, `regex=true`,
+`ignore_case=true`, `glob` and `max_results`. Both interfaces use the same
+directory search. Every list and read receives a separate policy check.
 A denial, approval timeout or cancellation stops the request.
 
 - Search follows project and nested `.gitignore` patterns, including
@@ -644,8 +888,7 @@ A denial, approval timeout or cancellation stops the request.
   directories, `target`, `node_modules` and `__pycache__`. Symbolic links
   are skipped. Ignore patterns guide discovery. They do not prevent a
   separate, authorized request to read a known path.
-- Recursive search returns up to 40 hits by default. Agents can set
-  `max_results` from 1 to 100. Results cap the combined hits at 32 KiB.
+- Recursive results cap the combined hits at 32 KiB.
   Long matching lines include a marked excerpt.
 - Traversal visits up to 128 directories and 6,000 entries to depth 24.
   A listing above 500 entries stops the search because an incomplete list

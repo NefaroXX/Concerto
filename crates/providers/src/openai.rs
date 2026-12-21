@@ -1,6 +1,6 @@
 use async_stream::stream;
 use async_trait::async_trait;
-use concerto_core::error::{describe_error_chain, ProviderError};
+use concerto_core::error::{describe_error_chain, IncompleteReason, ProviderError};
 use concerto_core::traits::{CompletionStream, LlmProvider};
 use concerto_core::types::{
     CompletionChunk, CompletionRequest, CompletionUsage, ModelInfo, TokenBudget, ToolCall,
@@ -271,6 +271,8 @@ const ENVELOPE_CALL_INDEX: usize = usize::MAX;
 
 struct OpenAiStreamState {
     finish_seen: bool,
+    tool_required: bool,
+    incomplete: Option<IncompleteReason>,
     terminal_emitted: bool,
     parser: BufferedSseParser,
     pending: VecDeque<Result<CompletionChunk, ProviderError>>,
@@ -310,6 +312,8 @@ impl OpenAiStreamState {
     fn new() -> Self {
         Self {
             finish_seen: false,
+            tool_required: false,
+            incomplete: None,
             terminal_emitted: false,
             parser: BufferedSseParser::new(),
             pending: VecDeque::new(),
@@ -343,8 +347,25 @@ impl OpenAiStreamState {
             return;
         }
         self.terminal_emitted = true;
-        self.flush_content();
-        self.emit_remaining_tools();
+        if let Some(reason) = self.incomplete {
+            self.pending
+                .push_back(Err(ProviderError::incomplete_response(reason, self.usage.take())));
+            return;
+        }
+        self.promote_content_envelope();
+        match self.assemble_tools() {
+            Ok(calls) => {
+                if !self.content_buffer.is_empty() {
+                    self.emit_buffered_content();
+                }
+                self.pending.extend(calls.into_iter().map(Ok));
+            }
+            Err(reason) => {
+                self.pending
+                    .push_back(Err(ProviderError::incomplete_response(reason, self.usage.take())));
+                return;
+            }
+        }
         self.emit_reasoning_if_any();
         self.pending.push_back(Ok(CompletionChunk {
             gemini_replay: None,
@@ -439,43 +460,14 @@ impl OpenAiStreamState {
         Some(PartialToolCall { id, name, arguments })
     }
 
-    /// Terminal resolution of the buffered `content` (proxy Fix 2 STRICT).
-    ///
-    /// Invoked from both terminal paths (`[DONE]` and `finish_reason`) before
-    /// tools/reasoning/final are emitted:
-    ///
-    ///   * real tool deltas observed (`partial_tools` non-empty) → the
-    ///     buffered content is drained as plain text; the fallback never
-    ///     competes with real deltas (no double-emit);
-    ///   * otherwise a strict envelope match synthesizes a [`PartialToolCall`]
-    ///     at [`ENVELOPE_CALL_INDEX`], emitted by the EXISTING
-    ///     [`Self::emit_tool_call`] pipeline (the shared tool-argument
-    ///     integrity parse/repair, plus loose-schema un-flattening);
-    ///   * otherwise the content is drained as plain text — same `delta`
-    ///     payload as before, aggregated at turn end instead of per-delta.
-    ///
-    /// OpenRouter/NIM inherit this fallback through their `OpenAiProvider`
-    /// inner — no wrapper edits.
-    fn flush_content(&mut self) {
-        if self.content_buffer.is_empty() {
-            return;
-        }
-        if !self.partial_tools.is_empty() {
-            self.emit_buffered_content();
-            return;
-        }
-        let content = std::mem::take(&mut self.content_buffer);
-        if let Some(envelope) = Self::parse_content_envelope(&content) {
-            self.partial_tools.insert(ENVELOPE_CALL_INDEX, envelope);
-        } else {
-            self.pending.push_back(Ok(CompletionChunk {
-                gemini_replay: None,
-                delta: content,
-                reasoning: None,
-                tool_call: None,
-                is_final: false,
-                usage: None,
-            }));
+    /// Only a whole, strict envelope can substitute for missing native calls.
+    /// Leave ordinary text buffered until every call passes validation.
+    fn promote_content_envelope(&mut self) {
+        if self.partial_tools.is_empty() && !self.content_buffer.is_empty() {
+            if let Some(envelope) = Self::parse_content_envelope(&self.content_buffer) {
+                self.content_buffer.clear();
+                self.partial_tools.insert(ENVELOPE_CALL_INDEX, envelope);
+            }
         }
     }
 
@@ -493,96 +485,50 @@ impl OpenAiStreamState {
         }));
     }
 
-    /// Emit the accumulated arguments for a finished tool call.
-    ///
-    /// Arguments are parsed through [`crate::tool_args::parse_tool_arguments`]:
-    /// valid JSON passes through untouched; the real truncation/proxy-format
-    /// corruption classes (unbalanced braces, an unterminated string, a
-    /// trailing comma, single-quoted keys, trailing garbage, double-encoding)
-    /// are repaired deterministically and model-agnostically. Empty
-    /// accumulated arguments become `Null` silently (the tool genuinely
-    /// received none). Unrepairable arguments yield an explicit
-    /// [`ProviderError::InvalidResponse`] on the stream — a tool call with
-    /// silently-empty arguments is never emitted, because the executor would
-    /// otherwise run the tool with `{}`.
-    ///
-    /// Row #38: a slot that never received a name is dropped here with a
-    /// payload-free `warn!` instead of emitting an empty-name call the
-    /// executor could only reject downstream (explicit rejection, never
-    /// silent mangling).
-    fn emit_tool_call(&mut self, index: usize) {
-        if let Some(ptc) = self.partial_tools.remove(&index) {
-            if ptc.name.is_empty() {
-                tracing::warn!(
-                    index = index,
-                    raw_len = ptc.arguments.len(),
-                    "emit_tool_call: dropping tool call with no name (unclassifiable proxy shape)."
-                );
-                return;
+    /// Validate the complete batch before exposing any tool. A malformed
+    /// sibling must never leave executable work in the output queue.
+    fn assemble_tools(&mut self) -> Result<Vec<CompletionChunk>, IncompleteReason> {
+        if self.tool_required && self.partial_tools.is_empty() {
+            return Err(IncompleteReason::InvalidToolCall);
+        }
+        let mut tools = self.partial_tools.drain().collect::<Vec<_>>();
+        tools.sort_by_key(|(index, _)| *index);
+        let mut chunks = Vec::with_capacity(tools.len());
+        for (index, tool) in tools {
+            if tool.name.trim().is_empty() {
+                tracing::warn!(index, raw_len = tool.arguments.len(), "missing tool name");
+                return Err(IncompleteReason::InvalidToolCall);
             }
-            // Empty accumulated arguments are a legitimate argument-less tool
-            // call. Any other payload must parse (after repair) or the stream
-            // surfaces a typed error — never a silent `Null`/`{}`.
-            let parsed = if ptc.arguments.trim().is_empty() {
-                Ok(serde_json::Value::Null)
-            } else {
-                crate::tool_args::parse_tool_arguments(&ptc.arguments).map(
-                    |outcome| match outcome {
-                        crate::tool_args::ToolArgumentParse::Value(value) => value,
-                        crate::tool_args::ToolArgumentParse::Empty => serde_json::Value::Null,
-                    },
-                )
-            };
-            let mut args = match parsed {
-                Ok(args) => args,
-                Err(error) => {
+            let parsed =
+                crate::tool_args::parse_tool_arguments(&tool.arguments).map_err(|error| {
                     tracing::warn!(
-                        tool_name = %ptc.name,
+                        tool_name = %tool.name,
                         raw_len = error.raw_len,
-                        parse_error = %error,
-                        "emit_tool_call: unrepairable tool arguments; failing the stream loudly."
+                        parse_error = %error.source,
+                        "unrepairable tool arguments"
                     );
-                    self.pending.push_back(Err(ProviderError::InvalidResponse(format!(
-                        "provider returned unparseable tool-call arguments for '{}': {}",
-                        ptc.name, error
-                    ))));
-                    return;
+                    IncompleteReason::InvalidToolCall
+                })?;
+            let mut arguments = match parsed {
+                crate::tool_args::ToolArgumentParse::Value(value) => {
+                    crate::tool_args::unwrap_argument_string_layers(value)
                 }
+                crate::tool_args::ToolArgumentParse::Empty => serde_json::Value::Null,
             };
-            // Row #38: undo proxy double-encoding — `arguments` that parse to a
-            // JSON string containing more JSON (a re-serialized object) unwrap
-            // to the inner value instead of reaching the executor as a string
-            // (which `ensure_arguments_object` would coerce to `{}`).
-            args = crate::tool_args::unwrap_argument_string_layers(args);
-            // Adaptive tool schemas: when the request was rendered with loose
-            // (weak-model) schemas, the model answers in the flattened
-            // dot-notation shape — re-nest before the executor or the
-            // tool-call guard validates against the original nested schema.
             if self.tool_adapted {
-                crate::adapters::schema_loose::unflatten_tool_arguments(&mut args);
+                crate::adapters::schema_loose::unflatten_tool_arguments(&mut arguments);
             }
-            self.pending.push_back(Ok(CompletionChunk {
-                gemini_replay: None,
-                delta: String::new(),
-                reasoning: None,
+            chunks.push(CompletionChunk {
                 tool_call: Some(ToolCall {
-                    id: ptc.id,
-                    name: ptc.name,
-                    arguments: args,
+                    id: tool.id,
+                    name: tool.name,
+                    arguments,
                     ..Default::default()
                 }),
-                is_final: false,
-                usage: None,
-            }));
+                ..CompletionChunk::keepalive()
+            });
         }
-    }
-
-    fn emit_remaining_tools(&mut self) {
-        let mut indices: Vec<_> = self.partial_tools.keys().copied().collect();
-        indices.sort();
-        for idx in indices {
-            self.emit_tool_call(idx);
-        }
+        Ok(chunks)
     }
 
     /// Feed a non-streamed completion body through the stream reducer.
@@ -595,6 +541,13 @@ impl OpenAiStreamState {
     /// objects, loose-schema un-flattening, and `usage` attached to the
     /// terminal chunk all apply unchanged.
     fn handle_non_stream_body(&mut self, mut parsed: serde_json::Value) {
+        if parsed["choices"][0]["message"].is_null()
+            && parsed["choices"][0]["delta"].is_null()
+            && parsed["choices"][0]["finish_reason"].is_null()
+            && parsed["error"].is_null()
+        {
+            self.incomplete = Some(IncompleteReason::Malformed);
+        }
         if let Some(choices) = parsed.get_mut("choices").and_then(serde_json::Value::as_array_mut) {
             for choice in choices.iter_mut() {
                 let Some(choice_object) = choice.as_object_mut() else { continue };
@@ -702,6 +655,9 @@ impl OpenAiStreamState {
     }
 
     fn handle_event(&mut self, event: crate::sse::SseEvent) {
+        if self.terminal_emitted {
+            return;
+        }
         if event.keepalive {
             // Liveness signal (SSE comment line): emit an empty chunk so the
             // stream stays active and the orchestrator idle timeout does not
@@ -726,9 +682,16 @@ impl OpenAiStreamState {
             return;
         }
 
-        let parsed: serde_json::Value = match serde_json::from_str(&data) {
-            Ok(v) => v,
-            Err(_) => return,
+        if data.trim().is_empty() || event.event.as_deref() == Some("ping") {
+            return;
+        }
+        let parsed = match serde_json::from_str::<serde_json::Value>(&data) {
+            Ok(value) if value.is_object() => value,
+            _ => {
+                self.incomplete.get_or_insert(IncompleteReason::Malformed);
+                self.finish_seen = true;
+                return;
+            }
         };
 
         // OpenAI-compatible endpoints surface `usage` either alongside the
@@ -736,15 +699,43 @@ impl OpenAiStreamState {
         // `stream_options.include_usage` is set). Capture it now so the
         // terminal chunk can carry it (ADR-48 §4).
         self.capture_usage(&parsed);
-
-        let Some(choices) = parsed["choices"].as_array() else {
+        if !parsed["error"].is_null() || event.event.as_deref() == Some("error") {
+            self.incomplete.get_or_insert(IncompleteReason::Failed);
+            self.finish_seen = true;
+            return;
+        }
+        let Some(choice) = parsed["choices"].as_array().and_then(|choices| choices.first()) else {
             return;
         };
-        let Some(choice) = choices.first() else {
-            return;
+        let finish = match crate::termination::stop_code(&choice["finish_reason"]) {
+            Ok(code) => code.filter(|code| *code != "null"),
+            Err(reason) => {
+                self.incomplete.get_or_insert(reason);
+                self.finish_seen = true;
+                return;
+            }
         };
-
+        // A late filter or error can invalidate a provisional success.
+        // Never append additional deltas or undo an earlier failure.
+        if let Some(reason) = finish.and_then(crate::termination::openai) {
+            self.incomplete.get_or_insert(reason);
+            self.finish_seen = true;
+            return;
+        }
+        if choice["delta"]["refusal"].as_str().is_some_and(|s| !s.is_empty()) {
+            self.incomplete.get_or_insert(IncompleteReason::Filtered);
+            self.finish_seen = true;
+            return;
+        }
+        if self.finish_seen {
+            return;
+        }
         if let Some(delta) = choice["delta"].as_object() {
+            if delta.get("tool_calls").is_some_and(|calls| !calls.is_null() && !calls.is_array()) {
+                self.incomplete = Some(IncompleteReason::InvalidToolCall);
+                self.finish_seen = true;
+                return;
+            }
             // Capture DeepSeek-style `reasoning_content`, which is streamed
             // incrementally across SSE deltas (ADR-46).
             if let Some(reasoning) = delta.get("reasoning_content").and_then(|c| c.as_str()) {
@@ -764,7 +755,9 @@ impl OpenAiStreamState {
                 for tc in tc_arr {
                     self.apply_tool_call(tc);
                 }
-            } else if let Some(function_call) = delta.get("function_call") {
+            } else if let Some(function_call) =
+                delta.get("function_call").filter(|call| !call.is_null())
+            {
                 // Legacy single-call transport (pre-`tool_calls` wire): the
                 // whole call sits at `delta.function_call` with no index or id.
                 // Fold it into the same pipeline as one implicit call at
@@ -774,13 +767,10 @@ impl OpenAiStreamState {
             }
         }
 
-        if let Some(finish_reason) = choice["finish_reason"].as_str() {
-            if !finish_reason.is_empty() && finish_reason != "null" {
-                self.finish_seen = true;
-                self.flush_content();
-                self.emit_remaining_tools();
-                self.emit_reasoning_if_any();
-            }
+        if let Some(code) = finish {
+            self.finish_seen = true;
+            self.tool_required = matches!(code, "tool_calls" | "function_call");
+            // Only DONE or clean EOF releases calls after trailing usage.
         }
     }
 }
@@ -898,8 +888,8 @@ impl OpenAiProvider {
                     ))
                 })?,
             };
-            let parsed: serde_json::Value = serde_json::from_str(&body_text).map_err(|e| {
-                ProviderError::Other(format!("invalid JSON in non-streamed completion body: {e}"))
+            let parsed: serde_json::Value = serde_json::from_str(&body_text).map_err(|_| {
+                ProviderError::incomplete_response(IncompleteReason::Malformed, None)
             })?;
             state.handle_non_stream_body(parsed);
             let s = stream! {
@@ -916,12 +906,13 @@ impl OpenAiProvider {
             let mut state = state;
             let mut byte_stream = response.bytes_stream();
             let mut failed = false;
-            while let Some(chunk) = byte_stream.next().await {
-                if cancel.is_cancelled() {
-                    failed = true;
-                    yield Err(ProviderError::Cancelled);
-                    break;
-                }
+            loop {
+                let chunk = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => { yield Err(ProviderError::Cancelled); return; }
+                    chunk = byte_stream.next() => chunk,
+                };
+                let Some(chunk) = chunk else { break };
                 let items = match chunk {
                     Ok(bytes) => {
                         let events = state.parser.push_bytes(&bytes);
@@ -940,6 +931,11 @@ impl OpenAiProvider {
                     // post-assembly — re-issue is side-effect-free within
                     // the bounded attempt budget); framing/parse failures
                     // inside a healthy stream stay fatal.
+                    Err(_) if state.incomplete.is_some() => {
+                        state.finish_stream();
+                        failed = true;
+                        state.pending.drain(..).collect()
+                    }
                     Err(e) => { failed = true; vec![Err(ProviderError::StreamTransport(format!(
                         "connection dropped mid-stream: {}",
                         describe_error_chain(&e)
@@ -948,9 +944,15 @@ impl OpenAiProvider {
                 for item in items {
                     yield item;
                 }
-                if failed { break; }
+                if failed || state.terminal_emitted { break; }
             }
-            if !failed && state.finish_seen { state.finish_stream(); }
+            if !failed && (state.finish_seen || state.incomplete.is_some()) {
+                state.finish_stream();
+            } else if !failed && !state.terminal_emitted {
+                yield Err(ProviderError::StreamTransport(
+                    "chat stream ended before finish_reason or DONE".into()
+                ));
+            }
             // Drain any remaining pending items at end of stream
             while let Some(item) = state.pending.pop_front() {
                 yield item;
@@ -1469,6 +1471,60 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_response_discards_all_tools_and_consumes_trailing_usage() {
+        use concerto_core::error::IncompleteReason;
+        let event = |data: &str| crate::sse::SseEvent {
+            event: None,
+            data: Some(data.into()),
+            id: None,
+            keepalive: false,
+        };
+        for (code, expected) in [
+            ("length", IncompleteReason::OutputLimit),
+            ("content_filter", IncompleteReason::Filtered),
+            ("private reason", IncompleteReason::Unknown),
+        ] {
+            let mut state = OpenAiStreamState::new();
+            let start = serde_json::json!({"choices":[{"delta":{"tool_calls":[{
+                "index":0,"id":"partial","function":{"name":"read","arguments":"{}"}
+            }]}}]});
+            state.handle_event(event(&start.to_string()));
+            let finish = serde_json::json!({"choices":[{"delta":{},"finish_reason":code}]});
+            state.handle_event(event(&finish.to_string()));
+            assert!(state.pending.is_empty());
+            state.handle_event(event(
+                r#"{"choices":[],"usage":{"prompt_tokens":19,"completion_tokens":0}}"#,
+            ));
+            state.handle_event(event("[DONE]"));
+            state.handle_event(event("[DONE]"));
+            assert_eq!(state.pending.len(), 1);
+            let error = state.pending[0].as_ref().unwrap_err();
+            assert!(matches!(error, ProviderError::IncompleteResponse {
+                reason, ..
+            } if *reason == expected));
+            assert!(!error.to_string().contains("private reason"));
+            let usage = error.reported_usage().unwrap();
+            assert_eq!((usage.prompt_tokens, usage.completion_tokens), (Some(19), Some(0)));
+        }
+    }
+
+    #[test]
+    fn incomplete_response_cannot_promote_non_streamed_tool_envelopes_or_refusals() {
+        for (reason, refusal) in [("length", None), ("stop", Some("refused"))] {
+            let mut state = OpenAiStreamState::new();
+            state.handle_non_stream_body(serde_json::json!({
+                "choices":[{"message":{"role":"assistant","content":r#"{"name":"read","arguments":{}}"#,
+                    "refusal":refusal},"finish_reason":reason}],
+                "usage":{"prompt_tokens":9,"completion_tokens":4}
+            }));
+            assert_eq!(state.pending.len(), 1);
+            let err = state.pending[0].as_ref().unwrap_err();
+            assert!(!err.is_transient());
+            assert_eq!(err.reported_usage().unwrap().completion_tokens, Some(4));
+        }
+    }
+
+    #[test]
     fn trailing_cache_usage_survives_finish_reason_and_duplicate_done() {
         let mut state = OpenAiStreamState::new();
         let event = |data: &str| crate::sse::SseEvent {
@@ -1750,17 +1806,68 @@ mod tests {
         );
     }
 
-    /// A non-streamed body without a `message` (degenerate response) must not
-    /// panic or emit phantom content: only the `[DONE]` terminator is
-    /// produced.
     #[test]
-    fn non_stream_body_without_message_yields_final_only() {
+    fn incomplete_response_empty_non_stream_body_is_an_error() {
         let mut state = OpenAiStreamState::new();
         state.handle_non_stream_body(serde_json::json!({"choices": []}));
-        let chunks: Vec<CompletionChunk> =
-            state.pending.drain(..).map(|result| result.expect("chunk emitted")).collect();
-        assert_eq!(chunks.len(), 1, "only the final chunk");
-        assert!(chunks[0].is_final);
+        assert_eq!(state.pending.len(), 1);
+        assert!(matches!(
+            state.pending[0],
+            Err(ProviderError::IncompleteResponse { reason: IncompleteReason::Malformed, .. })
+        ));
+    }
+
+    #[test]
+    fn incomplete_response_chat_rejects_invalid_siblings_and_late_errors() {
+        for (suffix, expected) in [
+            ("{", IncompleteReason::Malformed),
+            (r#"{"choices":[{"delta":{"tool_calls":false}}]}"#, IncompleteReason::InvalidToolCall),
+            (r#"{"error":{"message":"private"}}"#, IncompleteReason::Failed),
+            (
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"name":"write","arguments":"bad"}}]}}]}"#,
+                IncompleteReason::InvalidToolCall,
+            ),
+        ] {
+            let mut state = OpenAiStreamState::new();
+            state.handle_event(sse(r#"{"choices":[{"delta":{"content":"unverified","tool_calls":[{"index":0,"id":"c","function":{"name":"read","arguments":"{}"}}]}}]}"#));
+            state.handle_event(sse(suffix));
+            state.handle_event(sse(r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#));
+            state.handle_event(sse(r#"{"choices":[],"usage":{"completion_tokens":9}}"#));
+            state.handle_event(sse("[DONE]"));
+            assert_eq!(state.pending.len(), 1);
+            let error = state.pending[0].as_ref().unwrap_err();
+            assert!(
+                matches!(error, ProviderError::IncompleteResponse {reason, ..} if *reason == expected)
+            );
+            assert_eq!(error.reported_usage().unwrap().completion_tokens, Some(9));
+        }
+        let mut state = OpenAiStreamState::new();
+        state.handle_event(sse(r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#));
+        state.handle_event(sse("[DONE]"));
+        assert!(matches!(
+            state.pending[0],
+            Err(ProviderError::IncompleteResponse {
+                reason: IncompleteReason::InvalidToolCall,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn late_filter_revokes_provisional_tool_success_before_done() {
+        let mut state = OpenAiStreamState::new();
+        state.handle_event(sse(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"read","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#));
+        assert!(state.pending.is_empty());
+        state.handle_event(sse(r#"{"choices":[{"finish_reason":"content_filter"}]}"#));
+        state.handle_event(sse(r#"{"choices":[],"usage":{"completion_tokens":9}}"#));
+        state.handle_event(sse("[DONE]"));
+        assert_eq!(state.pending.len(), 1);
+        let error = state.pending[0].as_ref().unwrap_err();
+        assert!(matches!(
+            error,
+            ProviderError::IncompleteResponse { reason: IncompleteReason::Filtered, .. }
+        ));
+        assert_eq!(error.reported_usage().unwrap().completion_tokens, Some(9));
     }
 
     // ─────────────────────────────────────────────────────────────────────
@@ -2075,7 +2182,7 @@ mod tests {
 
     /// Fix 3 — malformed arguments that cannot be repaired: no tool call is
     /// emitted with empty arguments (that would silently execute the tool with
-    /// `{}`); the stream instead surfaces an explicit `InvalidResponse` error,
+    /// `{}`); the stream instead surfaces a terminal invalid tool call,
     /// and the `tracing::warn!` carries `tool_name`, `raw_len` and
     /// `parse_error`.
     #[test]
@@ -2087,12 +2194,11 @@ mod tests {
             .iter()
             .find_map(|item| item.as_ref().err())
             .expect("unrecoverable args must fail the stream, not emit a tool call");
-        match error {
-            ProviderError::InvalidResponse(message) => {
-                assert!(message.contains("shell"), "error names the tool: {message}");
-            }
-            other => panic!("expected InvalidResponse, got: {other:?}"),
-        }
+        assert!(matches!(
+            error,
+            ProviderError::IncompleteResponse { reason: IncompleteReason::InvalidToolCall, .. }
+        ));
+        assert_eq!(chunks.len(), 1, "an error must not be followed by a success");
         assert!(
             chunks.iter().all(|chunk| match chunk {
                 Ok(chunk) => chunk.tool_call.is_none(),
@@ -2105,7 +2211,9 @@ mod tests {
         assert_eq!(warns.len(), 1, "exactly one diagnostic warning");
         assert_eq!(warns[0].tool_name.as_deref(), Some("shell"));
         assert_eq!(warns[0].raw_len, Some(payload.len() as u64), "raw_len, not raw payload");
-        assert!(warns[0].parse_error.is_some(), "first strict-parse error attached");
+        let diagnostic = warns[0].parse_error.as_deref().unwrap();
+        assert!(diagnostic.contains("line 1"), "retain the parser location");
+        assert!(!diagnostic.contains(payload), "do not log a tool argument excerpt");
     }
 
     /// A truncated streamed fragment (unbalance + unterminated string) is
@@ -2372,6 +2480,17 @@ mod tests {
                 state.handle_event(sse("[DONE]"));
             }
         });
+        if matches!(f.expect, CorpusExpect::Dropped) {
+            assert_eq!(state.pending.len(), 1);
+            assert!(matches!(
+                state.pending[0],
+                Err(ProviderError::IncompleteResponse {
+                    reason: IncompleteReason::InvalidToolCall,
+                    ..
+                })
+            ));
+            return (Vec::new(), sink);
+        }
         (drain(&mut state), sink)
     }
 
@@ -2382,7 +2501,9 @@ mod tests {
     fn proxy_fixture_corpus_parses_or_rejects() {
         for f in proxy_corpus() {
             let (chunks, sink) = run_corpus_fixture(&f);
-            assert!(chunks.last().map(|c| c.is_final).unwrap_or(false), "{}", f.label);
+            if !matches!(f.expect, CorpusExpect::Dropped) {
+                assert!(chunks.last().is_some_and(|c| c.is_final), "{}", f.label);
+            }
             let calls: Vec<&ToolCall> =
                 chunks.iter().filter_map(|c| c.tool_call.as_ref()).collect();
             let text: String = chunks.iter().map(|c| c.delta.as_str()).collect();

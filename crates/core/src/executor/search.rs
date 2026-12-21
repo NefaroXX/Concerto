@@ -2,7 +2,9 @@
 //! authorized filesystem operations. No ambient walker or process is used.
 
 mod entries;
+mod pattern;
 mod results;
+pub use pattern::SearchPattern;
 
 use super::{Evaluation, SessionContext, Tool, ToolError, ToolExecutor, ToolOutput};
 use crate::CancellationToken;
@@ -158,6 +160,7 @@ impl Search<'_> {
                 self.pending.push_back(directory.child(path))
             }
             "directory" => self.results.skipped += 1,
+            "file" if self.query.filter.matched(&path, false).is_ignore() => {}
             "file" if self.query.paths_only => self.results.path(&path, &self.query),
             "file" => self.search_file(&path).await?,
             _ => self.results.skipped += 1,

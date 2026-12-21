@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Reject linked or special `AGENTS.md` files during optional project
+  instruction loading. Enforce `max_bytes` on the combined UTF-8 section
+  and avoid asking for updates to partial project instructions.
+- Require explicit approval of a project's `.concerto.toml` before it
+  can select providers, enable extensions, raise spending limits or
+  change tool permissions. Inspect a checkout with
+  `concerto workspace trust status`. Changes to approved project settings
+  require a new review. Failed switches preserve the active session.
 - Require Wasmtime 36.0.25 on the existing 36 LTS line and serde_json 1.0.157
   to include the December 2026 security fixes. Retain the minimal
   Cranelift/async feature set and disabled memory64 configuration. Replace
@@ -21,6 +29,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Find and fork saved project conversations with `sessions search` and
+  `sessions fork`. Select an inclusive message number with `--through`.
+- Filter workspace searches by regular expression, case and file glob.
+  Choose a smaller result limit without changing read permissions.
+- Inspect verification outcomes, test exit codes and incomplete capture in
+  `run --json` and `--report-path`.
+
+- Ask a question with `/ask` or request a read-only `/plan` from terminal
+  or desktop chat. Follow-ups retain the restriction until the turn
+  finishes. Opening the terminal no longer creates an empty session or
+  initializes Git.
+- Attach up to eight project files or line ranges with `run --file`.
+  Enforce read permissions before inference and report the selected
+  revisions without copying the file bodies into subsequent turns.
 - Search project text or paths recursively under the user's file policy.
   The CLI also supports provider-free recursive search and line selection.
   Results report skipped files and incomplete searches.
@@ -208,10 +230,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Reject truncated, refused and malformed model turns before using their
+  tool calls. Preserve reported usage and avoid retries of explicit failures.
+- Keep earlier edits visible when a later step blocks. Count unsuccessful
+  tool attempts without treating them as completed actions. Explain how
+  to recover from stale file revisions.
+
+- Check estimated spending before single-agent requests, response repairs
+  and coordinator decisions. Include earlier calls and saved usage on
+  resume. A blocked first request reports zero spend and no provider call.
+- Keep project provider rows out of global desktop saves. Restore budgets,
+  policy and extension toggles on discard. Keep the draft and show an error
+  if validation or publication fails. Spending caps must be positive and
+  finite. Omit the cap to leave spending unlimited.
 - Prevent an intermittent Linux CLI crash after printing a session error.
   Headless runs now drain the session database before runtime shutdown,
   with bounded waits for stalled workers.
-
 - Reject missing or incompatible provider selections before inference.
   Single-agent and coordinator runs use the same model selection, including
   alternate models with different tool capabilities.

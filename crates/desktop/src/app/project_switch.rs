@@ -160,6 +160,13 @@ impl App {
     /// switch), so Allow continues the exact flow that would have run without
     /// the gate.
     pub(super) fn switch_project_dir(&mut self, path: &Path) -> iced::Task<Message> {
+        // A failed reload must never leave the old project's route attached
+        // to a different working directory.
+        if let Err(error) = concerto_config::load_config(None, Some(path)) {
+            self.pending_tree_session = None;
+            self.toasts.push(ToastLevel::Error, format!("Could not switch project. {error}"));
+            return iced::Task::none();
+        }
         let mut registry = concerto_config::ProjectRegistry::load().unwrap_or_default();
         self.project_dir = registry.select(path).unwrap_or_else(|_| path.to_path_buf());
         if let Err(error) = registry.save() {
