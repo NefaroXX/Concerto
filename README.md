@@ -343,6 +343,12 @@ concerto run --plan --resume "$(jq -er .session_id analysis.json)" "Plan a fix f
 concerto sessions list --json
 ```
 
+Use `concerto sessions search "parser"` to find an earlier discussion.
+`concerto sessions fork ID --through 4` creates a new conversation from the
+first four messages, leaving the original and the files in place. Read the
+[recovery guide](docs/cli-settings.md#reading-test-results-and-recovering-a-run)
+for interpreting the `verification` results in JSON and resuming a failed test.
+
 Use `--resume active` to require a current session. A missing session, wrong
 project or unreadable history stops the run before a provider request.
 See [session commands](docs/cli-settings.md#session-selection) for details.

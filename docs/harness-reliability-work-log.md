@@ -4574,3 +4574,42 @@ configuration writer correctly rejecting a project-sourced profile.
   A truncated reply with a complete-looking read caused a tool attempt
   and an extra request. Preserve costs while preventing both effects
   before integrating the spending changes. See `h65-stop-before.log`.
+
+## 2026-12-21 — H65–H70, coding, testing and recovery
+
+- H68 completed all 18 Linux stages, including 65 benchmark smoke cases
+  and 13 Python tests. Pushed the shutdown and search fixture fixes to
+  #391 at `d651f8f`. The updated topic builds on those fixes, the reviewed
+  profiles at `1613987` and the earlier attachment, inspection and spending
+  work. Integrated the H65 and H66 candidates in an isolated worktree.
+- H65. Defer tool batches until the provider's terminal verdict. Reject
+  explicit incomplete responses, malformed stop codes and contradictory
+  late filters. Preserve usage across failure, including coordinator
+  dispatch. A logged diagnostic initially lost its parse location.
+  Keep the location while omitting the payload excerpt. The rerun passed
+  637 provider tests with one ignored.
+- H66. Search visible message text in a project. Copy provider history
+  transactionally up to an inclusive message number. A failed insert
+  midway through a copy left no session behind. Four store tests covered
+  rollback, scoping, sequence gaps, paging and independent pruning.
+- H67. The old stale-write output claimed zero calls. Attempt counts now
+  include failures, while action requirements count successes. A partial
+  run retains earlier edits, checks and tool events. All 160 focused
+  agent-loop tests passed. The CLI reported the conflict and blocked a
+  stale overwrite in a fork. A fresh read and write passed the project
+  test and left the source conversation unchanged.
+- H69. Added regex, Unicode case folding, file globs and adjustable
+  result caps to governed searches. The focused filesystem suite passed
+  11 tests. CLI tests cover ignored files, invalid patterns, Unicode
+  columns and the next request's actual context.
+- H70. Added compact verification records to headless JSON and reports.
+  A real Makefile check failed on an incorrect edit. A second process
+  resumed, repaired that edit, preserved an outside change and passed the
+  same test. A zero exit with truncated output stayed blocked. After
+  SIGKILL, the original session retained exactly one tool result and a
+  fork ending at the preceding call received a request-only unknown
+  outcome. Neither continuation reapplied the edit.
+- The final focused Linux rerun passed 43 CLI history cases and 16
+  settings commands. Inference used isolated loopback endpoints. These
+  results cover orchestration, side effects and recovery, without measuring
+  hosted model quality, latency or real billing.

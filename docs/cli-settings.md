@@ -308,7 +308,7 @@ a terminal with no prompt exits 1. Options are `-p/--project DIR`,
 
 `--json` prints exactly one compact object on stdout with the keys `mode`
 (`single`/`multi`), `status`, `session_id`, `run_id`, `provider_error_class`,
-`provider_metrics`, `recording`, `final_message`, `files_modified`, `tool_call_count`, `tokens_in`,
+`provider_metrics`, `recording`, `verification`, `final_message`, `files_modified`, `tool_call_count`, `tokens_in`,
 `tokens_out`, `cost_usd`; diagnostics go to stderr. `run_id` echoes the
 `--run-id` label (`null` when not supplied). `provider_error_class` is a
 machine-readable class code for provider-family terminal failures (e.g.
@@ -325,6 +325,48 @@ Exit codes are `0` done, `1` error, `2` needs_user, `3` awaiting_approval,
 `4` blocked, `5` iteration_cap and `6` timeout. Ctrl+C exits `130` and
 Unix SIGTERM exits `143` during execution. See
 [interrupted runs](#interrupted-runs) for cancellation and cleanup.
+
+### Reading test results and recovering a run
+
+`verification` contains the checks observed for this invocation. A null value
+means no snapshot was available, for example after a startup failure. An
+empty array means the snapshot contained no checks. Neither establishes a
+pass. Each check includes its verifier, command label, relative path when
+available, typed outcome, consistency flag, exit code, duration in
+milliseconds and whether the project test output was incomplete. Metadata
+can be null. Raw test logs stay out of this array.
+
+Inspect the whole result before accepting a change. Even exit code zero
+from a test process can accompany a failed check if capture was incomplete.
+Outcomes include `passed`, `failed`, `skipped`, `unavailable`, `error` and
+`cancelled`. A missing typed outcome or `inconsistent: true` needs review.
+The array reports observed results. It does not certify freshness after
+subsequent workspace changes.
+
+```sh
+concerto run --new --json --report-path task.json "Fix the parser and run the tests"
+jq '{status, session_id, files_modified, verification, tool_calls}' task.json
+concerto run --resume "$(jq -er .session_id task.json)" --json \
+  "Read the current files, repair the failing check and rerun the tests"
+```
+
+Use the follow-up after inspecting the first result. `tool_call_count`
+includes failed attempts. Review each tool's `success` and `failure` in
+the report. For `workspace.conflict`, read the current contents and
+reconcile external edits before retrying a write. A blocked run can
+already have changed files.
+
+An explicit provider output limit, refusal, pause, invalid call or other
+incomplete response ends that turn with a provider error. Affected codes
+include `PROVIDER_OUTPUT_LIMIT`, `PROVIDER_RESPONSE_FILTERED`,
+`PROVIDER_TURN_PAUSED`, `PROVIDER_INVALID_TOOL_CALL`,
+`PROVIDER_MALFORMED_RESPONSE`, `PROVIDER_RESPONSE_FAILED` and
+`PROVIDER_INCOMPLETE_RESPONSE`. The harness accounts for reported usage
+and discards pending tools from that response. It does not automatically
+retry these verdicts. A provider transport interruption has its own retry
+rules. Before resuming, check what earlier turns already changed.
+
+### Run exports
 
 The three observability flags are opt-in, file-based side channels — stdout
 stays reserved for the single result object. A value starting with `-` is
@@ -563,6 +605,37 @@ the displayed rows.
 with `role` and `content`. It omits reasoning, replay metadata and structured
 tool payloads. Treat the text as private since prompts and responses may
 contain source code or credentials. An unknown ID returns a nonzero exit code.
+
+### Search and fork a conversation
+
+```sh
+concerto sessions search "parser" --limit 5 --json
+concerto sessions show SESSION_ID
+concerto sessions fork SESSION_ID --through 4 --json > branch.json
+concerto run --resume "$(jq -er .session_id branch.json)" --plan "Review the next steps"
+```
+
+Search matches literal user and assistant text in the current project.
+Matching ignores ASCII case. Queries accept 1–160 characters and must
+contain nonblank text. Use `--` before a query starting with a dash.
+The default limit is 20 matches, with a maximum of 200. JSON returns
+`matches` and `has_more`. Each hit includes a session ID, role, excerpt
+(up to 240 characters) and one-based message number. The number counts
+all roles, matching `sessions show`. Reasoning and structured tool fields
+are excluded from the search. Treat excerpts as private.
+
+A fork copies the selected project's root conversation through the given
+message, inclusive. Omit `--through` to copy the entire conversation.
+The copy is transactional and preserves provider history, including private
+replay fields. `sessions show NEW_ID --json` records the source and fork
+point under `forked_from`. The source and active selection stay unchanged.
+
+The new session starts with its own spending totals and runtime state.
+It inherits no pending approvals or write permissions from previous file
+reads. Read files again before editing. An interrupted historical call may
+have an unknown outcome. Check the workspace before requesting another
+action. Both sessions share the same files. Forking a conversation creates
+no filesystem snapshot and rolls back no edits.
 
 ## Runtime inspection
 

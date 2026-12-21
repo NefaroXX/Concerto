@@ -29,6 +29,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Find and fork saved project conversations with `sessions search` and
+  `sessions fork`. Select an inclusive message number with `--through`.
+- Filter workspace searches by regular expression, case and file glob.
+  Choose a smaller result limit without changing read permissions.
+- Inspect verification outcomes, test exit codes and incomplete capture in
+  `run --json` and `--report-path`.
+
 - Ask a question with `/ask` or request a read-only `/plan` from terminal
   or desktop chat. Follow-ups retain the restriction until the turn
   finishes. Opening the terminal no longer creates an empty session or
@@ -222,6 +229,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rows still accumulate.
 
 ### Fixed
+
+- Reject truncated, refused and malformed model turns before using their
+  tool calls. Preserve reported usage and avoid retries of explicit failures.
+- Keep earlier edits visible when a later step blocks. Count unsuccessful
+  tool attempts without treating them as completed actions. Explain how
+  to recover from stale file revisions.
 
 - Check estimated spending before single-agent requests, response repairs
   and coordinator decisions. Include earlier calls and saved usage on
