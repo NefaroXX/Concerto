@@ -4714,3 +4714,19 @@ configuration writer correctly rejecting a project-sourced profile.
   write with the assigned task and session IDs. The offline CLI comparison
   after the edit confirmed exact edits, independent checks and message
   delivery across the process boundary. Full workspace checks follow.
+
+### H75 coordinator scheduling and coverage
+
+- A standalone `declare_obligations` call can release a graph with
+  `schedule: true`. Omitting `after` still chains work. Explicit `after: []`
+  creates an independent root. Invalid edges, malformed artifact lists
+  and duplicate open assignments fail before graph mutation.
+- With `flexible_owner: true` a busy owner's work may move to a free
+  specialist at declaration time. Coverage, effective permissions, output
+  mode and validation behavior must match. Every graph dispatch checks
+  policy against the actual owner. An unwired coordinator fails closed.
+- An existing replan fixture omitted the policy engine. It now explicitly
+  allows its mock assignments. A separate denial test verifies that no
+  specialist runs without authorization. The orchestrator library passed
+  2,019 tests with one ignored. Warnings-denied orchestrator Clippy and
+  workspace formatting passed.

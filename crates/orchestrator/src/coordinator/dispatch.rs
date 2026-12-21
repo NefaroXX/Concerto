@@ -196,6 +196,109 @@ impl CoordinatorAgent {
     }
 }
 
+impl CoordinatorAgent {
+    /// Graph admission has the same policy identity as immediate delegation.
+    /// This includes validation and recovery after checkpoint restore.
+    pub(super) async fn permit_graph_dispatch(
+        &self,
+        task: &SubTask,
+        paths: &[camino::Utf8PathBuf],
+        cancel: &CancellationToken,
+    ) -> bool {
+        let Some(policy) = &self.policy else { return false };
+        let input = serde_json::json!({"agent_id": task.role.as_str(), "task": task.description,
+            "task_id": task.id.to_string(), "expected_artifacts": paths});
+        let action = PolicyAction {
+            tool_name: CALL_SPECIALIST_TOOL,
+            input: &input,
+            session_id: task.session_id,
+            correlation_id: task.id.0,
+            capability_requirements: Default::default(),
+            sandbox_profile: None,
+            estimated_cost_usd: None,
+            command_facts: None,
+            orchestrator_authority: true,
+            path_facts: None,
+        };
+        matches!(policy.evaluate(&action, cancel.clone()).await, Ok(PolicyVerdict::Allow))
+    }
+
+    fn compatible_owner(&self, owner: &AgentId, candidate: &AgentId) -> bool {
+        let contract = |id: &AgentId| {
+            self.registry.config(id).map(|cfg| {
+                let caps = self
+                    .blueprint_facade
+                    .as_ref()
+                    .map(|f| f.effective_capabilities_for(cfg, id))
+                    .unwrap_or_else(|| cfg.capabilities.effective());
+                (cfg.output_mode, caps)
+            })
+        };
+        contract(owner) == contract(candidate)
+            && self.may_write(owner) == self.may_write(candidate)
+            && self.role_in_kind_stage(owner, StageKind::Acceptance, AgentStage::is_validate)
+                == self.role_in_kind_stage(
+                    candidate,
+                    StageKind::Acceptance,
+                    AgentStage::is_validate,
+                )
+    }
+
+    /// Only a coordinator-declared flexible assignment may move. Peers need
+    /// configured coverage, equivalent tools and the same output contract.
+    pub(super) fn assign_obligations(
+        &self,
+        graph: &TaskGraph,
+        items: &mut [DeclareObligationItem],
+        paths: &[Vec<String>],
+    ) -> Result<(), serde_json::Value> {
+        let mut busy = HashSet::new();
+        let mut seen = HashSet::new();
+        let mut remember = |owner: &AgentId, text: &str, mut artifacts: Vec<String>| {
+            artifacts.sort();
+            // Independent opinions from different readers remain distinct.
+            let actor = (!self.may_write(owner)).then(|| owner.clone());
+            seen.insert((actor, text.trim().to_string(), artifacts))
+        };
+        let existing = self.expected_artifacts_snapshot();
+        for task in graph.all_tasks().into_iter().filter(|t| {
+            matches!(
+                t.status,
+                SubTaskStatus::Declared
+                    | SubTaskStatus::Pending
+                    | SubTaskStatus::Running
+                    | SubTaskStatus::NeedsRevision
+            )
+        }) {
+            busy.insert(task.role.clone());
+            remember(
+                &task.role,
+                &task.description,
+                existing.get(&task.id).into_iter().flatten().map(ToString::to_string).collect(),
+            );
+        }
+        for (index, item) in items.iter_mut().enumerate() {
+            let owner = AgentId::new(&item.agent_id);
+            if !remember(&owner, &item.task, paths[index].clone()) {
+                return Err(serde_json::json!({"error":"duplicate_obligation","index":index,
+                    "message":"An equivalent open assignment already exists. Update or continue it instead."}));
+            }
+            if item.flexible_owner && busy.contains(&owner) {
+                if let Some(peer) = self.stage_of(&owner).and_then(|stage| {
+                    self.registry
+                        .takeover_candidates(&stage, &owner)
+                        .into_iter()
+                        .find(|peer| !busy.contains(peer) && self.compatible_owner(&owner, peer))
+                }) {
+                    item.agent_id = peer.to_string();
+                }
+            }
+            busy.insert(AgentId::new(&item.agent_id));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -360,7 +360,7 @@ Restructuring an open task (use sparingly, deterministically):
 - Both tools are validated against the real graph BEFORE anything changes; a rejected split or merge is a structured error you can read and fix, never a crash.
 
 Declaring work before dispatching it:
-- When the turn needs work, FIRST declare it with declare_obligations (one structured call naming each obligation's owning specialist and work text, chained in order), THEN dispatch each item with call_specialist passing its task_id. Declaration creates Outstanding, not-yet-dispatched work without running anything.
+- When the turn needs work, FIRST declare it with declare_obligations (name each obligation's owner and work text). Send scheduled declarations alone in a single tool call. By default dispatch each item with call_specialist passing its task_id. For independent assignments use after: [] and set schedule: true on the declaration to give the dependency graph to the scheduler. Use flexible_owner: true only when an equivalent registered peer may take a busy owner's assignment. Unscheduled declarations remain Outstanding until dispatched.
 - Declared Implement/Verify work blocks completion until it is dispatched with evidence: closing the run in prose while such obligations stand open is re-prompted, then reported Partial — never accepted as completion. Prose answers the explanation half freely and discharges nothing else.
 - Revise undispatched or unfinished NeedsRevision work with update_obligations (description, artifacts, owner, or release a declared node to Pending). Continue unfinished specialist execution with call_specialist using the SAME task_id; its progress survives and its dependents stay blocked. Completed or in-flight work cannot be edited there.
 
@@ -726,14 +726,18 @@ fn declare_obligations_tool_definition() -> ToolDefinition {
         name: DECLARE_OBLIGATIONS_TOOL.to_string(),
         description: "Declare obligation-bearing work before dispatching it. Each item \
                       becomes a not-yet-dispatched graph node (Outstanding obligation) \
-                      chained in order; dispatch each later with `call_specialist` \
-                      passing its `task_id`. Declared Implement/Verify work blocks \
+                      chained by default. Use schedule=true for automatic graph execution \
+                      or dispatch later via `call_specialist` with its `task_id`. Implement/Verify work blocks \
                       completion until dispatched with evidence — prose alone never \
                       discharges it."
             .to_string(),
         parameters: serde_json::json!({
             "type": "object",
             "properties": {
+                "schedule": {
+                    "type": "boolean",
+                    "description": "Release these obligations for policy-gated graph execution after planning. Do not call them again. Default false."
+                },
                 "obligations": {
                     "type": "array",
                     "minItems": 1,
@@ -754,10 +758,14 @@ fn declare_obligations_tool_definition() -> ToolDefinition {
                                 "items": { "type": "string" },
                                 "description": "Optional workspace-root-relative paths this obligation should produce (canonicalized; fabricated-traversal paths are rejected)."
                             },
+                            "flexible_owner": {
+                                "type": "boolean",
+                                "description": "Allow a compatible peer to take a busy owner's assignment. Default false."
+                            },
                             "after": {
                                 "type": "array",
                                 "items": { "type": "integer" },
-                                "description": "Optional indices of strictly EARLIER obligations (positions in this obligations list) that must finish before this one runs. Defaults to chaining after the previous item."
+                                "description": "Optional indices of strictly EARLIER obligations (positions in this obligations list) that must finish before this one runs. Omit to chain after the previous item. An explicit empty list starts an independent root."
                             }
                         },
                         "required": ["agent_id", "task"]
@@ -2755,12 +2763,14 @@ struct DeclareObligationItem {
     task: String,
     expected_artifacts: Vec<String>,
     after: Vec<usize>,
+    flexible_owner: bool,
 }
 
 /// `declare_obligations` tool arguments: 1–[`MAX_DECLARE_OBLIGATIONS`]
 /// items chained in order (each item defaults to running after the previous
 /// one; explicit `after` indices name strictly earlier items instead).
 struct DeclareObligationsArgs {
+    schedule: bool,
     obligations: Vec<DeclareObligationItem>,
     notes: Option<String>,
     supporting_evidence_ids: Vec<String>,
@@ -2776,26 +2786,38 @@ impl DeclareObligationsArgs {
         let items = arguments.get("obligations").and_then(serde_json::Value::as_array)?;
         let obligations = items
             .iter()
-            .filter_map(|item| {
+            .enumerate()
+            .filter_map(|(index, item)| {
                 let agent_id = item.get("agent_id").and_then(serde_json::Value::as_str)?;
                 let task = item.get("task").and_then(serde_json::Value::as_str)?;
-                let expected_artifacts = parse_string_array(item, "expected_artifacts")
-                    .into_iter()
-                    .map(|raw| {
-                        crate::declared_artifacts::path_without_description(&raw).into_owned()
-                    })
-                    .collect::<Vec<_>>();
-                let after = item
-                    .get("after")
-                    .and_then(serde_json::Value::as_array)
-                    .map(|values| {
-                        values.iter().filter_map(serde_json::Value::as_u64).collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(|index| usize::try_from(index).ok())
-                    .collect::<Vec<_>>();
+                // Never narrow a writer's reservation by dropping malformed paths.
+                let expected_artifacts = match item.get("expected_artifacts") {
+                    None => Vec::new(),
+                    Some(value) => value
+                        .as_array()?
+                        .iter()
+                        .map(|path| {
+                            Some(
+                                crate::declared_artifacts::path_without_description(path.as_str()?)
+                                    .into_owned(),
+                            )
+                        })
+                        .collect::<Option<Vec<_>>>()?,
+                };
+                let after = match item.get("after") {
+                    None => index.checked_sub(1).into_iter().collect(),
+                    Some(value) => value
+                        .as_array()?
+                        .iter()
+                        .map(|dep| usize::try_from(dep.as_u64()?).ok())
+                        .collect::<Option<Vec<_>>>()?,
+                };
+                let flexible_owner = match item.get("flexible_owner") {
+                    None => false,
+                    Some(value) => value.as_bool()?,
+                };
                 Some(DeclareObligationItem {
+                    flexible_owner,
                     agent_id: agent_id.to_owned(),
                     task: task.to_owned(),
                     expected_artifacts,
@@ -2808,7 +2830,16 @@ impl DeclareObligationsArgs {
         }
         let notes = arguments.get("notes").and_then(serde_json::Value::as_str);
         let supporting_evidence_ids = parse_string_array(arguments, "supporting_evidence_ids");
-        Some(Self { obligations, notes: notes.map(str::to_owned), supporting_evidence_ids })
+        let schedule = match arguments.get("schedule") {
+            None => false,
+            Some(value) => value.as_bool()?,
+        };
+        Some(Self {
+            schedule,
+            obligations,
+            notes: notes.map(str::to_owned),
+            supporting_evidence_ids,
+        })
     }
 }
 
@@ -9443,6 +9474,22 @@ impl CoordinatorAgent {
                 let mut subtask = graph.get(&task_id).cloned().ok_or_else(|| {
                     OrchestratorError::AgentLoopError(format!("task {task_id} vanished from graph"))
                 })?;
+                if !self.permit_graph_dispatch(&subtask, &paths, &cancel).await {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    graph.mark_blocked(&task_id);
+                    action_ledger.push(checkpoint::CheckpointAction {
+                        kind: "dispatch-denied".into(),
+                        task_id: Some(task_id),
+                        timestamp: time::OffsetDateTime::now_utc(),
+                        evidence: None,
+                    });
+                    recoverable_notes.push(format!(
+                        "Policy did not authorize scheduled subtask {task_id} for {role}."
+                    ));
+                    continue;
+                }
                 subtask.status = SubTaskStatus::Running;
                 subtask.dependencies = graph.dependencies_of(&task_id);
                 let mut previous_results: Vec<_> = subtask
@@ -9488,7 +9535,7 @@ impl CoordinatorAgent {
                 self.model_dispatch_count = self.model_dispatch_count.saturating_add(1);
                 self.start_worker(&mut workers, ready, claim, agent_context, cancel.clone()).await;
             }
-            if workers.is_empty() && cancel.is_cancelled() {
+            if workers.is_empty() {
                 continue;
             }
             // On failure the ladder may transfer the assignment to a sibling.
@@ -13039,6 +13086,8 @@ impl CoordinatorAgent {
             ledger.coordinator_tool_calls =
                 ledger.coordinator_tool_calls.saturating_add(work_calls as u32);
 
+            let mut scheduled = false;
+            let standalone = tool_calls.len() == 1;
             for tool_call in tool_calls {
                 if cancel.is_cancelled() {
                     return Err(OrchestratorError::Cancelled);
@@ -13226,6 +13275,18 @@ impl CoordinatorAgent {
                     // checkpointed, and every tool call here marks the
                     // session tool-mediated for the conversational-close
                     // gate.
+                    DECLARE_OBLIGATIONS_TOOL
+                        if dispatching
+                            && !standalone
+                            && tool_call
+                                .arguments
+                                .get("schedule")
+                                .and_then(serde_json::Value::as_bool)
+                                == Some(true) =>
+                    {
+                        serde_json::json!({"error":"schedule_requires_own_turn",
+                            "message":"Send a scheduled declaration alone to avoid competing dispatch instructions."})
+                    }
                     DECLARE_OBLIGATIONS_TOOL if dispatching => {
                         self.handle_declare_obligations(
                             graph,
@@ -13299,6 +13360,8 @@ impl CoordinatorAgent {
                         })
                     }
                 };
+                scheduled |=
+                    tool_call.name == DECLARE_OBLIGATIONS_TOOL && result["status"] == "scheduled";
                 if call_plan.is_some() {
                     advisory_plan = call_plan;
                 }
@@ -13353,7 +13416,7 @@ impl CoordinatorAgent {
             //       operator a question — the decision loop ends here. This is
             //       a deliberate stop (not the iteration bound), so the tail's
             //       structural-bound note is suppressed below.
-            if self.requested_user_input.is_some() || self.pending_approval.is_some() {
+            if scheduled || self.requested_user_input.is_some() || self.pending_approval.is_some() {
                 hit_iteration_bound = false;
                 break;
             }
@@ -16942,7 +17005,7 @@ impl CoordinatorAgent {
         ledger: &mut DispatchLedger,
         arguments: &serde_json::Value,
     ) -> serde_json::Value {
-        let Some(args) = DeclareObligationsArgs::parse(arguments) else {
+        let Some(mut args) = DeclareObligationsArgs::parse(arguments) else {
             return serde_json::json!({
                 "error": "invalid_arguments",
                 "message": "declare_obligations requires an obligations array of {agent_id, task, expected_artifacts?, after?} specs",
@@ -17023,6 +17086,11 @@ impl CoordinatorAgent {
             }
             canonical_per_item.push(canonical);
         }
+        if let Err(error) =
+            self.assign_obligations(graph, &mut args.obligations, &canonical_per_item)
+        {
+            return error;
+        }
         let mut agents: Vec<&str> = Vec::new();
         for item in &args.obligations {
             if !agents.contains(&item.agent_id.as_str()) {
@@ -17055,26 +17123,20 @@ impl CoordinatorAgent {
         let mut declared: Vec<(TaskId, String, String)> =
             Vec::with_capacity(args.obligations.len());
         let mut minted: Vec<TaskId> = Vec::with_capacity(args.obligations.len());
-        for (index, (item, canonical)) in
-            args.obligations.iter().zip(canonical_per_item.iter()).enumerate()
-        {
+        for (item, canonical) in args.obligations.iter().zip(&canonical_per_item) {
             let id = TaskId::new();
-            let dep_indices: Vec<usize> = if item.after.is_empty() {
-                // Default chain: every item after the first runs after its
-                // predecessor, giving the investigate → implement → verify →
-                // explain order without naming indices.
-                index.checked_sub(1).into_iter().collect::<Vec<_>>()
-            } else {
-                item.after.clone()
-            };
-            let dep_ids: Vec<TaskId> = dep_indices.into_iter().map(|dep| minted[dep]).collect();
+            let dep_ids: Vec<TaskId> = item.after.iter().map(|dep| minted[*dep]).collect();
             let subtask = SubTask {
                 id,
                 parent_id: dep_ids.first().copied(),
                 session_id: task.session_id,
                 role: AgentId::new(&item.agent_id),
                 description: item.task.clone(),
-                status: SubTaskStatus::Declared,
+                status: if args.schedule {
+                    SubTaskStatus::Pending
+                } else {
+                    SubTaskStatus::Declared
+                },
                 dependencies: dep_ids.clone(),
                 deliverable: None,
                 created_at: time::OffsetDateTime::now_utc(),
@@ -17113,7 +17175,7 @@ impl CoordinatorAgent {
                 },
             );
             ledger.action_ledger.push(checkpoint::CheckpointAction {
-                kind: "declared".into(),
+                kind: if args.schedule { "scheduled" } else { "declared" }.into(),
                 task_id: Some(id),
                 timestamp: time::OffsetDateTime::now_utc(),
                 evidence: None,
@@ -17137,7 +17199,7 @@ impl CoordinatorAgent {
         self.persist_dispatch_checkpoint(graph, task, base_ctx, scope, ledger).await;
 
         serde_json::json!({
-            "status": "declared",
+            "status": if args.schedule { "scheduled" } else { "declared" },
             "obligations": declared
                 .iter()
                 .map(|(id, agent_id, item_task)| serde_json::json!({
@@ -17146,9 +17208,9 @@ impl CoordinatorAgent {
                     "task": item_task,
                 }))
                 .collect::<Vec<_>>(),
-            "hint": "dispatch each obligation with call_specialist passing its task_id; \
+            "hint": if args.schedule { "Work released to the graph scheduler. Do not duplicate these calls." } else { "dispatch each obligation with call_specialist passing its task_id; \
                       declared Implement/Verify work blocks completion until dispatched with \
-                      evidence — prose alone never discharges it",
+                      evidence — prose alone never discharges it" },
         })
     }
 
@@ -25145,7 +25207,8 @@ mod tests {
             bus.clone(),
             provider,
             Arc::new(NullMemoryStore),
-        );
+        )
+        .with_policy_engine(coordinator_allow_all_policy());
 
         // ── 2. Graph: completed Architect → pending Coder ───────────
         let mut graph = TaskGraph::new();
@@ -25498,6 +25561,7 @@ mod tests {
             planning_provider,
             Arc::new(NullMemoryStore),
         )
+        .with_policy_engine(coordinator_allow_all_policy())
         .with_planning_profile(Some(concerto_providers::model::ModelProfile {
             context_window: 8192,
             supports_tool_calling: true,

@@ -476,3 +476,106 @@ async fn collaboration_strict_gate_requires_distinct_review_and_current_test_evi
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn collaboration_explicit_roots_and_compatible_owner_selection_keep_fan_in() {
+    let peer = MockExpertAgent::always_succeed(AgentId::new("other"), "ok")
+        .with_stage(Some(AgentStage::new("research")));
+    let (mut coordinator, task, context, mut graph, mut ledger, mut scope, _workspace) =
+        obligation_harness(vec![
+            peer,
+            MockExpertAgent::always_succeed(AgentId::new("researcher"), "ok"),
+            MockExpertAgent::always_succeed(AgentId::new("reviewer"), "ok"),
+        ]);
+    let declared = declare_for_test(
+        &mut coordinator,
+        &task,
+        &context,
+        &mut graph,
+        &mut ledger,
+        &mut scope,
+        &serde_json::json!({"schedule":true,"obligations":[
+            {"agent_id":"researcher","task":"inspect api"},
+            {"agent_id":"researcher","task":"inspect tests","after":[],"flexible_owner":true},
+            {"agent_id":"reviewer","task":"compare findings","after":[0,1]}
+        ]}),
+    )
+    .await;
+    assert_eq!(declared["status"], "scheduled", "{declared}");
+    assert_eq!(declared["obligations"][1]["agent_id"], "other");
+    assert_eq!(graph.ready_tasks().len(), 2);
+    let ids: Vec<_> = graph.ready_tasks().iter().map(|node| node.id).collect();
+    graph.mark_done(&ids[0]);
+    assert_eq!(graph.ready_tasks().len(), 1);
+    graph.mark_done(&ids[1]);
+    assert_eq!(graph.ready_tasks()[0].role.as_str(), "reviewer");
+}
+
+#[tokio::test]
+async fn collaboration_invalid_edges_and_repeated_jobs_are_atomic() {
+    let (mut coordinator, task, context, mut graph, mut ledger, mut scope, _workspace) =
+        obligation_harness(vec![MockExpertAgent::always_succeed(AgentId::new("coder"), "ok")]);
+    for edge in [serde_json::json!([-1]), serde_json::json!(true), serde_json::json!(["0"])] {
+        let reply = declare_for_test(
+            &mut coordinator,
+            &task,
+            &context,
+            &mut graph,
+            &mut ledger,
+            &mut scope,
+            &serde_json::json!({"obligations":[{"agent_id":"coder","task":"fix","after":edge}]}),
+        )
+        .await;
+        assert_eq!(reply["error"], "invalid_arguments");
+    }
+    let invalid_paths = declare_for_test(
+        &mut coordinator,
+        &task,
+        &context,
+        &mut graph,
+        &mut ledger,
+        &mut scope,
+        &serde_json::json!({"schedule":true,"obligations":[
+            {"agent_id":"coder","task":"fix","expected_artifacts":["src/lib.rs",false]}
+        ]}),
+    )
+    .await;
+    assert_eq!(invalid_paths["error"], "invalid_arguments");
+    let reply = declare_for_test(
+        &mut coordinator,
+        &task,
+        &context,
+        &mut graph,
+        &mut ledger,
+        &mut scope,
+        &serde_json::json!({"obligations":[
+            {"agent_id":"coder","task":"fix","expected_artifacts":["a","b"]},
+            {"agent_id":"coder","task":"fix ","expected_artifacts":["b","a"]}
+        ]}),
+    )
+    .await;
+    assert_eq!(reply["error"], "duplicate_obligation");
+    assert!(graph.is_empty());
+    assert!(ledger.action_ledger.is_empty());
+}
+
+#[tokio::test]
+async fn collaboration_graph_denies_unwired_dispatch_before_specialist_runs() {
+    let bus = EventBus::new(128);
+    let agent = MockExpertAgent::always_succeed(AgentId::new("researcher"), "must not run");
+    let count = agent.call_count_handle();
+    let mut coordinator = coordinator_for_ladder(
+        bus.clone(),
+        vec![agent],
+        Default::default(),
+        Arc::new(MockProvider::default()),
+    );
+    coordinator.policy = None;
+    let session = Ulid::new();
+    let (graph, _) = single_pending_graph(session, "researcher");
+    let (output, _) =
+        run_graph_for_test(&mut coordinator, bus, graph, session, HashMap::new()).await;
+    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(output.completion_status, concerto_core::types::AgentCompletionStatus::Partial);
+    assert!(output.final_message.contains("Policy did not authorize"));
+}

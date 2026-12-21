@@ -158,10 +158,87 @@ prevents the dependent task from becoming ready until its prerequisite completes
 Ready independent tasks may run concurrently. The graph is cycle-validated before
 execution.
 
-This means a review or validate task must not be launched merely because it
-appears in the same plan; if it depends on an implementation, it waits. Research
-handoffs likewise become available to dependent tasks only once their
-prerequisite lands.
+The coordinator can call `declare_obligations` alone with `schedule: true` to
+release a plan for automatic execution. For instance, two readers can start
+immediately and a third can compare their results.
+
+```json
+{
+  "schedule": true,
+  "obligations": [
+    {"agent_id": "researcher", "task": "Inspect the public API"},
+    {"agent_id": "architect", "task": "Check existing callers", "after": []},
+    {"agent_id": "reviewer", "task": "Compare the compatibility risks", "after": [0, 1]}
+  ]
+}
+```
+
+Omitting `after` chains an item to its predecessor. Indices start at zero.
+By default the coordinator retains manual dispatch through `call_specialist`.
+A declaration rejects invalid edges and duplicate open assignments before
+changing the graph. Duplicate detection compares trimmed task text and the
+set of declared paths. Different readers can give independent opinions.
+It cannot recognize paraphrases.
+
+The scheduler checks policy for the selected specialist before starting work.
+Use `flexible_owner: true` on an item to let an available peer cover a busy
+owner at declaration time. The peer needs matching stage coverage, effective
+capabilities, output mode and validation behavior. Without a match the original
+owner keeps the assignment.
+
+A specialist handles one graph assignment at a time. Writers reserve declared
+`expected_artifacts` until settlement. Overlapping paths, including a directory
+and its descendants, serialize writers. Missing declarations or uncertain
+aliases reserve the whole workspace for that writer. These are scheduling
+constraints. Undeclared writes still need normal tool authorization and can
+conflict. Declare every intended output and use dependencies for readers that
+need the finished file.
+
+Each successful settlement updates working memory and checkpoints the graph.
+Newly ready dependents can start while unrelated work continues. Failure
+recovery drains active workers before trying a reassignment.
+
+## Peer messages and handoffs
+
+With a session store, run ID and multiple specialists, model-driven peers can
+use `send_agent_message` with `recipient`, `topic`, `position` and `body`.
+Positions are `note`, `support` or `object`. Opposing positions from different
+senders mark the topic contested. The runtime supplies the sender and task.
+Messages are advisory and cannot authorize a tool or satisfy a test requirement.
+
+The recipient sees the latest eight notes at dispatch and can call
+`read_agent_inbox` while working. Pass `before` with the oldest sequence seen
+to page back. SQLite retains these records within the session and run.
+A new run starts a separate inbox. The limit is 128 notes per recipient per
+run. Exclude credentials and sensitive data from messages.
+
+## Independent checks and process supervision
+
+Both options are explicit. Merge these keys into the corresponding config
+sections to enable them together.
+
+```toml
+[agent]
+strict_verification_gate = true
+
+[multi_agent]
+supervisor_enabled = true
+```
+
+After a team reports changed files, strict verification schedules a review
+and a native project test run once the writers settle. Two distinct non-writing
+specialists outside the authors must supply a structured Pass without major
+or critical issues and fresh passing test evidence. A changed workspace,
+missing coverage or a rejected check leaves the run incomplete. Inspect the
+feedback and continue from the checkpoint. Distinct specialist identities may
+use the same model. Allow enough dispatches and budget for both checks.
+
+Supervision runs eligible freeform execution assignments in a child process.
+Keep `orchestrator-agent-process` beside the CLI. Planning, structured outputs,
+native validation and explicit provider overrides stay in process. Missing
+worker binaries or providers that cannot be rebuilt use the local runner.
+The coordinator owns assignment scope, permissions, usage and recovery.
+A child crash does not automatically replay its writes.
 
 ## The failure ladder
 
