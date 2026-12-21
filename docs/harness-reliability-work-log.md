@@ -3940,3 +3940,45 @@ user workflows in the [harness review](harness-review.md).
   65 benchmark cases, 13 Python tests and both dependency checks.
   The H28 duplicate-version warning set matched the prior 68 entries.
   The first eight jobs on the #386 merge passed and six were pending.
+
+## 2026-12-21 — H48, explicit inspection and planning
+
+- [PR #387](https://github.com/NefaroXX/Concerto/pull/387) carries H47 at
+  `4b01388`. Started H48 separately while the hosted jobs ran.
+- A normal question in forced single-agent mode could spend 25 requests
+  with no tool calls. Each text-only response triggered a request for a
+  file write or deletion. That reminder was also persisted as a user turn.
+  Work mode now gives one correction between tool turns. A no-action
+  response still fails, preserves the two paid replies, skips project
+  tests and recommends the explicit inspection options.
+- Added `run --read-only` and `run --plan`. The new path restores
+  conversation history without resuming a pending execution checkpoint.
+  It builds a read-only registry, narrows the existing policy and excludes
+  command probes, verification, Git initialization and extensions.
+  Normal provider accounting and session recording stay active.
+- The first focused run confirmed the real project remained unchanged
+  and the model saw the file it requested. The expected denial text in
+  one test was too late in the execution path. Input validation rejected
+  a write before policy. Now check the structured tool error and call ID
+  at the provider and exercise the policy and tool guards independently.
+  The captured prompt also revealed irrelevant shell advice. Replaced
+  that advice for inspection and disabled eager skill discovery there.
+- The first 117 targeted tests passed. The full battery then caught
+  missing audit entries in the coordinator's consultation and investigation
+  tests. The enum in the advertised schema rejected a well-formed mutation
+  before the policy could record it. Retained the narrow tool interface
+  and mandatory execution guard. The operation description advertises
+  only reads, and the read-only policy now records denials with their path
+  facts. Verified the exact decision and path in the CLI fixture's database.
+  Both failing tests and all 27 other focused checks passed. Restarted
+  the entire battery as `h48-ci2`.
+- All 14 jobs passed on the #386 merge, including both development
+  binaries. [PR #387](https://github.com/NefaroXX/Concerto/pull/387) then
+  passed all 12 pull request checks. No review threads were open. Merged
+  as `7b61964` and verified the merge parents and tree match the reviewed
+  source. Started monitoring the three workflows on `dev`.
+- Committed the policy and runner as `b0f9154` and the CLI and process
+  tests as `dd7939e`. All 18 local stages passed. The workspace passed
+  6,287 tests, with zero failures and 17 ignored. Rechecked all 873 inputs,
+  the 65 benchmark cases and 13 Python tests. Deny, audit and the complete
+  audit validator passed. The 68 H28 warnings matched the prior scan.
