@@ -29,7 +29,8 @@ use concerto_core::types::{
 use concerto_core::{CancellationToken, OrchestratorError};
 use concerto_orchestrator::harness_service::ApproveInvocationSink;
 use concerto_orchestrator::runtime_runner::{
-    memory_enabled, run_shared_agent_with_session, AgentRunRequest, SharedServices,
+    inspect_with_session, memory_enabled, run_shared_agent_with_session, AgentRunRequest,
+    InspectionMode, SharedServices,
 };
 use concerto_orchestrator::services::{RequestBuilder, ServicesBuilder};
 use concerto_orchestrator::session_manager::{
@@ -82,6 +83,7 @@ pub(crate) struct RunOptions {
     pub(crate) provider_id: Option<String>,
     pub(crate) model: Option<String>,
     pub(crate) multi_agent: bool,
+    pub(crate) inspection: Option<InspectionMode>,
     pub(crate) fast: bool,
     pub(crate) json: bool,
     pub(crate) approvals: ApprovalMode,
@@ -102,6 +104,7 @@ struct RunRequest {
     provider_id: Option<String>,
     model: Option<String>,
     multi_agent: bool,
+    inspection: Option<InspectionMode>,
     fast: bool,
     json: bool,
     approvals: ApprovalMode,
@@ -136,6 +139,8 @@ fn usage() -> String {
          \x20       --provider <ID>      Use this configured provider for the turn\n\
          \x20       --model <MODEL>      Choose an offered model for the turn\n\
          \x20   -m, --multi-agent        Use coordinator multi-agent orchestration\n\
+         \x20       --read-only          Answer using project file reads only\n\
+         \x20       --plan               Propose a plan under the same read-only rules\n\
          \x20   -f, --fast               Skip memory retrieval for trivial tasks\n\
          \x20       --approvals <MODE>   deny (default, fail-closed) | auto\n\
          \x20       --timeout <SECS>     Bounds the agent loop after startup; exit {EXIT_TIMEOUT}\n\
@@ -195,6 +200,7 @@ pub(crate) fn run_run_subcommand(
     // honour `--json` and report through the same single-object contract, and
     // so the report path is available at this choke point on every outcome.
     let mode = if request.multi_agent { "multi" } else { "single" };
+    let inspection = request.inspection;
     let json_mode = request.json;
     let run_id = request.run_id.clone();
     let report_path = request.report_path.clone();
@@ -204,10 +210,18 @@ pub(crate) fn run_run_subcommand(
     // still produce a JSON error object instead of exiting with empty stdout.
     // Pre-parse usage errors are intentionally left to propagate: stdout JSON
     // cannot be promised when the flags themselves were unparseable.
-    let outcome = match run_request(request) {
+    let mut outcome = match run_request(request) {
         Ok(outcome) => outcome,
         Err(error) => error_outcome(json_mode, mode, run_id.as_deref(), &error),
     };
+    if let Some(inspection) = inspection {
+        let kind = match inspection {
+            InspectionMode::ReadOnly => "read_only",
+            InspectionMode::Plan => "plan",
+        };
+        outcome.json["inspection"] = json!(kind);
+        outcome.report_json["inspection"] = json!(kind);
+    }
     write_report_if_requested(report_path.as_deref(), &outcome);
     emit(&outcome);
     std::process::exit(outcome.exit_code);
@@ -223,6 +237,7 @@ fn run_request(request: RunRequest) -> anyhow::Result<RunOutcome> {
         provider_id: request.provider_id,
         model: request.model,
         multi_agent: request.multi_agent,
+        inspection: request.inspection,
         fast: request.fast,
         json: request.json,
         approvals: request.approvals,
@@ -250,6 +265,7 @@ fn parse_run_args(args: &[String], default_project: Option<&Path>) -> anyhow::Re
     let mut provider_id = None;
     let mut model = None;
     let mut multi_agent = false;
+    let mut inspection = None;
     let mut fast = false;
     let mut json = false;
     let mut approvals = ApprovalMode::Deny;
@@ -265,6 +281,16 @@ fn parse_run_args(args: &[String], default_project: Option<&Path>) -> anyhow::Re
         match arg {
             "-h" | "--help" => return Ok(ParsedRun::Help),
             "-m" | "--multi-agent" => multi_agent = true,
+            "--read-only" | "--plan" => {
+                if inspection.is_some() {
+                    anyhow::bail!("choose only one of --read-only or --plan");
+                }
+                inspection = Some(if arg == "--plan" {
+                    InspectionMode::Plan
+                } else {
+                    InspectionMode::ReadOnly
+                });
+            }
             "-f" | "--fast" => fast = true,
             "--json" => json = true,
             "--" => {
@@ -380,6 +406,11 @@ fn parse_run_args(args: &[String], default_project: Option<&Path>) -> anyhow::Re
     }
 
     // One or more positionals form the prompt; an absent prompt (or `-`) reads stdin.
+    if inspection.is_some() && (multi_agent || approvals == ApprovalMode::Auto) {
+        anyhow::bail!(
+            "--read-only and --plan cannot be combined with --multi-agent or --approvals auto"
+        );
+    }
     let prompt = if positionals.is_empty() {
         PromptSpec::Stdin
     } else {
@@ -399,6 +430,7 @@ fn parse_run_args(args: &[String], default_project: Option<&Path>) -> anyhow::Re
         provider_id,
         model,
         multi_agent,
+        inspection,
         fast,
         json,
         approvals,
@@ -474,7 +506,10 @@ pub(crate) trait AgentRunner: Send + Sync {
 }
 
 /// Production runner: the same entry the TUI and desktop call.
-struct SharedAgentRunner(SessionSelection);
+struct SharedAgentRunner {
+    selection: SessionSelection,
+    inspection: Option<InspectionMode>,
+}
 
 impl AgentRunner for SharedAgentRunner {
     fn run(
@@ -482,7 +517,10 @@ impl AgentRunner for SharedAgentRunner {
         request: AgentRunRequest,
         services: SharedServices,
     ) -> BoxFuture<'_, Result<AgentOutput, OrchestratorError>> {
-        Box::pin(run_shared_agent_with_session(request, services, self.0))
+        match self.inspection {
+            Some(mode) => Box::pin(inspect_with_session(request, services, self.selection, mode)),
+            None => Box::pin(run_shared_agent_with_session(request, services, self.selection)),
+        }
     }
 }
 
@@ -566,7 +604,8 @@ async fn execute(options: RunOptions) -> anyhow::Result<RunOutcome> {
         .await
         .map_err(|error| anyhow::anyhow!("could not open session database: {error}"))?,
     );
-    let runner = Arc::new(SharedAgentRunner(options.session));
+    let runner =
+        Arc::new(SharedAgentRunner { selection: options.session, inspection: options.inspection });
     Ok(execute_with_runner(options, runner, config, Some(session_manager)).await)
 }
 
@@ -632,7 +671,15 @@ pub(crate) async fn execute_with_runner(
     // has emitted its terminal line, so the receiver never observes a closed
     // channel before `run_finished`.
     let bus_keepalive = bus.clone();
-    let mut services_builder = ServicesBuilder::new(bus, config.clone(), sink);
+    let enable_memory =
+        options.inspection.is_none() && memory_enabled(options.fast, config.memory.enabled);
+    let mut config = config;
+    if options.inspection.is_some() {
+        // ServicesBuilder performs eager skill discovery during construction.
+        config.skills = None;
+        config.mcp = None;
+    }
+    let mut services_builder = ServicesBuilder::new(bus, config, sink);
     if let Some(manager) = session_manager {
         services_builder = services_builder.with_session_manager(manager);
     }
@@ -643,7 +690,7 @@ pub(crate) async fn execute_with_runner(
         RequestBuilder::new(options.prompt.clone(), options.project.clone(), cancel.clone())
             .with_single_agent(!options.multi_agent)
             .with_provider_model(options.provider_id.clone(), options.model.clone())
-            .with_memory_enabled(memory_enabled(options.fast, config.memory.enabled))
+            .with_memory_enabled(enable_memory)
             .build();
 
     let timed_out = Arc::new(AtomicBool::new(false));
@@ -695,7 +742,12 @@ pub(crate) async fn execute_with_runner(
                 // Only provider failures carry a stable class code; everything
                 // else (config/session/agent-loop errors) reports `null`.
                 let is_provider = matches!(&error, OrchestratorError::Provider(_));
-                let message = error.to_string();
+                let message = match &error {
+                    OrchestratorError::ExecutionRequiredButNoTools => format!(
+                        "{error}. For a question use --read-only. For an implementation proposal use --plan."
+                    ),
+                    _ => error.to_string(),
+                };
                 let provider_error_class = if is_provider {
                     Some(concerto_core::failures::ClassifiedFailure::from(error).code)
                 } else {
@@ -739,8 +791,7 @@ fn diagnostics(
             .clone()
             .unwrap_or_else(|| "policy-gated action".to_string());
         stderr.push(format!(
-            "denied policy approval for '{action}' (headless default); \
-             re-run with --approvals auto to permit it"
+            "denied policy approval for '{action}'. Review the action and project policy before retrying."
         ));
     }
     std::mem::take(stderr)
@@ -1508,6 +1559,7 @@ mod tests {
             provider_id: None,
             model: None,
             multi_agent: false,
+            inspection: None,
             fast: false,
             json,
             approvals: ApprovalMode::Deny,
@@ -1801,6 +1853,31 @@ mod tests {
         assert_eq!(request.approvals, ApprovalMode::Auto);
         assert_eq!(request.timeout, Some(Duration::from_secs(30)));
         assert!(request.project.is_dir(), "project must resolve to a real directory");
+    }
+
+    #[test]
+    fn inspection_modes_reject_ambiguous_or_acting_flags_in_any_order() {
+        let dir = TempDir::new().unwrap();
+        let parse = |args: &[&str]| {
+            let args = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            parse_run_args(&args, Some(dir.path()))
+        };
+        for (flag, expected) in
+            [("--read-only", InspectionMode::ReadOnly), ("--plan", InspectionMode::Plan)]
+        {
+            let ParsedRun::Options(request) =
+                parse(&[flag, "--new", "--approvals", "deny", "Explain"]).unwrap()
+            else {
+                panic!("inspection should be executable")
+            };
+            assert_eq!(request.inspection, Some(expected));
+            for other in ["--read-only", "--plan", "--multi-agent", "-m"] {
+                assert!(parse(&[other, flag]).is_err());
+                assert!(parse(&[flag, other]).is_err());
+            }
+            assert!(parse(&[flag, "--approvals", "auto"]).is_err());
+            assert!(parse(&["--approvals", "auto", flag]).is_err());
+        }
     }
 
     #[test]

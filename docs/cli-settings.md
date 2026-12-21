@@ -197,7 +197,7 @@ an external orchestrator can branch on
 (several words are joined), `-`, or omitted — the last two read piped stdin;
 a terminal with no prompt exits 1. Options are `-p/--project DIR`,
 `--new` or `--resume ID|active`, `--provider ID`, `--model MODEL`,
-`-m/--multi-agent`, `-f/--fast` (skip memory retrieval), `--json`,
+`--read-only` or `--plan`, `-m/--multi-agent`, `-f/--fast` (skip memory retrieval), `--json`,
 `--approvals deny|auto`, `--timeout SECS`, `--run-id LABEL`,
 `--events-json PATH`, and `--report-path FILE`; they must follow `run`.
 
@@ -276,6 +276,39 @@ database as the TUI, so they can be inspected afterwards with
 `concerto sessions show SESSION_ID`, `concerto sessions events SESSION_ID`,
 `concerto audit SESSION_ID --json`, and
 `concerto sessions runtime SESSION_ID --json`.
+
+## Inspection and planning
+
+```sh
+concerto run --new --read-only "Where are request timeouts enforced?"
+concerto run --plan --json "Plan a change to the default timeout and its tests"
+```
+
+Use `--read-only` for an explanation and `--plan` for an advisory proposal
+with affected paths, risks and verification steps. Each requires a single
+agent. Choose one flag and omit `--multi-agent` and `--approvals auto`.
+JSON and reports retain `mode=single` and add `inspection` with value
+`read_only` or `plan`. A direct answer can finish in one request without
+tools. An empty answer returns `blocked`.
+
+The only available tool is `filesystem`, restricted to `read`, `list`
+and `exists` under the project's normal policy. Inspection skips Git
+initialization, environment command probes, project tests, extensions,
+memory indexing, delegation and checkpoint execution. A resumed session
+contributes its conversation history. An outstanding execution checkpoint
+is left alone. A plan grants no permission to apply changes.
+
+Normal configuration and enabled project instructions still apply. The
+selected built-in provider can receive prompts, history and file contents.
+Check the project's configuration and the provider before sharing sensitive
+content. Sessions, audit and usage records are written as usual. Explicit
+`--events-json`, `--report-path` and shell redirections can write files to
+paths you specify.
+
+For an actual edit, start a separate work turn without either flag. The
+default work loop requires evidence of a change. After two consecutive
+text replies without such evidence it stops. Its single corrective prompt
+stays out of the stored user history.
 
 ## One-turn provider and model selection
 
