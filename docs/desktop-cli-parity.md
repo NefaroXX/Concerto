@@ -21,6 +21,10 @@ Parity applies to capabilities, settings, data and actions. Only graphical
 presentation is exempt. A Studio layout does not exclude agent configuration;
 a graph has textual data; desktop appearance preferences can be set from CLI.
 
+The terminal and desktop both support [read-only questions and plans](cli-settings.md#inspection-and-planning).
+An explicit `/ask`, `/read-only` or `/plan` selects the same restricted runner
+used by headless inspection. The coordinator handles ordinary work turns.
+
 ## Implemented settings and management parity
 
 | Desktop capability | CLI equivalent | Behavior |

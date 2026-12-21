@@ -4461,3 +4461,62 @@ configuration writer correctly rejecting a project-sourced profile.
 - Denied compiler and Clippy warnings. Both supply-chain gates and the
   complete audit check passed. Compared the 68 duplicate-version
   diagnostics with H60 and found no changes. No exception was added.
+
+## 2026-12-21 — H59, interactive inspection and session restoration
+
+- Added `/ask`, `/read-only` and `/plan` to both frontends through the
+  shared conversation controller. Restrict the selected provider, tool
+  registry and service construction before running a turn. Keep the
+  checkpoint untouched. Queued follow-ups and recovered drafts retain
+  the restriction. Refuse mode changes while busy.
+- Match credential readiness to the provider factory, including a real
+  environment lookup. Inspection skips specialist preflight. Tests use
+  an isolated Linux child process, temporary SQLite store and loopback
+  listener with an unusable specialist. Check the same session, three
+  actual requests, tools, mode, plan guidance and checkpoint retention.
+- Fixed a Rust ownership error in preparation. The first 77 focused
+  tests passed, but a real pseudo-terminal exposed a separate startup
+  side effect. After adding a cursor-position reply to the PTY driver,
+  `h59-tty2.log` found a new `.git`. A follow-up check found it before
+  the first keystroke (`h59-start-before.log`). The startup regression
+  test independently failed at that assertion (`h59-startup-before.log`).
+- Terminal startup now validates and loads an active selection without
+  creating a session or starting Git. A supplied session manager cannot
+  re-enable initialization when disabled by the effective settings.
+  The same PTY check in `h59-start-after.log` found an empty project on
+  startup and after both messages, only the filesystem tool, the expected
+  prior question on the second request and exit status zero. All 84
+  focused tests passed in `h59-focused3.log`.
+
+### GitHub checks in progress
+
+- macOS jobs `156867444231` on the #390 merge and `156867573215` on
+  #391 were both cancelled without a runner or steps. Both annotations
+  report macOS arm64 capacity and no assigned runner. Retried only the
+  PR job after its native siblings passed. Its replacement is
+  `156880942078`. The merge remains gated on the actual results.
+
+### H59 verification
+
+- `8405d0c` passed all 18 stages in `h59-ci`. Rechecked 886 inputs.
+  Rust reported 6,374 passed, zero failed and 17 ignored. All 65
+  benchmark cases and all 13 Python tests passed. Checked both single
+  frontend builds, the workspace, four WASM guests, startup, launcher,
+  cache and palette checks.
+- Both supply-chain gates and complete audit validation passed. All
+  68 duplicate-version diagnostics matched H56. Compiler warnings were
+  denied. Checked SQLCipher rejection output against the passing
+  wrong-key tests.
+- Retried only the unassigned macOS job on the #390 merge after its
+  Windows and Linux siblings passed. Job `156883156909` acquired a
+  runner. Both #390 and #391 still require final macOS results.
+
+### Spending-control investigation
+
+- A local mock provider reported 5,000 input and 500 output tokens.
+  With a $0.01 cap, estimated session usage reached $0.0175. Four
+  additional requests were sent while resuming in read-only, plan
+  and normal work modes. A fresh ordinary work turn also paid for
+  an unnecessary second response in the simulation. No live service
+  or credentials were used. See `h63-budget-before.log`. Prioritize
+  admission, settlement and regression coverage for this path.

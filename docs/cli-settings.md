@@ -419,6 +419,23 @@ To send a file again on resume, supply `--file` again.
 
 ## Inspection and planning
 
+In terminal and desktop chat, begin a message with `/ask` (or
+`/read-only`) or `/plan`.
+
+```text
+/ask Where are request timeouts enforced?
+/plan Add a timeout option and cover it with tests.
+```
+
+These commands use only the selected provider. Any follow-up queued
+while the turn runs remains in the same mode. Wait for the turn to
+finish or stop it before switching modes. After it finishes, an ordinary
+message starts a work turn, which can use tools and resume pending work.
+Use the command again to keep inspecting. Opening the terminal restores
+an existing session without initializing Git or starting a new session.
+
+For a script, use the equivalent flags.
+
 ```sh
 concerto run --new --read-only "Where are request timeouts enforced?"
 concerto run --plan --json "Plan a change to the default timeout and its tests"
@@ -446,7 +463,7 @@ content. Sessions, audit and usage records are written as usual. Explicit
 paths you specify.
 
 For an actual edit, start a separate work turn without either flag. The
-default work loop requires evidence of a change. After two consecutive
+headless single-agent work loop requires evidence of a change. After two consecutive
 text replies without such evidence it stops. Its single corrective prompt
 stays out of the stored user history.
 

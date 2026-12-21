@@ -29,6 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Ask a question with `/ask` or request a read-only `/plan` from terminal
+  or desktop chat. Follow-ups retain the restriction until the turn
+  finishes. Opening the terminal no longer creates an empty session or
+  initializes Git.
 - Attach up to eight project files or line ranges with `run --file`.
   Enforce read permissions before inference and report the selected
   revisions without copying the file bodies into subsequent turns.
