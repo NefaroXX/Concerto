@@ -16,6 +16,7 @@ pub mod facade;
 pub mod legacy;
 pub mod managed;
 mod migration;
+pub mod project_trust;
 pub mod projects;
 mod saving;
 mod schema;
@@ -160,47 +161,41 @@ fn load_config_documents(
         figment.extract_inner("shell_security").map_err(|e| ConfigError::Load(e.to_string()))?;
     let trusted_global: AppConfig =
         figment.extract().map_err(|e| ConfigError::Load(e.to_string()))?;
-    let trusted_shell_settings = trusted_global.shell_settings;
-
-    // 2) Project-scoped config (inserted between global config and env).
-    // Maintainer decision (2026-09): orchestration is GLOBAL ONLY — the
-    // global-only orchestration keys ([`saving::GLOBAL_ONLY_ORCHESTRATION_KEYS`])
-    // are stripped from the PROJECT document before the merge, so a project
-    // `[orchestration]` / `[multi_agent.custom_agents]` /
-    // `[multi_agent.model_pins]` no longer collides with a seeded global
-    // selection at the exactly-one blueprint seam. Every other project key
-    // (policy, spend caps, relationships, presets, run limits, the rest of
-    // `[multi_agent]`) keeps its layered precedence. Nothing is ever written:
-    // removal is load-time only. When nothing is to strip the raw file is
-    // merged exactly as before (figment reads it, byte-identical behavior).
+    let mut project_source = None;
+    // Read a project document once, strip global-only orchestration keys,
+    // then check trust before merging any security-sensitive settings.
+    // SettingsEditor validates proposed documents in memory. It cannot
+    // grant trust and every execution reloads from disk.
     if let Some(root) = project_root {
-        let project_file = root.join(legacy::NEW_PROJECT_CONFIG_FILE);
-        if project_document.is_some() || project_file.exists() {
-            let raw = match project_document {
-                Some(document) => document.to_string(),
-                None => std::fs::read_to_string(&project_file).map_err(|e| {
-                    ConfigError::Load(format!("failed to read {}: {e}", project_file.display()))
-                })?,
-            };
+        let document = match project_document {
+            Some(document) => Some(document.to_owned()),
+            None => project_trust::read_project(root)?,
+        };
+        if let Some(raw) = document {
             let stripped = crate::saving::strip_project_orchestration_keys(&raw)?;
-            match stripped {
+            let effective = match &stripped {
                 Some(stripped) => {
                     tracing::warn!(
-                        project = %project_file.display(),
+                        project = %root.join(legacy::NEW_PROJECT_CONFIG_FILE).display(),
                         ignored = %stripped.removed_keys.join(", "),
-                        "orchestration is global only: ignoring project config \
-                         orchestration keys — use the Studio's import action to move \
-                         them into the global config"
+                        "orchestration is global only. Use Studio to import project orchestration keys"
                     );
-                    figment = figment.merge(Toml::string(&stripped.document));
+                    stripped.document.as_str()
                 }
-                // Nothing to strip: the document merges exactly as before,
-                // straight from the file (byte-identical behavior).
-                None if project_document.is_none() => {
-                    figment = figment.merge(Toml::file(&project_file));
-                }
-                None => figment = figment.merge(Toml::string(&raw)),
+                None => raw.as_str(),
+            };
+            project_trust::authorize(
+                root,
+                &raw,
+                effective,
+                &trusted_global,
+                project_document.is_some(),
+            )?;
+            if project_document.is_none() {
+                project_source =
+                    Some(project_trust::ProjectSource::capture(root, &raw, global_config.clone())?);
             }
+            figment = figment.merge(Toml::string(effective));
         }
     }
 
@@ -218,7 +213,9 @@ fn load_config_documents(
     // Apply schema migration if needed.
     let mut config = migration::migrate_config(config)?;
     config.shell_security = shell_security;
-    config.shell_settings = trusted_shell_settings;
+    config.shell_settings = trusted_global.shell_settings;
+    config.trusted_project_configs = trusted_global.trusted_project_configs;
+    config.project_source = project_source;
     config.shell_security.validate().map_err(ConfigError::Load)?;
 
     // Per-agent config files (single source of truth): when the global
@@ -481,9 +478,19 @@ fn apply_project_roots_env(config: &mut AppConfig) -> Result<(), ConfigError> {
 /// deduped) so the file and the chat buckets always agree; the write
 /// itself is a byte-identical no-op when the list is already canonical.
 pub fn save_config(config: &AppConfig, path: &Path) -> Result<(), ConfigError> {
+    if config.project_source.is_some() {
+        return Err(ConfigError::Load(
+            "save the global profile separately from project settings".into(),
+        ));
+    }
     let mut lock = shell_security::config_lock(path)?;
     let _guard = lock.write().map_err(|e| ConfigError::Load(e.to_string()))?;
     let current = shell_security::read_shell_security(path)?;
+    if project_trust::saved_grants(path)? != config.trusted_project_configs {
+        return Err(ConfigError::Load(
+            "project trust changed. Reload settings before saving".into(),
+        ));
+    }
     if current != config.shell_security {
         return Err(ConfigError::Load(
             "security changes require the shell security client; reload settings before saving"
@@ -656,6 +663,11 @@ mod tests {
         )
         .unwrap();
 
+        // Raising a user cap needs an explicit grant. Approval preserves the
+        // distinction between layered settings and the global document.
+        assert!(load_config(Some(&global_path), Some(&project)).is_err());
+        let status = project_trust::status(&global_path, &project).unwrap();
+        project_trust::set_approval(&global_path, &project, status.revision.as_deref()).unwrap();
         let effective = load_config(Some(&global_path), Some(&project)).unwrap();
         let global = load_global_config(Some(&global_path)).unwrap();
         assert_eq!(effective.session_spend_cap_usd, Some(2.0));
@@ -1398,6 +1410,11 @@ relationship = "supervises"
         )
         .unwrap();
 
+        // Relationship overrides need review. A grant must never make
+        // global-only orchestration keys effective in a project.
+        let status = project_trust::status(&global_path, &project).unwrap();
+        assert_eq!(status.guarded_keys, ["multi_agent"]);
+        project_trust::set_approval(&global_path, &project, status.revision.as_deref()).unwrap();
         let cfg = load_config(Some(&global_path), Some(&project)).expect("must load");
         // Orchestration keys resolved GLOBAL-ONLY:
         assert_eq!(
@@ -1427,10 +1444,10 @@ relationship = "supervises"
     }
 
     /// No-strip case is byte-identical to the pre-enforcement loader: a
-    /// project config without orchestration keys merges exactly as before
-    /// (one precedence run proving both layers resolve).
+    /// Project overrides retain precedence after review, including files
+    /// with no global-only orchestration keys to remove.
     #[test]
-    fn no_strip_case_merges_exactly_as_before() {
+    fn project_trust_no_strip_case_preserves_approved_spend_cap_precedence() {
         let dir = tempfile::tempdir().unwrap();
         let global_path = dir.path().join("config.toml");
         std::fs::write(
@@ -1451,8 +1468,20 @@ relationship = "supervises"
             saving::strip_project_orchestration_keys(&raw).expect("parsed").is_none(),
             "the document carries none of the ignored keys"
         );
+        assert!(load_config(Some(&global_path), Some(&project)).is_err());
+        let status = project_trust::status(&global_path, &project).unwrap();
+        assert_eq!(status.guarded_keys, ["session_spend_cap_usd"]);
+        project_trust::set_approval(&global_path, &project, status.revision.as_deref()).unwrap();
         let cfg = load_config(Some(&global_path), Some(&project)).unwrap();
         assert_eq!(cfg.session_spend_cap_usd, Some(2.0));
+        let file = project.join(legacy::NEW_PROJECT_CONFIG_FILE);
+        std::fs::write(&file, "session_spend_cap_usd = 0.5\n").unwrap();
+        let lower = load_config(Some(&global_path), Some(&project)).unwrap();
+        assert_eq!(lower.session_spend_cap_usd, Some(0.5));
+        assert_eq!(
+            load_global_config(Some(&global_path)).unwrap().session_spend_cap_usd,
+            Some(1.0)
+        );
     }
 
     // ---- per-agent config files (single source of truth) ----

@@ -472,6 +472,44 @@ fn runtime_inspection_reads_saved_state_while_another_frontend_holds_the_lock() 
 }
 
 #[test]
+fn project_trust_controls_provider_selection_and_revokes_changed_files() {
+    let f = Fixture::new();
+    let project = f.dir.path().join("project");
+    let file = project.join(".concerto.toml");
+    let document = r#"[model_settings]
+global_default_model="fixture"
+[[model_settings.providers]]
+id="local-choice"
+name="test"
+provider="openai"
+model="fixture"
+api_base="https://project.invalid/v1"
+keyring_key="example-only"
+timeout_seconds=30
+"#;
+    std::fs::write(&file, document).unwrap();
+    let providers = ["providers", "list", "--json"];
+    let response = f.command(&providers);
+    assert!(!response.status.success());
+    assert!(String::from_utf8_lossy(&response.stderr).contains("workspace trust status"));
+    let status = f.success(&["workspace", "trust", "status", "--json"]);
+    assert!(!status.contains("project.invalid") && !status.contains("example-only"));
+    let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+    assert_eq!(status["guarded_keys"], serde_json::json!(["model_settings"]));
+    let revision = status["revision"].as_str().unwrap();
+    let approval = ["workspace", "trust", "approve", revision, "--json"];
+    f.success(&approval);
+    let selected: serde_json::Value = serde_json::from_str(&f.success(&providers)).unwrap();
+    assert_eq!(selected["default"]["provider_id"], "local-choice");
+    std::fs::write(&file, format!("{document}\n# new version\n")).unwrap();
+    assert!(!f.command(&providers).status.success());
+    assert!(!f.command(&approval).status.success());
+    f.success(&["workspace", "trust", "revoke"]);
+    std::fs::write(&file, document).unwrap();
+    assert!(!f.command(&providers).status.success());
+}
+
+#[test]
 fn workspace_recursive_search_and_line_ranges_need_no_provider() {
     let fixture = Fixture::new();
     let root = fixture.dir.path().join("project");

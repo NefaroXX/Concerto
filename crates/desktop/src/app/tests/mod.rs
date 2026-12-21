@@ -1153,6 +1153,22 @@ fn project_dir_picker_opens_and_cancels() {
 }
 
 #[test]
+fn project_trust_failed_switch_keeps_the_active_project_and_forgets_the_pending_session() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".concerto.toml"), "[project_context]\nenabled=true").unwrap();
+    let (mut app, _) = App::new();
+    let current = app.project_dir.clone();
+    let id = concerto_core::ids::new_id();
+    app.conversation.select_session(Some(id));
+    app.pending_tree_session = Some(concerto_core::ids::new_id().to_string());
+    let _ = app.switch_project_dir(dir.path());
+    assert_eq!(app.project_dir, current);
+    assert_eq!(app.conversation.session_id, Some(id));
+    assert!(app.pending_tree_session.is_none());
+    assert!(app.toasts.has_toasts());
+}
+
+#[test]
 fn project_dir_apply_switches_active_folder() {
     let (mut app, _) = App::new();
     let _ = app.chat.update(crate::views::chat::Message::AddUser("old task".into()));

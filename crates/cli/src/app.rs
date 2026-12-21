@@ -689,9 +689,9 @@ impl App {
     /// The session manager is shared (project-agnostic store), so it is reused.
     pub fn switch_project(&mut self, new_dir: PathBuf, _rt: &tokio::runtime::Handle) {
         let canonical = concerto_core::helpers::canonical_project_path(&new_dir);
-        if !canonical.exists() {
+        if !canonical.is_dir() {
             self.push_line(Line::from(format!(
-                "Project directory does not exist: {}",
+                "Project directory does not exist or is not a folder: {}",
                 canonical.display()
             )));
             return;
@@ -706,19 +706,25 @@ impl App {
             self.push_line(Line::from("Stop the current work before switching projects."));
             return;
         }
+        // Preserve the current session and indexer if the destination needs
+        // approval or cannot be loaded.
+        let config_path = concerto_config::default_config_path();
+        let load = || -> Result<_, concerto_core::error::ConfigError> {
+            let global = concerto_config::load_global_config(config_path.as_ref())?;
+            let effective = concerto_config::load_config(config_path.as_ref(), Some(&canonical))?;
+            Ok((global, effective))
+        };
+        let (global_config, effective_config) = match load() {
+            Ok(settings) => settings,
+            Err(error) => {
+                self.push_line(Line::from(format!("Could not switch project. {error}")));
+                return;
+            }
+        };
         self.run_stage = None;
-
-        // Cancel memory indexer if active and clear it.
         if let Some(prev) = self.memory.lock().unwrap_or_else(|error| error.into_inner()).take() {
             prev.cancel.cancel();
         }
-
-        // Reload configs for the new project.
-        let config_path = concerto_config::default_config_path();
-        let global_config =
-            concerto_config::load_global_config(config_path.as_ref()).unwrap_or_default();
-        let effective_config = concerto_config::load_config(config_path.as_ref(), Some(&canonical))
-            .unwrap_or_else(|_| global_config.clone());
 
         // Update all project-dependent state.
         self.project_dir = canonical.clone();
@@ -1793,12 +1799,17 @@ impl App {
                 KeyCode::Enter => {
                     let path = std::mem::take(&mut self.input);
                     self.input_cursor = None;
-                    self.project_draft = None;
+                    let source = self.project_dir.clone();
                     self.project_picker_mode = false;
                     if !path.trim().is_empty() {
                         let new_dir = PathBuf::from(path.trim());
                         let rt = tokio::runtime::Handle::current();
                         self.switch_project(new_dir, &rt);
+                    }
+                    let (draft, cursor) = self.project_draft.take().unwrap_or_default();
+                    if self.project_dir == source {
+                        self.input = draft;
+                        self.input_cursor = cursor;
                     }
                 }
                 KeyCode::Char(c) => self.input.push(c),
@@ -3761,6 +3772,26 @@ mod tests {
         app.handle_key(key_event(KeyCode::Esc, KeyModifiers::empty()));
         let action = app.handle_key(key_event(KeyCode::Char('n'), KeyModifiers::empty()));
         assert!(matches!(action, Action::NewSession));
+    }
+
+    #[tokio::test]
+    async fn project_trust_failed_switch_preserves_the_current_draft_and_session() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".concerto.toml"), "[project_context]\nenabled=true")
+            .unwrap();
+        let mut app = App::new();
+        let current = app.project_dir.clone();
+        let id = concerto_core::ids::new_id();
+        app.conversation.select_session(Some(id));
+        app.project_draft = Some(("private draft".into(), Some(2)));
+        app.project_picker_mode = true;
+        app.input = dir.path().to_string_lossy().into_owned();
+        app.handle_chat_key(KeyCode::Enter);
+        assert_eq!(app.project_dir, current);
+        assert_eq!(app.conversation.session_id, Some(id));
+        assert_eq!(app.input, "private draft");
+        assert_eq!(app.input_cursor, Some(2));
+        assert!(!app.project_picker_mode);
     }
 
     #[test]

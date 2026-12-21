@@ -1,6 +1,48 @@
 use super::*;
 use concerto_core::types::{AgentCompletionStatus, TaskId};
 
+#[test]
+fn project_trust_rejects_new_prompts_and_follow_ups_after_revocation() {
+    use concerto_config::project_trust::{set_approval, status};
+    let dir = tempfile::tempdir().unwrap();
+    let global = dir.path().join("config.toml");
+    let project_dir = dir.path().join("project");
+    std::fs::create_dir(&project_dir).unwrap();
+    std::fs::write(project_dir.join(".concerto.toml"), "[project_context]\nenabled=true").unwrap();
+    let current = status(&global, &project_dir).unwrap();
+    set_approval(&global, &project_dir, current.revision.as_deref()).unwrap();
+    let config = concerto_config::load_config(Some(&global), Some(&project_dir)).unwrap();
+    set_approval(&global, &project_dir, None).unwrap();
+    let options = ConversationOptions { project_dir, provider_id: None, model: None, fast: true };
+    let mut controller = ConversationController::default();
+    for active in [false, true] {
+        let _turn = active.then(|| start(&mut controller, "existing turn"));
+        let result = controller.submit_configured("private prompt".into(), &config, &options);
+        assert!(matches!(result, Err(ref message) if message.contains("workspace trust status")));
+        assert_eq!(controller.is_running(), active);
+    }
+}
+
+#[test]
+fn project_trust_keeps_follow_ups_on_the_original_settings_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let global = dir.path().join("config.toml");
+    let options = ConversationOptions {
+        project_dir: dir.path().into(),
+        provider_id: None,
+        model: None,
+        fast: true,
+    };
+    let mut controller = ConversationController::default();
+    let turn = start(&mut controller, "original");
+    std::fs::write(dir.path().join(".concerto.toml"), "[display]\nreduced_motion=true").unwrap();
+    let new_config = concerto_config::load_config(Some(&global), Some(dir.path())).unwrap();
+    let result = controller.submit_configured("new private prompt".into(), &new_config, &options);
+    assert!(matches!(result, Err(ref msg) if msg.contains("changed during this turn")));
+    assert!(controller.settle(&completion(&turn, concerto_core::ids::new_id())));
+    assert!(controller.active_project_source.is_none());
+}
+
 fn start(controller: &mut ConversationController, input: &str) -> ConversationTurn {
     match controller.submit(input.to_owned()) {
         Ok(Submission::Start(turn)) => turn,

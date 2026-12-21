@@ -81,6 +81,8 @@ async fn run_with_session(
     if request.cancel_token.is_cancelled() {
         return Err(OrchestratorError::Cancelled);
     }
+    concerto_config::project_trust::verify_for_run(&services.config, &request.project_dir)
+        .map_err(|error| OrchestratorError::AgentLoopError(error.to_string()))?;
     if request.session_id.is_some_and(|id| selection != SessionSelection::Resume(id))
         || (request.session_id.is_none()
             && !request.conversation_history.is_empty()
