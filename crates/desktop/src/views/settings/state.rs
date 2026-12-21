@@ -159,6 +159,8 @@ pub struct State {
     /// Transient result line for the last managed-runtime action.
     pub shell_managed_result: Option<String>,
     pub settings_saved_notice: bool,
+    /// Visible until a successful save or an explicit discard.
+    pub settings_save_error: Option<String>,
     /// True when any settings state (policy/relationship/memory/retry/shell/
     /// providers) has changed since the last `SaveSettings`. Cleared on save.
     pub settings_dirty: bool,
@@ -591,6 +593,7 @@ impl State {
                 .unwrap_or_default(),
             retry_max_elapsed_error: None,
             settings_saved_notice: false,
+            settings_save_error: None,
             settings_dirty: false,
             shell_security: config.shell_security.clone(),
             shell_security_editor: iced::widget::text_editor::Content::with_text(

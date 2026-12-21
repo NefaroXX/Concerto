@@ -138,9 +138,7 @@ impl App {
                 // config-backed form rows from the live config, so the promise
                 // the guard showed is kept and a later Save cannot publish the
                 // abandoned snapshot [ADR-57 §3d].
-                if let Some(config) = &self.config {
-                    self.settings.discard_edits(config);
-                }
+                self.settings.discard_edits(&self.global_config);
                 iced::Task::none()
             }
             Message::SettingsDiscardCancelled => {

@@ -163,8 +163,10 @@ impl State {
         match message {
             Message::SaveSettings => {
                 self.settings_saved_notice = true;
+                self.settings_save_error = None;
                 self.settings_dirty = false;
                 self.relationship_dirty = false;
+                self.project_context_dirty = false;
             }
             Message::ToggleSection(id) => {
                 if !self.collapsed_sections.remove(&id) {

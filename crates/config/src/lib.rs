@@ -257,34 +257,7 @@ fn load_config_documents(
         pc.ensure_id();
     }
 
-    // Validate retry settings (after migration so defaults are in place).
-    config.retry.validate()?;
-    config.memory.validate()?;
-
-    // Validate harness settings (H13): recall limit / retention bounds and a
-    // known verifier selector. Additive and client/operator-controlled.
-    if let Some(harness) = &config.harness {
-        harness.validate()?;
-    }
-
-    // Validate MCP server entries (ADR-43 §4: non-empty id, no ':').
-    if let Some(mcp) = &config.mcp {
-        mcp.validate()?;
-    }
-
-    // Validate project-context settings (ADR-70): `update_frequency` must be
-    // non-zero (0 would silently disable the nudge cadence) and `max_bytes`
-    // non-zero when set (0 would collapse every injected source).
-    if let Some(project_context) = &config.project_context {
-        project_context.validate()?;
-    }
-
-    // Validate policy rule actions: an unrecognized `action` must fail load
-    // here, otherwise `PolicyConfig::to_rules` would silently degrade it to a
-    // blanket `AutoDeny(Always)` with no signal (see `POLICY_ACTIONS`).
-    if let Some(policy) = &config.policy {
-        policy.validate()?;
-    }
+    validate_runtime_settings(&config)?;
 
     // ADR-58: resolve the blueprint on EVERY load path — the `[orchestration]`
     // selection when present, the default `standard` blueprint otherwise —
@@ -471,6 +444,31 @@ fn apply_project_roots_env(config: &mut AppConfig) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// Apply the same constraints to a whole-profile save as to its next load.
+/// A malformed limit must never silently turn into unlimited operation.
+fn validate_runtime_settings(config: &AppConfig) -> Result<(), ConfigError> {
+    if config.session_spend_cap_usd.is_some_and(|cap| !cap.is_finite() || cap <= 0.0) {
+        return Err(ConfigError::InvalidValue(
+            "session_spend_cap_usd must be a positive finite amount or omitted".into(),
+        ));
+    }
+    config.retry.validate()?;
+    config.memory.validate()?;
+    if let Some(harness) = &config.harness {
+        harness.validate()?;
+    }
+    if let Some(mcp) = &config.mcp {
+        mcp.validate()?;
+    }
+    if let Some(context) = &config.project_context {
+        context.validate()?;
+    }
+    if let Some(policy) = &config.policy {
+        policy.validate()?;
+    }
+    Ok(())
+}
+
 /// Serialize `config` to TOML and write it to `path`, creating parent
 /// directories as needed. Overwrites any existing file at `path`.
 ///
@@ -498,9 +496,7 @@ pub fn save_config(config: &AppConfig, path: &Path) -> Result<(), ConfigError> {
         ));
     }
     config.shell_security.validate().map_err(ConfigError::Load)?;
-    if let Some(context) = &config.project_context {
-        context.validate()?;
-    }
+    validate_runtime_settings(config)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| ConfigError::Load(format!("failed to create config dir: {e}")))?;
@@ -581,6 +577,26 @@ mod tests {
     /// `CONCERTO_PROJECT_ROOTS`, against each other (cargo runs tests in
     /// parallel threads).
     static PROJECT_ROOTS_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn invalid_runtime_settings_are_rejected_on_load_and_before_publication() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+        let mut config = AppConfig { session_spend_cap_usd: Some(1.0), ..Default::default() };
+        save_config(&config, &path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let other = temp.path().join("other.toml");
+        for amount in [f64::NAN, f64::INFINITY, -1.0, 0.0] {
+            config.session_spend_cap_usd = Some(amount);
+            assert!(save_config(&config, &path).is_err());
+            std::fs::write(&other, toml::to_string(&config).unwrap()).unwrap();
+            assert!(load_global_config(Some(&other)).is_err());
+        }
+        config.session_spend_cap_usd = Some(1.0);
+        config.retry.initial_delay_ms = 0;
+        assert!(save_config(&config, &path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
 
     #[test]
     fn invalid_project_context_cannot_replace_a_valid_profile() {
