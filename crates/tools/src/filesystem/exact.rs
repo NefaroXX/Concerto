@@ -33,6 +33,22 @@ fn check_overlay(vfs: &VirtualFs, path: &Utf8Path, expected: &str) -> Result<(),
     }
 }
 
+fn verify_disk(path: &Utf8Path, expected: &str) -> Result<String, ToolError> {
+    let original = VirtualFs::read_disk_text_bounded(path, MAX_EDIT_BYTES)?;
+    if original.as_bytes().contains(&0)
+        || blake3::hash(original.as_bytes()).to_hex().as_str() != expected
+    {
+        return Err(conflict(path));
+    }
+    Ok(original)
+}
+
+fn remember_original(vfs: &mut VirtualFs, path: &Utf8Path, original: String) {
+    if matches!(vfs.get(path), None | Some(VirtualFsEntry::Original { .. })) {
+        vfs.insert(VirtualFsEntry::Original { path: path.to_owned(), content: original });
+    }
+}
+
 pub(super) fn write(
     path: &Utf8Path,
     requested: &str,
@@ -59,12 +75,7 @@ pub(super) fn write(
     next.as_file().sync_all()?;
     // Re-read the actual disk, independently of staged state, immediately
     // before replacement. The caller holds the shared VFS lock throughout.
-    let original = VirtualFs::read_disk_text_bounded(path, MAX_EDIT_BYTES)?;
-    if original.as_bytes().contains(&0)
-        || blake3::hash(original.as_bytes()).to_hex().as_str() != expected
-    {
-        return Err(conflict(path));
-    }
+    let original = verify_disk(path, expected)?;
     check_cancel(cancel)?;
     #[cfg(unix)]
     {
@@ -73,14 +84,83 @@ pub(super) fn write(
         next.as_file().set_permissions(fs::Permissions::from_mode(mode))?;
     }
     next.persist(path).map_err(|error| ToolError::Io(error.error))?;
-    if matches!(vfs.get(path), None | Some(VirtualFsEntry::Original { .. })) {
-        vfs.insert(VirtualFsEntry::Original { path: path.to_owned(), content: original });
+    remember_original(vfs, path, original);
+    record_write(path, requested, vfs, content, "Edited")
+}
+
+pub(super) fn create(
+    path: &Utf8Path,
+    requested: &str,
+    vfs: &mut VirtualFs,
+    content: String,
+    cancel: &CancellationToken,
+) -> Result<ToolOutput, ToolError> {
+    check_cancel(cancel)?;
+    if vfs.exists(path) || path.as_std_path().try_exists()? {
+        return Err(conflict(path));
     }
+    let parent = path.parent().ok_or_else(|| conflict(path))?;
+    fs::create_dir_all(parent)?;
+    let mut next = NamedTempFile::new_in(parent)?;
+    next.write_all(content.as_bytes())?;
+    next.as_file().sync_all()?;
+    check_cancel(cancel)?;
+    // A file may be created by another writer even after the existence
+    // check. Never replace a competing directory entry.
+    next.persist_noclobber(path).map_err(|error| {
+        if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+            conflict(path)
+        } else {
+            ToolError::Io(error.error)
+        }
+    })?;
+    // A stale clean observation of an externally removed file must not
+    // turn a new file into a modification of the old contents.
+    if matches!(vfs.get(path), Some(VirtualFsEntry::Original { .. })) {
+        vfs.unstage(path);
+    }
+    record_write(path, requested, vfs, content, "Created")
+}
+
+pub(super) fn delete(
+    path: &Utf8Path,
+    requested: &str,
+    vfs: &mut VirtualFs,
+    expected: &str,
+    cancel: &CancellationToken,
+) -> Result<ToolOutput, ToolError> {
+    check_overlay(vfs, path, expected)?;
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() || metadata.permissions().readonly() {
+        return Err(ToolError::ExecutionFailed {
+            message: "revision-checked deletes require a writable regular file".into(),
+        });
+    }
+    let original = verify_disk(path, expected)?;
+    check_cancel(cancel)?;
+    fs::remove_file(path)?;
+    remember_original(vfs, path, original);
+    vfs.delete(path)?;
+    Ok(ToolOutput {
+        summary: format!("Deleted {requested}"),
+        data: serde_json::json!({
+            "path": requested, "absolute_path": path, "materialized": true
+        }),
+    })
+}
+
+fn record_write(
+    path: &Utf8Path,
+    requested: &str,
+    vfs: &mut VirtualFs,
+    content: String,
+    verb: &str,
+) -> Result<ToolOutput, ToolError> {
     let size = content.len();
     let revision = blake3::hash(content.as_bytes()).to_hex().to_string();
     vfs.write(path, content)?;
     Ok(ToolOutput {
-        summary: format!("Edited {requested} ({size} bytes)"),
+        summary: format!("{verb} {requested} ({size} bytes)"),
         data: serde_json::json!({
             "path": requested, "absolute_path": path, "size": size, "materialized": true,
             "content_hash": revision,
@@ -260,6 +340,36 @@ mod tests {
             .await
             .is_err());
         assert_eq!(fs::read(&path).unwrap(), b"edited");
+    }
+
+    #[tokio::test]
+    async fn create_only_cannot_overwrite_an_observed_file_or_a_pending_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = SessionContext::new(concerto_core::ids::new_id(), dir.path().into());
+        let (executor, vfs) = executor(Arc::new(Policy::default()), &session);
+        let file = dir.path().join("nested/file");
+        let request =
+            json!({"operation":"write","path":"nested/file","content":"first","create_only":true});
+        let run = |args| executor.execute("filesystem", args, &session, CancellationToken::new());
+        run(request.clone()).await.unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"first");
+        let canonical = camino::Utf8PathBuf::from_path_buf(file.canonicalize().unwrap()).unwrap();
+        let mut another = request.clone();
+        another["content"] = json!("second");
+        assert!(run(another.clone()).await.is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"first");
+        fs::remove_file(&file).unwrap();
+        assert!(run(another.clone()).await.is_err());
+        assert!(!file.exists());
+        vfs.lock()
+            .unwrap()
+            .insert(VirtualFsEntry::Original { path: canonical.clone(), content: "old".into() });
+        run(another).await.unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"second");
+        assert!(matches!(
+            vfs.lock().unwrap().get(&canonical),
+            Some(VirtualFsEntry::Created { .. })
+        ));
     }
 
     #[tokio::test]

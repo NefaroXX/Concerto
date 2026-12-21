@@ -1501,21 +1501,26 @@ impl WriteGate {
         // [`versioned_targets`]) are ignored.
         let mut staging_notes = Vec::new();
         for target in &versioned {
-            // An exact replacement has already been computed against an
-            // authorized read. Never merge it into different bytes after
+            // Never merge different bytes into an explicit version-bound
             // approval, even when a sibling made a disjoint change.
-            if req.tool == "filesystem" && req.input["operation"] == "write" {
-                if let Some(revision) = req.input["expected_content_hash"].as_str() {
-                    if pre_images.get(target).map(String::as_str) != Some(revision)
-                        || req.base_versions.get(target).is_some_and(|base| base != revision)
-                    {
-                        return Err(GateError::Conflict {
-                            event_id: req.call_id.clone(),
-                            reason: format!(
-                                "file changed before editing {target}. Read the file again."
-                            ),
-                        });
-                    }
+            if req.tool == "filesystem" {
+                let expected = req.input["expected_content_hash"].as_str();
+                let observed = req.base_versions.get(target).map(String::as_str);
+                let current = pre_images.get(target).map(String::as_str);
+                let changed = if req.input["create_only"] == true {
+                    current.is_some() || observed.is_some_and(|base| base != read_versions::ABSENT)
+                } else {
+                    expected.is_some_and(|revision| {
+                        current != Some(revision) || observed.is_some_and(|base| base != revision)
+                    })
+                };
+                if changed {
+                    return Err(GateError::Conflict {
+                        event_id: req.call_id.clone(),
+                        reason: format!(
+                            "file changed before editing {target}. Read the file again."
+                        ),
+                    });
                 }
             }
             let Some(expected) = req.base_versions.get(target).cloned() else {
@@ -3410,6 +3415,25 @@ mod tests {
             root,
             1,
         ))
+    }
+
+    #[tokio::test]
+    async fn guarded_mutations_reject_stale_deletes_and_duplicate_creates_before_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, pool) = test_pool(8).await;
+        let gate = real_fs_gate(pool.clone(), dir.path().to_path_buf());
+        let file = dir.path().join("f.txt");
+        std::fs::write(&file, "current").unwrap();
+        let mut create = real_fs_write("create-existing", "f.txt", "new");
+        create.input["create_only"] = json!(true);
+        let mut delete = filesystem_request("stale-delete", "delete", "f.txt");
+        delete.input["expected_content_hash"] = json!(blake3::hash(b"old").to_hex().to_string());
+        for request in [create, delete] {
+            let result = gate.submit(request, CancellationToken::new()).await;
+            assert!(matches!(result, Err(GateError::Conflict { .. })), "{result:?}");
+            assert_eq!(std::fs::read(&file).unwrap(), b"current");
+            assert_eq!(whiteboard_row_count(&pool).await, 0);
+        }
     }
 
     fn exact_edit_request(id: &str) -> GateRequest {

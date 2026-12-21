@@ -41,10 +41,13 @@ pub struct FilesystemInput {
     /// Exact replacement for old_string. An empty string removes that text.
     #[serde(default)]
     pub new_string: Option<String>,
-    /// Optional content_hash from the last read. A text write fails if it
-    /// would replace different bytes. Exact replacements pin this automatically.
+    /// Optional content_hash from the last read. A text write or delete fails
+    /// if the file changed. Exact replacements pin this automatically.
     #[serde(default)]
     pub expected_content_hash: Option<String>,
+    /// For a new text file, fail if a file already exists at this path.
+    #[serde(default)]
+    pub create_only: Option<bool>,
     /// Standard-base64-encoded bytes to write (alternative to `content` for
     /// the "write" operation only).
     ///
@@ -424,7 +427,8 @@ impl concerto_core::traits::tool::Tool for FilesystemTool {
                     "content": { "type": ["string", "null"], "description": "Whole file content." },
                     "old_string": { "type": ["string", "null"], "description": "Unique literal to replace." },
                     "new_string": { "type": ["string", "null"], "description": "Replacement text." },
-                    "expected_content_hash": { "type": ["string", "null"], "description": "Expected revision of a text file." }
+                    "expected_content_hash": { "type": ["string", "null"], "description": "Expected revision of a text file." },
+                    "create_only": { "type": ["boolean", "null"], "description": "Create a new text file only." }
                 },
                 "required": ["operation", "path"]
             })
@@ -484,15 +488,7 @@ impl concerto_core::traits::tool::Tool for FilesystemTool {
                 message: "exact edits must be prepared by the policy-governed executor".into(),
             });
         }
-        if fs_input.expected_content_hash.is_some()
-            && (operation != "write"
-                || fs_input.content_b64.is_some()
-                || fs_input.content.is_none())
-        {
-            return Err(ToolError::ExecutionFailed {
-                message: "expected_content_hash requires a text write".into(),
-            });
-        }
+        concerto_core::executor::validate_text_mutation(&input)?;
         let path_str = &fs_input.path;
         check_cancel(&cancel)?;
         let path = crate::common::resolve_path(root, Utf8Path::new(path_str))?;
@@ -608,6 +604,9 @@ impl concerto_core::traits::tool::Tool for FilesystemTool {
                 // File contents are opaque data. Even punctuation that looks
                 // like a mistaken delimiter may be intentional inside a string.
                 let content_len = content.len();
+                if fs_input.create_only == Some(true) {
+                    return exact::create(&path, path_str, &mut vfs, content, &cancel);
+                }
                 if let Some(expected) = fs_input.expected_content_hash.as_deref() {
                     return exact::write(&path, path_str, &mut vfs, expected, content, &cancel);
                 }
@@ -665,6 +664,9 @@ impl concerto_core::traits::tool::Tool for FilesystemTool {
                 // A reserved device name is not a deletable file — on Windows
                 // the bare name addresses the device; reject it explicitly.
                 reject_reserved_device_name(&path)?;
+                if let Some(expected) = fs_input.expected_content_hash.as_deref() {
+                    return exact::delete(&path, path_str, &mut vfs, expected, &cancel);
+                }
                 vfs.stage_delete(&path)?;
 
                 if path.as_std_path().exists() {

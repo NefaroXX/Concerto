@@ -45,6 +45,45 @@ fn replace_once(text: &str, old: &str, new: &str) -> Result<String, ToolError> {
     Ok(output)
 }
 
+/// Validate caller-supplied preconditions before audit, approval and WAL
+/// capture. Tool implementations check again when invoked directly.
+pub fn validate_text_mutation(input: &Value) -> Result<(), ToolError> {
+    let create_only = match &input["create_only"] {
+        Value::Bool(value) => *value,
+        Value::Null => false,
+        _ => return Err(invalid("create_only must be a boolean")),
+    };
+    let pinned = !input["expected_content_hash"].is_null();
+    if !create_only && !pinned {
+        return Ok(());
+    }
+    if pinned {
+        let hash = string(input, "expected_content_hash")?;
+        if hash.len() != 64
+            || !hash.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err(invalid("expected_content_hash must be a content_hash from a read"));
+        }
+        if create_only {
+            return Err(invalid("choose either create_only or expected_content_hash"));
+        }
+    }
+    let replacement = !input["old_string"].is_null() || !input["new_string"].is_null();
+    let text = input["content"]
+        .as_str()
+        .is_some_and(|s| s.len() <= MAX_EDIT_BYTES && !s.as_bytes().contains(&0));
+    let valid = match input["operation"].as_str() {
+        Some("delete") => pinned && !replacement && input["content"].is_null(),
+        Some("write") if replacement => pinned && input["content"].is_null(),
+        Some("write") => text,
+        _ => false,
+    };
+    if !valid || !input["content_b64"].is_null() {
+        return Err(invalid("a guarded change requires a text write or a revision-checked delete"));
+    }
+    Ok(())
+}
+
 impl ToolExecutor {
     /// Expand only an explicit exact replacement. The write gate calls this
     /// after deduplication and before policy or WAL capture. Replays and
@@ -65,23 +104,7 @@ impl ToolExecutor {
                 "exact edits require one unique match. Replace-all is unsupported.",
             ));
         }
-        if !input["expected_content_hash"].is_null() {
-            let hash = string(input, "expected_content_hash")?;
-            if hash.len() != 64
-                || !hash.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-            {
-                return Err(invalid("expected_content_hash must be a content_hash from a read"));
-            }
-            if input["operation"] != "write"
-                || !input["content_b64"].is_null()
-                || (!replacement
-                    && !input["content"].as_str().is_some_and(|content| {
-                        content.len() <= MAX_EDIT_BYTES && !content.as_bytes().contains(&0)
-                    }))
-            {
-                return Err(invalid("expected_content_hash requires a text write"));
-            }
-        }
+        validate_text_mutation(input)?;
         if !replacement {
             return Ok(());
         }

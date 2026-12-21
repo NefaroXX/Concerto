@@ -1,5 +1,5 @@
 mod text_edit;
-pub use text_edit::MAX_EDIT_BYTES;
+pub use text_edit::{validate_text_mutation, MAX_EDIT_BYTES};
 
 use crate::checkpoint::{
     versioned_fs_targets, CheckpointStore, MutationCaptureSink, OwnershipOracle, PreImageBytes,
