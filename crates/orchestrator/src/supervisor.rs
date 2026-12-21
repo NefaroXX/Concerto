@@ -785,6 +785,8 @@ async fn release_agent_ownership(services: &SupervisorServices, agent_id: &str, 
 /// One supervisor instance: owns all agent children, their pipes, and their
 /// lifecycle metadata (ADR-60 D1).
 pub struct Supervisor {
+    mailbox: Option<crate::agents::generic::mail::Mailbox>,
+    allowed_tools: Option<std::sync::Arc<Vec<String>>>,
     config: SupervisorConfig,
     agents: std::collections::HashMap<String, AgentProcess>,
     /// Write-path services (gate/whiteboard/memory); `None` until attached
@@ -795,7 +797,24 @@ pub struct Supervisor {
 impl Supervisor {
     /// A supervisor with the given configuration and no agents.
     pub fn new(config: SupervisorConfig) -> Self {
-        Self { config, agents: std::collections::HashMap::new(), services: None }
+        Self {
+            config,
+            agents: std::collections::HashMap::new(),
+            services: None,
+            allowed_tools: None,
+            mailbox: None,
+        }
+    }
+
+    /// Restrict a scoped assignment at both advertisement and execution.
+    pub(crate) fn with_assignment(
+        mut self,
+        names: Vec<String>,
+        mailbox: Option<crate::agents::generic::mail::Mailbox>,
+    ) -> Self {
+        self.mailbox = mailbox;
+        self.allowed_tools = Some(std::sync::Arc::new(names));
+        self
     }
 
     /// Attach the write-path services (gate, whiteboard pool, memory spine).
@@ -1189,12 +1208,21 @@ impl Supervisor {
     {
         let hb_timeout_ms = self.config.heartbeat_timeout.as_millis() as i64;
         let services = self.services.clone();
+        let handlers_cancel = shutdown.child_token();
+        let mut handlers = tokio::task::JoinSet::new();
+        let mut handler_failure = false;
         let mut tick = tokio::time::interval(Duration::from_millis(25));
         let mut failed = Vec::new();
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
                 _ = tick.tick() => {}
+            }
+            while let Some(result) = handlers.try_join_next() {
+                if let Err(error) = result {
+                    handler_failure = true;
+                    tracing::error!(%error, "supervisor handler failed");
+                }
             }
             let now_ms = unix_ms();
             let mut to_restart = Vec::new();
@@ -1230,16 +1258,35 @@ impl Supervisor {
                                         // this branch is defensive.
                                         continue;
                                     };
+                                    let allowed = self.allowed_tools.clone();
+                                    let mailbox = self.mailbox.clone();
                                     let tx = process.reply_tx.clone();
                                     let agent_id = agent_id.clone();
-                                    let cancel = shutdown.clone();
-                                    // Handlers are detached: the loop keeps
-                                    // driving all agents while a write is
-                                    // in flight. Replies route through the
-                                    // per-agent reply channel; if the agent
-                                    // is gone by then, the send just fails.
-                                    tokio::spawn(async move {
+                                    let cancel = handlers_cancel.clone();
+                                    // Keep driving the IPC loop while requests run. All
+                                    // handlers belong to this supervisor's lifetime.
+                                    handlers.spawn(async move {
                                         let response = match *params {
+                                            IpcParams::ExecuteTool { request }
+                                                if mailbox.as_ref().is_some_and(|mail| {
+                                                    mail.handles(&agent_id, &request.tool)
+                                                }) =>
+                                            {
+                                                handle_mail(mailbox.as_ref(), request, id, &cancel)
+                                                    .await
+                                            }
+                                            IpcParams::ExecuteTool { request }
+                                                if allowed.as_ref().is_some_and(|scope| {
+                                                    !scope.contains(&request.tool)
+                                                        || request.registered_as.is_some()
+                                                }) =>
+                                            {
+                                                reply_error(
+                                                    id,
+                                                    IpcErrorCode::InvalidParams,
+                                                    "outside assigned tool scope".into(),
+                                                )
+                                            }
                                             IpcParams::ExecuteTool { request } => {
                                                 handle_execute_tool(
                                                     &services, &agent_id, request, id, &cancel,
@@ -1270,9 +1317,12 @@ impl Supervisor {
                                                 )
                                                 .await
                                             }
-                                            IpcParams::ListTools { .. } => {
-                                                handle_list_tools(&services, &agent_id, id).await
-                                            }
+                                            IpcParams::ListTools { .. } => handle_list_tools(
+                                                &services,
+                                                allowed.as_deref(),
+                                                mailbox.as_ref(),
+                                                id,
+                                            ),
                                             IpcParams::ApprovalRequest { action } => {
                                                 handle_approval_request(
                                                     &services, &agent_id, action, id, &cancel,
@@ -1438,7 +1488,7 @@ impl Supervisor {
             if matches!(process.meta.state, AgentState::Failed | AgentState::Completed) {
                 continue;
             }
-            // Replies from detached in-flight handlers are moot at teardown.
+            // Replies from in-flight handlers are moot at teardown.
             while process.reply_rx.try_recv().is_ok() {}
             // Grace drain: block briefly on the reader channel so a line the
             // child already wrote but the reader had not yet delivered (e.g.
@@ -1508,6 +1558,23 @@ impl Supervisor {
             }
             let _ = self.stop_agent(&agent_id);
         }
+        // A child can disappear after sending a request but before its
+        // reply. Finish or cancel that work before releasing the assignment.
+        handlers_cancel.cancel();
+        let drained = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(result) = handlers.join_next().await {
+                if let Err(error) = result {
+                    handler_failure = true;
+                    tracing::error!(%error, "supervisor handler failed during shutdown");
+                }
+            }
+        })
+        .await;
+        if drained.is_err() {
+            tracing::error!("supervisor handlers did not drain before shutdown");
+            handlers.shutdown().await;
+        }
+        summary.degraded |= handler_failure || drained.is_err();
         // ADR-60 D5 (i): after every agent has been stopped (so the cut is the
         // final write state, modulo harmless stragglers — see
         // `checkpoint_at_shutdown`), persist the resume point. Failure is
@@ -1920,16 +1987,50 @@ async fn handle_ack_whiteboard(
     reply_ok(id, IpcResult::AckWhiteboard { end_gate_seq })
 }
 
+// Coordination is a non-workspace operation. Like a read, it carries
+// no gate sequence and never authorizes an effect or verification claim.
+async fn handle_mail(
+    mailbox: Option<&crate::agents::generic::mail::Mailbox>,
+    request: GateRequest,
+    id: u64,
+    cancel: &CancellationToken,
+) -> Box<IpcResponse> {
+    let Some(mailbox) = mailbox else {
+        return reply_error(id, IpcErrorCode::InvalidParams, "mailbox unavailable".into());
+    };
+    let data = mailbox.request(&request.tool, &request.input, cancel).await;
+    let result = serde_json::json!({"summary": crate::agents::context_packet::prompt_json(&data), "data":data});
+    reply_ok(
+        id,
+        IpcResult::ExecuteTool {
+            outcome: crate::gate::GateOutcome {
+                event_id: request.call_id,
+                gate_seq: 0,
+                replayed: false,
+                result,
+            },
+        },
+    )
+}
+
 /// Publish the supervisor's tool registry to an agent (ADR-60 S5): the gate
 /// owns the registry the agents execute under, so it is the single source of
 /// truth for what an agent may present to the model. The wire agent id is
 /// ignored; the registered process is the authority.
-async fn handle_list_tools(
+fn handle_list_tools(
     services: &SupervisorServices,
-    _agent_id: &str,
+    allowed: Option<&Vec<String>>,
+    mailbox: Option<&crate::agents::generic::mail::Mailbox>,
     id: u64,
 ) -> Box<IpcResponse> {
-    reply_ok(id, IpcResult::ListTools { tools: services.gate.tool_definitions() })
+    let mut tools = services.gate.tool_definitions();
+    if let Some(scope) = allowed {
+        tools.retain(|tool| scope.contains(&tool.name));
+    }
+    if let Some(mail) = mailbox {
+        mail.advertise(&mut tools);
+    }
+    reply_ok(id, IpcResult::ListTools { tools })
 }
 
 /// Bridge a child's approval request to the supervisor's frontend approval
@@ -2303,7 +2404,7 @@ fn write_reply(stdin: &mut std::process::ChildStdin, reply: &IpcResponse) {
     }
 }
 
-/// Drain replies from detached async dispatch handlers back to the child's
+/// Drain replies from async dispatch handlers back to the child's
 /// stdin, bounded per tick. Async dispatch replies arrive via the reply
 /// channel; draining them before processing fresh events keeps
 /// acknowledgements in order. Sync and side-effect-ordered: it only moves

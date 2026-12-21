@@ -39,7 +39,7 @@ use concerto_core::transcript::TranscriptEntry;
 use concerto_core::types::ToolRegistry;
 use concerto_core::types::{
     bound_agent_history_seed, AgentCompletionStatus, AgentContext, AgentId, AgentOutput,
-    AgentStage, AgentTask, DesignDoc, Message, ProjectId, ProviderMetrics, Role, SessionContext,
+    AgentStage, AgentTask, DesignDoc, Message, ProjectId, ProviderMetrics, SessionContext,
     TaskExecutionMode, TaskId,
 };
 use concerto_core::types::{Condition, PolicyRule};
@@ -641,6 +641,7 @@ async fn prepare_supervised_history(
     store: Option<&Arc<dyn SessionStore>>,
     session_id: Ulid,
     tasks: &[(String, String)],
+    restored: Option<&[Message]>,
 ) -> Option<SupervisedHistoryRun> {
     let directory =
         std::env::temp_dir().join(format!("concerto-supervised-{session_id}-{}", Ulid::new()));
@@ -692,9 +693,12 @@ async fn prepare_supervised_history(
         // then re-bound because synthetic results add messages. The stamped
         // length is the repaired length, so harvest slices only child turns
         // and never re-ingests request-only repair results.
-        let seed = bound_agent_history_seed(crate::provider_transcript::restore_tool_responses(
-            load_supervised_seed(store, session_id, agent_id).await,
-        ));
+        let seed = match restored {
+            Some(seed) => seed.to_vec(),
+            None => bound_agent_history_seed(crate::provider_transcript::restore_tool_responses(
+                load_supervised_seed(store, session_id, agent_id).await,
+            )),
+        };
         match crate::supervised_history::write_seed(&agent_paths.history, &seed).await {
             Ok(()) => {
                 seeds.push(SupervisedHistorySeed {
@@ -755,11 +759,8 @@ async fn harvest_supervised_history(
     session_id: Ulid,
     task_id: Option<Ulid>,
     seeds: &[SupervisedHistorySeed],
+    attempt: Option<&concerto_core::types::AgentHistory>,
 ) {
-    let Some(store) = store else {
-        return;
-    };
-
     for seed in seeds {
         let agent_id = seed.agent_id.as_str();
         // A history read failure must not suppress metrics: the two sidecars
@@ -783,7 +784,9 @@ async fn harvest_supervised_history(
                 // Load-time repair turns it into a valid provider request
                 // without replacing or dropping durable evidence.
                 let turns = accumulated[seed.initial_seed_len..].to_vec();
-                if !turns.is_empty() {
+                if let Some(history) = attempt {
+                    history.record_from(&turns, &mut 0);
+                } else if let Some(store) = store.filter(|_| !turns.is_empty()) {
                     let cancel = CancellationToken::new();
                     match tokio::time::timeout(
                         std::time::Duration::from_secs(10),
@@ -828,6 +831,11 @@ async fn harvest_supervised_history(
             if metric.provider.trim().is_empty() {
                 continue;
             }
+            if let Some(history) = attempt {
+                history.record_usage(metric.tokens_in, metric.tokens_out, metric.cost_usd);
+                continue;
+            }
+            let Some(store) = store else { continue };
             // Fresh, uncancelled token: a cancelled run must still account
             // for work the child completed before teardown (H39a).
             let cancel = CancellationToken::new();
@@ -3415,71 +3423,30 @@ async fn run_multi_agent(
             })
             .collect();
 
-    // ADR-60 Phase 1 thin slice: an opt-in supervised run dispatches through
-    // the process supervisor (real `orchestrator-agent-process` children under
-    // one write gate) instead of the in-process coordinator waves. Only
-    // Execute-classified runs take this path — the text-only fork above was
-    // deleted with the unified agent loop (ADR-55 §1) and Plan still
-    // runs on the coordinator at planning-only depth. Any preparation gap
-    // (no session-DB pool, missing child binary, empty roster) degrades loudly
-    // to the coordinator below rather than failing the run.
-    if action_capable
-        // Interactive conversations use the in-process coordinator, whose
-        // inbox can accept follow-ups. The one-shot supervised protocol has
-        // no operator message channel.
-        && services.conversation_inbox.is_none()
-        && req.resume_checkpoint_json.is_none()
-        && !services.config.strict_verification_gate()
-        && services.config.multi_agent.as_ref().is_some_and(|multi| multi.supervisor_enabled)
-    {
-        // ADR-60 D7 ledger enrichment (Phase 4): a plan-driven run (its
-        // whiteboard-verified context rehydrated by the caller) hands its
-        // approved plan id to the children so their gated writes and terminal
-        // events key into the plan's ledger.
-        let supervised_plan_id = approved_plan.map(|context| context.binding.plan_id().to_owned());
-        let consolidation =
-            build_supervised_consolidation(&req.project_dir, req.memory_enabled).await;
-        match prepare_supervised_run(
-            services.config.multi_agent.as_ref(),
-            &req.project_dir,
-            session_id,
-            &task.description,
-            intent_policy.clone(),
-            executor.clone(),
-            gate_log_pool.clone(),
-            memory.clone(),
-            consolidation,
-            supervised_plan_id,
-            // ADR-60 S5 (DEFERRED #49): hand the children the effective config
-            // (real provider rebuild), the parent-rendered skills section, the
-            // run's bus (approval audit events) and the SAME frontend approval
-            // sink the in-process paths use.
-            &services.config,
-            &services.skills,
-            &services.bus,
-            &services.approval_sink,
-        ) {
-            Some(supervised) => {
-                return drive_supervised_run(
-                    supervised,
-                    services,
-                    stage_tracker,
-                    session_store.as_ref(),
-                    task.id,
-                    transcript_recorder,
-                    event_recorder,
-                    req.cancel_token.clone(),
-                )
-                .await;
-            }
-            None => {
-                tracing::warn!(
-                    "supervised multi-agent run could not start — falling back to the \
-                     in-process coordinator"
-                );
-            }
-        }
-    }
+    // The coordinator owns every run. Supervision is a backend for its
+    // execution assignments, never an independent broadcast of the objective.
+    let supervision =
+        if action_capable && supervisor_review_enabled(services.config.multi_agent.as_ref()) {
+            let consolidation =
+                build_supervised_consolidation(&req.project_dir, req.memory_enabled).await;
+            prepare_supervised_run(
+                &req.project_dir,
+                session_id,
+                intent_policy.clone(),
+                executor.clone(),
+                gate_log_pool.clone(),
+                memory.clone(),
+                consolidation,
+                approved_plan.map(|context| context.binding.plan_id().to_owned()),
+                &services.config,
+                &services.skills,
+                &services.bus,
+                &services.approval_sink,
+            )
+            .map(Arc::new)
+        } else {
+            None
+        };
     // Share one RetryPolicy across the registry for per-agent
     // with_provider_retry (used inside each specialist agent).
     let retry_policy = RetryPolicy::new(services.config.retry.clone());
@@ -3490,9 +3457,7 @@ async fn run_multi_agent(
     // ADR-43: one audit record + `info` log per run proving which enabled
     // skill packs (and how many characters) were injected into the
     // coordinator's dispatch system prompt. Content-free (ids and sizes only)
-    // and silent when no section is injected. Emitted here — after the
-    // supervised-path early return above — so the record only claims what this
-    // in-process coordinator actually injects.
+    // and silent when no section is injected.
     services.skills.report_injection(&services.bus, session_id);
 
     // `agent_configs` is built above (next to the tool-calling role
@@ -3539,6 +3504,7 @@ async fn run_multi_agent(
     // Policy checks, routing, coordination, and actual-cost recording all
     // share one tracker so estimates are not charged as spend.
     let runner = AgentRunner::new(registry.clone(), services.bus.clone(), spend_tracker.clone())
+        .with_supervision(supervision)
         .with_blueprint_facade(facade.clone())
         // H39b: in-process specialists restore and persist their own
         // agent-scoped history. Root conversation messages stay untouched.
@@ -4091,29 +4057,8 @@ async fn run_multi_agent(
 }
 
 // ===========================================================================
-// ADR-60 Phase 1 thin slice: the supervised multi-agent path.
-//
-// Opt-in via `[orchestration] supervisor_enabled` (default off — the
-// in-process coordinator below remains the production path). The supervised
-// run shares ONE write gate over the run's own policy/executor pair and
-// session-DB pool (mirroring the single-agent `InProcessGateBackend`
-// construction), and every child reaches tools exclusively through the
-// supervisor's `execute-tool` dispatch, which is `WriteGate::submit`: the
-// WAL append commits before any VirtualFs apply, and a base_version collision
-// surfaces as `GateError::Conflict` → IPC `-32005` — a retriable tool error
-// for the child, never process termination. There is no direct executor write
-// anywhere on this path.
-//
-// ADR-60 Deferred 3: review-state resumability lives in `plan_approval.rs`
-// (shared `ReviewState` whiteboard kind + payload, one serialization for
-// every path). ADR-35 amendment (2026-09-16 §1) removed the automatic
-// `run_review_cycle` / `run_validation_loop` gates, so review/validation are
-// now Coordinator `call_specialist` decisions with no compiled cycle driver.
-// The coordinator path still attaches the store in this file behind the D7
-// opt-in. Supervised CHILDREN are single-agent loops and run no multi-agent
-// review cycles today; when they gain review participation (Phase 4), they
-// must reuse the same plan_approval helpers — not a second serialization.
-// ===========================================================================
+// Supervised execution shares the coordinator's assignment, policy,
+// billing and checkpoint lifecycle. Every child tool still crosses the gate.
 
 /// Wall-clock budget for one supervised multi-agent run before it is torn
 /// down and reported partial. Generous on purpose: children are full agent
@@ -4121,7 +4066,7 @@ async fn run_multi_agent(
 const SUPERVISED_RUN_BUDGET: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Everything a prepared supervised multi-agent run needs.
-struct SupervisedRun {
+pub(crate) struct SupervisedRun {
     /// Write-path services shared by every child (ADR-60 D3/D4): one write
     /// gate over the run's policy/executor pair + session DB pool, the
     /// whiteboard log pool, the memory spine, and the subscription registry.
@@ -4136,8 +4081,8 @@ struct SupervisedRun {
     project_root: PathBuf,
     /// Owning session id, stamped on appended messages for this run.
     session_id: Ulid,
-    /// `(agent id, task description)` pairs to spawn, in topology order.
-    tasks: Vec<(String, String)>,
+    executor: Arc<ToolExecutor>,
+    providers: Vec<concerto_config::ProviderConfig>,
     /// ADR-60 D7 ledger enrichment (Phase 4): the approved plan this run
     /// executes, when the run is plan-driven under the whiteboard binding.
     /// Handed to each child via `CONCERTO_PLAN_ID` so the child stamps
@@ -4160,10 +4105,8 @@ struct SupervisedRun {
 /// executor pair, same pool, max-in-flight 1 per agent.
 #[allow(clippy::too_many_arguments)]
 fn prepare_supervised_run(
-    multi_agent: Option<&concerto_config::MultiAgentConfig>,
     project_dir: &Path,
     session_id: Ulid,
-    objective: &str,
     policy: Arc<dyn PolicyEngine>,
     executor: Arc<ToolExecutor>,
     gate_log_pool: Option<sqlx::SqlitePool>,
@@ -4175,13 +4118,6 @@ fn prepare_supervised_run(
     bus: &EventBus,
     approval_sink: &Arc<dyn ApprovalSink>,
 ) -> Option<SupervisedRun> {
-    let tasks = supervised_agent_tasks(multi_agent, objective);
-    if tasks.is_empty() {
-        tracing::warn!(
-            "no enabled specialist agents in the configured topology — supervised path unavailable"
-        );
-        return None;
-    }
     let Some(log_pool) = gate_log_pool else {
         // Same documented degradation as the single-agent gate: without the
         // session DB the write gate cannot append its WAL rows, so the
@@ -4201,7 +4137,7 @@ fn prepare_supervised_run(
 
     let gate = Arc::new(WriteGate::new(
         policy,
-        executor,
+        executor.clone(),
         log_pool.clone(),
         Arc::new(FilePreImageReader::new(project_dir)),
         project_dir.to_path_buf(),
@@ -4221,23 +4157,23 @@ fn prepare_supervised_run(
         bus: Some(bus.clone()),
     };
     let spawn_env = supervised_spawn_env(config, skills);
-    // ADR-60 D3: every supervised worker subscribes to `Decision` topics so
-    // sibling decisions stream to it as `whiteboard-slice` pushes (protocol
-    // 0.2.0); the supervisor loop registers these on first sight of the child.
-    let mut supervisor_config = SupervisorConfig::default();
-    for (agent_id, _) in &tasks {
-        supervisor_config = supervisor_config.with_whiteboard_subscription(
-            agent_id.clone(),
-            vec![concerto_sessions::whiteboard::WhiteboardKind::Decision],
-        );
-    }
+    let providers = config
+        .model_settings
+        .iter()
+        .flat_map(|settings| settings.providers.iter())
+        .chain(config.primary_provider_config.iter())
+        .cloned()
+        .collect();
+    // A child crash has unknown effects. Only the coordinator may decide recovery.
+    let supervisor_config = SupervisorConfig { max_restarts: 0, ..Default::default() };
     Some(SupervisedRun {
         services,
         config: supervisor_config,
         binary,
         project_root: project_dir.to_path_buf(),
         session_id,
-        tasks,
+        executor,
+        providers,
         plan_id,
         spawn_env,
     })
@@ -4357,29 +4293,6 @@ fn agent_process_binary() -> Option<PathBuf> {
     sibling.is_file().then_some(sibling)
 }
 
-/// The supervised roster: every enabled specialist role in the configured
-/// topology (built-ins not disabled by config, then custom agents), excluding
-/// the coordinator — the coordinator role stays an in-process planning concern
-/// (ADR-35 §5) with no agent-process form.
-///
-/// Phase 1 thin slice: each worker receives the whole objective — there is no
-/// graph decomposition yet (that remains the coordinator fallback's job until
-/// the supervised planner lands), which is exactly what makes the shared
-/// write gate's conflict surface the coordination mechanism.
-fn supervised_agent_tasks(
-    multi_agent: Option<&concerto_config::MultiAgentConfig>,
-    objective: &str,
-) -> Vec<(String, String)> {
-    // Reuse the canonical topology ordering (ADR-35 phase 4); the
-    // once-per-run config clone keeps `topology_roles`' signature untouched.
-    let owned = multi_agent.cloned();
-    topology_roles(&owned)
-        .into_iter()
-        .filter(|role| role.as_str() != "coordinator")
-        .map(|role| (role.as_str().to_owned(), objective.to_owned()))
-        .collect()
-}
-
 /// W2e: build the child commands for a supervised run — one per task, in
 /// topology order, each carrying the agent identity, project root, task
 /// description, the run's serialized config/skills environment, and (for a
@@ -4441,281 +4354,8 @@ fn build_supervised_commands(
         .collect()
 }
 
-/// Drive one prepared supervised multi-agent run to completion and synthesize
-/// the run output from the supervisor's summary.
-///
-/// Cancellation propagates as [`OrchestratorError::Cancelled`] (matching the
-/// coordinator path); a budget overrun tears the children down gracefully and
-/// reports [`AgentCompletionStatus::Partial`].
-#[allow(clippy::too_many_arguments)]
-async fn drive_supervised_run(
-    run: SupervisedRun,
-    services: &SharedServices,
-    stage_tracker: &Arc<Mutex<StageTracker>>,
-    session_store: Option<&Arc<dyn SessionStore>>,
-    task_id: TaskId,
-    transcript_recorder: TranscriptRecorderGuard,
-    event_recorder: EventRecorderGuard,
-    cancel: CancellationToken,
-) -> Result<AgentOutput, OrchestratorError> {
-    // Oracle comment 4 (ADR-60 Phase 1 review): in-flight review state is not
-    // persisted yet (Deferred 3). A supervised run that dies mid-review loses
-    // the cycle; a restart re-enters it from scratch. Loud until Phase 3
-    // lands the plan_id/review_target stash.
-    tracing::warn!(
-        "supervised multi-agent run starting without review-cycle resumability \
-         (ADR-60 Deferred 3): in-flight review state is lost on restart"
-    );
-    // Parent-owned history is prepared before spawning so every child gets
-    // the same restore seed across supervisor restarts.
-    let supervised_history =
-        prepare_supervised_history(session_store, run.session_id, &run.tasks).await;
-    let mut supervisor = Supervisor::new(run.config);
-    // Keep a pool handle for the Decision rows emitted after `run.services` is
-    // moved into the supervisor (`with_services`).
-    let decision_pool = run.services.whiteboard_pool.clone();
-    // Supremacy invariant (item: supervisor child spawn): a child that cannot
-    // be spawned is routed into the run's failure accounting and a Coordinator
-    // Decision row — it is NOT a terminal error to the caller. The remaining
-    // children still run under the shared write gate, and the run ends Partial
-    // with the failed agent named. (Retry/ladder is the process-supervision
-    // driver's existing `max_restarts` bound, which governs runtime crashes;
-    // a start failure has no in-flight process to restart, so it is decided
-    // directly as a failed subtask.)
-    let mut failed_to_start: Vec<String> = Vec::new();
-    for (agent_id, mut command) in build_supervised_commands(
-        &run.binary,
-        &run.project_root,
-        &run.tasks,
-        &run.spawn_env,
-        run.plan_id.as_deref(),
-        supervised_history.as_ref(),
-    ) {
-        if let Err(error) = supervisor.spawn_agent(&mut command, &agent_id) {
-            tracing::warn!(%agent_id, %error, "supervised agent failed to start; recording a decision");
-            crate::bypass_decision::record_decision_row(
-                None,
-                Some(&decision_pool),
-                run.session_id,
-                "supervisor-agent-start-failed",
-                &format!("agent-process '{agent_id}' failed to start: {error}"),
-            )
-            .await;
-            failed_to_start.push(agent_id);
-        }
-    }
-
-    let expected: std::collections::HashSet<String> =
-        run.tasks.iter().map(|(id, _)| id.clone()).collect();
-    let mut supervisor = supervisor.with_services(run.services);
-    // Budget guard: a separate token so an overrun teardown can never be
-    // misreported as user cancellation.
-    let budget_cancel = CancellationToken::new();
-    // ADR-60 D7 (interrupt-safe resume): the user's cancel token was never
-    // wired into `run_until` — a cancelled supervised run kept driving its
-    // children to completion, and only THEN reported cancellation. A stop
-    // now reaches the supervisor directly: `run_until`'s teardown stops the
-    // children and persists the gate-boundary shutdown checkpoint
-    // (`Supervisor::checkpoint_at_shutdown` semantics) before the summary
-    // returns. The combined stop token is the budget token's child, so a
-    // budget expiry still cancels the run; a watcher forwards user
-    // cancellation into it.
-    let run_stop = budget_cancel.child_token();
-    let stop_watcher = {
-        let run_stop = run_stop.clone();
-        let user_cancel = cancel.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = user_cancel.cancelled() => run_stop.cancel(),
-                // The run ended (or the budget fired through the child):
-                // nothing to forward.
-                _ = run_stop.cancelled() => {}
-            }
-        })
-    };
-    let driven = tokio::time::timeout(
-        SUPERVISED_RUN_BUDGET,
-        supervisor.run_until(run_stop.clone(), |supervisor| {
-            supervisor.agents().iter().all(|meta| {
-                expected.contains(&meta.agent_id)
-                    && matches!(meta.state, AgentState::Completed | AgentState::Failed)
-            })
-        }),
-    )
-    .await;
-    stop_watcher.abort();
-    let summary = match driven {
-        Ok(summary) => summary,
-        Err(_elapsed) => {
-            tracing::warn!("supervised multi-agent run exceeded its time budget; tearing down");
-            budget_cancel.cancel();
-            supervisor.run_until(CancellationToken::new(), |_| false).await
-        }
-    };
-
-    // Harvest before the cancellation early return: completed child turns
-    // and spend are durable even when the parent run was cancelled. The
-    // directory is parent-owned and single-run, so files cannot collide with
-    // another run; removal is best-effort.
-    if let Some(history) = &supervised_history {
-        harvest_supervised_history(session_store, run.session_id, Some(task_id.0), &history.seeds)
-            .await;
-        remove_supervised_history_dir(&history.directory).await;
-    }
-
-    if cancel.is_cancelled() {
-        event_recorder.stop().await;
-        transcript_recorder.stop().await;
-        return Err(OrchestratorError::Cancelled);
-    }
-
-    // ADR-60 D5: a supervised run that ended without a durable shutdown
-    // checkpoint loses its cheap resume point (restart restore must fall
-    // back to a full log replay). Loud until restore is wired end-to-end.
-    if let Some(error) = &summary.checkpoint_error {
-        tracing::warn!(
-            %error,
-            "supervised multi-agent run ended without a persisted shutdown checkpoint (ADR-60 D5)"
-        );
-    }
-
-    let total = expected.len();
-    let completed = summary
-        .agents
-        .iter()
-        .filter(|meta| meta.state == AgentState::Completed && expected.contains(&meta.agent_id))
-        .count();
-    let all_completed = total > 0 && completed == total && failed_to_start.is_empty();
-    let completion_status = if all_completed {
-        AgentCompletionStatus::Completed
-    } else {
-        AgentCompletionStatus::Partial
-    };
-    for agent_id in &summary.failed {
-        tracing::warn!(%agent_id, "supervised multi-agent run finished with a failed agent");
-        // Supremacy invariant: a runtime child crash / restart-budget
-        // exhaustion is recorded as a Coordinator Decision row (and accounted
-        // as a failed subtask below), never a silent terminal.
-        let reason = summary
-            .agents
-            .iter()
-            .find(|meta| &meta.agent_id == agent_id)
-            .map(|meta| {
-                format!(
-                    "agent-process '{agent_id}' failed (state={:?}, restarts={})",
-                    meta.state, meta.restart_count
-                )
-            })
-            .unwrap_or_else(|| format!("agent-process '{agent_id}' failed"));
-        crate::bypass_decision::record_decision_row(
-            None,
-            Some(&decision_pool),
-            run.session_id,
-            "supervisor-agent-failed",
-            &reason,
-        )
-        .await;
-    }
-    let final_message = if all_completed {
-        format!(
-            "Supervised run completed: {total} agent process(es) finished under the shared \
-             write gate."
-        )
-    } else {
-        let mut failed_all: Vec<String> = summary.failed.clone();
-        for agent_id in &failed_to_start {
-            if !failed_all.contains(agent_id) {
-                failed_all.push(agent_id.clone());
-            }
-        }
-        let failed_list =
-            if failed_all.is_empty() { "none".to_owned() } else { failed_all.join(", ") };
-        format!(
-            "Supervised run partially completed: {completed}/{total} agent process(es) finished; \
-             failed agents: {failed_list}."
-        )
-    };
-    // Item (warn-only drops): ONE degraded note for the run summary rather than
-    // a Decision row per continuity drop (the supervisor's `degraded` flag).
-    let final_message = if summary.degraded {
-        format!(
-            "{final_message} Degraded: a continuity write (shutdown checkpoint / lease release) \
-             could not be persisted; the individual warnings remain in the logs. Restart restore \
-             may fall back to a full log replay."
-        )
-    } else {
-        final_message
-    };
-    let project_root =
-        camino::Utf8PathBuf::from_path_buf(run.project_root.clone()).unwrap_or_default();
-
-    stage_tracker.lock().unwrap_or_else(|error| error.into_inner()).finish(completion_status);
-    // Child history/metrics were harvested above and attributed to the child
-    // agent. The root settlement path deliberately does not re-record them:
-    // `provider_metrics` stays empty so no metric is accounted twice.
-    if let Some(store) = session_store {
-        let assistant_message = Message {
-            gemini_replay: None,
-            role: Role::Assistant,
-            content: final_message.clone(),
-            tool_calls: None,
-            tool_results: None,
-            reasoning_content: None,
-            tokens_in: None,
-            tokens_out: None,
-        };
-        if let Err(error) =
-            store.append_messages(run.session_id, &[assistant_message], cancel.clone()).await
-        {
-            if is_expected_cancellation(&error, &cancel) {
-                tracing::debug!(%error, "run cancelled; supervised assistant message not persisted");
-            } else {
-                tracing::warn!(%error, "failed to persist supervised assistant message");
-            }
-        }
-    }
-    transcript_recorder
-        .append_entries(&[
-            TranscriptEntry::Assistant { content: final_message.clone() },
-            TranscriptEntry::Completion {
-                multi_agent: true,
-                completed: all_completed,
-                files: Vec::new(),
-                project_root: Some(project_root.to_string()),
-            },
-        ])
-        .await;
-    maintain_context_after_run(
-        session_store,
-        run.session_id,
-        services.config.context.as_ref(),
-        cancel.clone(),
-        Some(&services.bus),
-    )
-    .await;
-    let transcript = transcript_recorder.stop().await;
-    let event_log = event_recorder.stop().await;
-
-    Ok(AgentOutput {
-        task_id,
-        session_id: run.session_id,
-        final_message,
-        files_modified: Vec::new(),
-        tool_call_count: 0,
-        eval_result: None,
-        tool_events: Vec::new(),
-        verification: Vec::new(),
-        project_root: Some(project_root),
-        completion_status,
-        provider_metrics: Vec::new(),
-        checkpoint_json: None,
-        provider_error_class: None,
-        recording_integrity: Some(concerto_core::recording::RecordingIntegrity {
-            event_log,
-            transcript,
-        }),
-    })
-}
+#[path = "runtime_runner/supervised_dispatch.rs"]
+mod supervised_dispatch;
 
 fn is_resume_request(input: &str) -> bool {
     matches!(

@@ -162,6 +162,7 @@ fn register_seeded_agents(
         .collect();
     peers.sort();
     let peers = Arc::new(peers);
+    registry.peers = peers.clone();
     for (id, cfg) in merged {
         if cfg.disabled || id.as_str() == "coordinator" {
             continue;
@@ -296,6 +297,7 @@ pub type AgentRebuildFactory =
 
 /// Maps agent IDs to their registered implementations.
 pub struct AgentRegistry {
+    pub(crate) peers: Arc<Vec<String>>,
     agents: HashMap<AgentId, Arc<dyn ExpertAgent>>,
     verifier: crate::verify::SharedVerifier,
     /// Per-role rebuild factories (ADR-45 tier 1b): reconstruct the same
@@ -315,6 +317,7 @@ impl AgentRegistry {
     pub fn new() -> Self {
         Self {
             agents: HashMap::new(),
+            peers: Arc::default(),
             verifier: crate::verify::SharedVerifier::default(),
             factories: HashMap::new(),
             configs: HashMap::new(),

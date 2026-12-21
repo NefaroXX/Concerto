@@ -32,7 +32,7 @@
 //! the coordinator's existing snapshot path keeps working.
 
 mod freeform;
-mod mail;
+pub(crate) mod mail;
 mod prompt;
 pub(crate) mod verification;
 

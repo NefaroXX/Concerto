@@ -290,9 +290,18 @@ async fn real_agent_process_gated_write_completes_end_to_end() {
     };
 
     let mut supervisor = Supervisor::new(SupervisorConfig::default());
-    supervisor
-        .spawn_agent(&mut agent_process(root_dir.path(), one_write_script()), "agent-a")
-        .expect("spawn agent process");
+    use concerto_orchestrator::supervised_history::{AssignmentResult, ASSIGNMENT_ENV, RESULT_ENV};
+    let assigned = concerto_core::types::SubTask::new(
+        concerto_core::ids::Ulid::new(),
+        concerto_core::types::AgentId::new("agent-a"),
+        "Write hello.txt containing hello from agent",
+    );
+    let input = _pool_dir.path().join("assignment.json");
+    let output = _pool_dir.path().join("result.json");
+    std::fs::write(&input, serde_json::to_vec(&assigned).unwrap()).unwrap();
+    let mut command = agent_process(root_dir.path(), one_write_script());
+    command.env(ASSIGNMENT_ENV, input).env(RESULT_ENV, &output);
+    supervisor.spawn_agent(&mut command, "agent-a").expect("spawn agent process");
 
     let summary = run_supervisor(supervisor, services, Duration::from_secs(6)).await;
     assert!(summary.failed.is_empty(), "no agent may fail: {:?}", summary.failed);
@@ -307,6 +316,12 @@ async fn real_agent_process_gated_write_completes_end_to_end() {
         "the child's exit 0 is the terminal completed state"
     );
     assert_eq!(agent.restart_count, 0, "no restarts on the happy path");
+
+    let report: AssignmentResult = serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+    assert_eq!(report.task_id, assigned.id);
+    assert!(report.completed, "{}", report.summary);
+    assert!(report.files.iter().any(|file| file.ends_with("hello.txt")));
+    assert!(report.tool_calls >= 1);
 
     // The gated write materialized on disk through the real FilesystemTool.
     let written = root_dir.path().join("hello.txt");
@@ -338,6 +353,8 @@ async fn real_agent_process_gated_write_completes_end_to_end() {
         events.iter().filter(|e| e.kind == WhiteboardKind::SubtaskCompleted).collect();
     assert_eq!(completed.len(), 1, "the child publishes its terminal event");
     assert_eq!(completed[0].agent_id, "agent-a");
+    assert_eq!(completed[0].session_id, Some(assigned.session_id.to_string()));
+    assert_eq!(completed[0].payload["task_id"], assigned.id.to_string());
     assert!(
         applied.gate_seq < completed[0].gate_seq,
         "the write precedes the terminal event in one global order"

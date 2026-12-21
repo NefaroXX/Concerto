@@ -80,6 +80,7 @@ pub(crate) fn publish_spend_events(
 /// Runs an expert agent on a subtask with lifecycle management.
 #[derive(Clone)]
 pub struct AgentRunner {
+    supervised: Option<Arc<crate::runtime_runner_impl::SupervisedRun>>,
     registry: Arc<AgentRegistry>,
     bus: EventBus,
     spend_tracker: Arc<SpendTracker>,
@@ -104,6 +105,7 @@ impl AgentRunner {
         spend_tracker: Arc<SpendTracker>,
     ) -> Self {
         Self {
+            supervised: None,
             registry,
             bus,
             spend_tracker,
@@ -128,6 +130,14 @@ impl AgentRunner {
         facade: Option<concerto_config::BlueprintFacade>,
     ) -> Self {
         self.blueprint_facade = facade;
+        self
+    }
+
+    pub(crate) fn with_supervision(
+        mut self,
+        backend: Option<Arc<crate::runtime_runner_impl::SupervisedRun>>,
+    ) -> Self {
+        self.supervised = backend;
         self
     }
 
@@ -179,7 +189,11 @@ impl AgentRunner {
         let agent = self.registry.get_with_provider(&role, provider).ok_or_else(|| {
             OrchestratorError::AgentLoopError(format!("no agent registered for role {role}"))
         })?;
-        self.run_with_agent(agent, role, task, context, profile, cancel).await
+        // Explicit provider overrides retain their rebuilt in-process agent.
+        self.clone()
+            .with_supervision(None)
+            .run_with_agent(agent, role, task, context, profile, cancel)
+            .await
     }
 
     /// Shared execution path for [`Self::run`] and [`Self::run_with_provider`].
@@ -297,7 +311,19 @@ impl AgentRunner {
 
         // Run the agent once — provider retry happens inside each specialist
         // agent (via with_provider_retry). The whole-agent run is never replayed.
-        let result = agent.run(task, context.clone(), model_name, cancel.clone()).await;
+        let assignment = self.supervised.as_ref().and_then(|backend| {
+            backend.assignment(
+                &self.registry,
+                &role,
+                profile,
+                &agent.capabilities(),
+                self.blueprint_facade.as_ref(),
+            )
+        });
+        let result = match assignment {
+            Some(assignment) => assignment.execute(task, &context, &cancel).await,
+            None => agent.run(task, context.clone(), model_name, cancel.clone()).await,
+        };
 
         let latency_ms = start.elapsed().as_millis() as u64;
         drop(provider_permit);

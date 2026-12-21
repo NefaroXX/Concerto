@@ -17,11 +17,12 @@ struct Letter {
     body: String,
 }
 
-pub(super) struct Mailbox<'a> {
-    pool: &'a sqlx::SqlitePool,
-    peers: &'a [String],
-    agent: &'a str,
-    run: &'a str,
+#[derive(Clone)]
+pub(crate) struct Mailbox {
+    pool: sqlx::SqlitePool,
+    peers: Arc<Vec<String>>,
+    agent: String,
+    run: String,
     session: String,
     task: String,
 }
@@ -32,27 +33,40 @@ impl GenericSpecialistAgent {
         self
     }
 
-    pub(super) fn mailbox<'a>(
-        &'a self,
-        context: &'a AgentContext,
+    pub(super) fn mailbox(&self, context: &AgentContext, task: &SubTask) -> Option<Mailbox> {
+        Mailbox::new(self.tool_facts.as_ref()?.pool()?, self.peers.clone(), &self.id, context, task)
+    }
+}
+
+impl Mailbox {
+    pub(crate) fn new(
+        pool: &sqlx::SqlitePool,
+        peers: Arc<Vec<String>>,
+        agent: &AgentId,
+        context: &AgentContext,
         task: &SubTask,
-    ) -> Option<Mailbox<'a>> {
-        if self.peers.len() < 2 || context.session.session_id != task.session_id {
+    ) -> Option<Self> {
+        if peers.len() < 2
+            || !peers.iter().any(|id| id == agent.as_str())
+            || context.session.session_id != task.session_id
+        {
             return None;
         }
-        Some(Mailbox {
-            pool: self.tool_facts.as_ref()?.pool()?,
-            peers: &self.peers,
-            agent: self.id.as_str(),
-            run: context.run_id.as_deref().filter(|id| !id.is_empty())?,
+        Some(Self {
+            pool: pool.clone(),
+            peers,
+            agent: agent.to_string(),
+            run: context.run_id.clone().filter(|id| !id.is_empty())?,
             session: task.session_id.to_string(),
             task: task.id.to_string(),
         })
     }
-}
 
-impl Mailbox<'_> {
-    pub(super) fn advertise(&self, tools: &mut Vec<ToolDefinition>) {
+    pub(crate) fn handles(&self, agent: &str, name: &str) -> bool {
+        self.agent == agent && matches!(name, SEND | READ)
+    }
+
+    pub(crate) fn advertise(&self, tools: &mut Vec<ToolDefinition>) {
         tools.retain(|tool| !matches!(tool.name.as_str(), SEND | READ));
         let recipients: Vec<_> = self.peers.iter().filter(|id| id.as_str() != self.agent).collect();
         tools.push(ToolDefinition {
@@ -99,18 +113,18 @@ impl Mailbox<'_> {
              ON CONFLICT DO NOTHING RETURNING sequence",
         )
         .bind(&self.session)
-        .bind(self.run)
-        .bind(self.agent)
+        .bind(&self.run)
+        .bind(&self.agent)
         .bind(&note.recipient)
         .bind(&self.task)
         .bind(topic)
         .bind(note.position)
         .bind(body)
         .bind(&self.session)
-        .bind(self.run)
+        .bind(&self.run)
         .bind(&note.recipient)
         .bind(LIMIT)
-        .fetch_optional(self.pool)
+        .fetch_optional(&self.pool)
         .await?;
         Ok(match row {
             Some(sequence) => json!({"queued": true,"sequence":sequence}),
@@ -130,11 +144,11 @@ impl Mailbox<'_> {
              AND sequence<? ORDER BY sequence DESC LIMIT ?",
         )
         .bind(&self.session)
-        .bind(self.run)
-        .bind(self.agent)
+        .bind(&self.run)
+        .bind(&self.agent)
         .bind(before)
         .bind(PAGE + 1)
-        .fetch_all(self.pool)
+        .fetch_all(&self.pool)
         .await?;
         let mut messages = Vec::new();
         for row in rows.iter().take(PAGE as usize) {
@@ -152,7 +166,12 @@ impl Mailbox<'_> {
         Ok(json!({"advisory":true,"messages":messages,"more":rows.len()>PAGE as usize}))
     }
 
-    async fn request(&self, name: &str, args: &Value, cancel: &CancellationToken) -> Value {
+    pub(crate) async fn request(
+        &self,
+        name: &str,
+        args: &Value,
+        cancel: &CancellationToken,
+    ) -> Value {
         let operation = async {
             if name == SEND {
                 self.send(args).await
@@ -170,7 +189,7 @@ impl Mailbox<'_> {
         }
     }
 
-    pub(super) async fn inject(&self, prompt: &mut String, cancel: &CancellationToken) {
+    pub(crate) async fn inject(&self, prompt: &mut String, cancel: &CancellationToken) {
         let page = self.request(READ, &json!({}), cancel).await;
         if page["messages"].as_array().is_some_and(Vec::is_empty) {
             return;
@@ -223,10 +242,10 @@ mod tests {
         sqlx::query("INSERT INTO sessions(id,created_at,project_dir,provider,model) VALUES('s',0,'.','mock','mock')").execute(&pool).await?;
         let peers = vec!["author".into(), "review".into(), "docs".into()];
         let review = Mailbox {
-            pool: &pool,
-            peers: &peers,
-            agent: "review",
-            run: "r",
+            pool: pool.clone(),
+            peers: Arc::new(peers),
+            agent: "review".into(),
+            run: "r".into(),
             session: "s".into(),
             task: "a".into(),
         };
@@ -246,14 +265,14 @@ mod tests {
         let cancelled = CancellationToken::new();
         cancelled.cancel();
         assert_eq!(review.request(SEND, &note, &cancelled).await["error"], "cancelled");
-        let docs = Mailbox { agent: "docs", ..review };
+        let docs = Mailbox { agent: "docs".into(), ..review };
         docs.send(
             &json!({"recipient":"author","topic":"api","position":"object","body":"legacy client"}),
         )
         .await?;
         pool.close().await;
         let reopened = sqlx::SqlitePool::connect_with(options).await?;
-        let mut author = Mailbox { pool: &reopened, agent: "author", ..docs };
+        let mut author = Mailbox { pool: reopened.clone(), agent: "author".into(), ..docs };
         let page = author.page(i64::MAX).await?;
         assert_eq!(page["messages"][0]["from"], "docs");
         assert_eq!(page["messages"][0]["contested"], true);
@@ -261,13 +280,18 @@ mod tests {
         let mut prompt = String::new();
         author.inject(&mut prompt, &CancellationToken::new()).await;
         assert_eq!(prompt.matches("</peer_inbox>").count(), 1);
-        author.run = "other";
+        author.run = "other".into();
         assert_eq!(author.page(i64::MAX).await?["messages"], json!([]));
-        author.run = "r";
+        author.run = "r".into();
         author.session = "other".into();
         assert_eq!(author.page(i64::MAX).await?["messages"], json!([]));
         author.session = "s".into();
-        let writer = Mailbox { agent: "review", session: "s".into(), task: "b".into(), ..author };
+        let writer = Mailbox {
+            agent: "review".into(),
+            session: "s".into(),
+            task: "b".into(),
+            ..author.clone()
+        };
         for i in 0..LIMIT {
             let mut update = note.clone();
             update["body"] = json!(i.to_string());

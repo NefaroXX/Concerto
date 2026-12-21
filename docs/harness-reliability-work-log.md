@@ -4691,3 +4691,26 @@ configuration writer correctly rejecting a project-sourced profile.
   SQLite fixture closed and reopened the database, then checked conflict
   flags, recipient, run and session isolation, forged sender rejection,
   prompt escaping, cancellation, quota, pagination and session deletion.
+
+### H74 supervised assignments
+
+- Removed the early broadcast of one root objective to all child processes.
+  Supervision runs freeform execution assignments under the same coordinator
+  that owns the graph, policy decisions, checks, budget and completion.
+  Planning, structured agents, native validators and explicit provider
+  rebuilds remain in process. A missing worker binary or a provider that
+  cannot be reconstructed produces a warning and uses the local runner.
+- A private assignment file carries the scope, original task ID, session,
+  dependencies, handoffs and peer inbox. The parent restricts IPC tool
+  discovery and execution to the assignment. Children can send and refresh
+  peer notes through the parent. The parent checks the result ID and
+  requires a bounded result file even on a clean child exit. The child
+  cannot supply the final verification ledger.
+- The runner harvests raw child turns and usage before cancellation returns.
+  Child crash replay is disabled on this path. The coordinator owns recovery.
+  IPC handlers drain before the supervisor writes its shutdown checkpoint.
+- The orchestrator suite passed 2,126 tests with three ignored before the
+  final handler-drain edit. The real worker integration exercised a gated
+  write with the assigned task and session IDs. The offline CLI comparison
+  after the edit confirmed exact edits, independent checks and message
+  delivery across the process boundary. Full workspace checks follow.

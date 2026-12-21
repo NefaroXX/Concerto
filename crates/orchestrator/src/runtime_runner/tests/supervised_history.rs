@@ -118,7 +118,7 @@ async fn prepare_and_harvest_restore_append_and_attribute_child_history() {
         .expect("seed agent history");
 
     let tasks = vec![("reviewer".to_owned(), "new task".to_owned())];
-    let prepared = prepare_supervised_history(Some(&store), session_id, &tasks)
+    let prepared = prepare_supervised_history(Some(&store), session_id, &tasks, None)
         .await
         .expect("prepare history");
     let paths = prepared.paths.get("reviewer").expect("reviewer paths").clone();
@@ -148,7 +148,8 @@ async fn prepare_and_harvest_restore_append_and_attribute_child_history() {
         .expect("simulate child metrics");
 
     let root_task = Ulid::new();
-    harvest_supervised_history(Some(&store), session_id, Some(root_task), &prepared.seeds).await;
+    harvest_supervised_history(Some(&store), session_id, Some(root_task), &prepared.seeds, None)
+        .await;
 
     let accumulated = store
         .load_agent_messages(session_id, "reviewer", CancellationToken::new())
@@ -232,7 +233,7 @@ async fn prepare_repairs_seed_and_stamps_the_repaired_length() {
         .expect("seed raw history");
 
     let tasks = vec![("reviewer".to_owned(), "review".to_owned())];
-    let prepared = prepare_supervised_history(Some(&store), session_id, &tasks)
+    let prepared = prepare_supervised_history(Some(&store), session_id, &tasks, None)
         .await
         .expect("prepare history");
     assert_eq!(prepared.seeds.len(), 1);
@@ -342,7 +343,7 @@ async fn startup_never_rewrites_a_repaired_seed_and_harvest_keeps_every_child_tu
         initial_seed_len: seed_len,
         paths: paths.clone(),
     };
-    harvest_supervised_history(Some(&store), session_id, None, &[seed]).await;
+    harvest_supervised_history(Some(&store), session_id, None, &[seed], None).await;
 
     let accumulated = store
         .load_agent_messages(session_id, "reviewer", CancellationToken::new())
@@ -409,7 +410,7 @@ async fn colliding_agent_ids_get_separate_paths_histories_and_metrics() {
         (dotted_id.to_owned(), "dotted task".to_owned()),
         (underscored_id.to_owned(), "underscore task".to_owned()),
     ];
-    let prepared = prepare_supervised_history(Some(&store), session_id, &tasks)
+    let prepared = prepare_supervised_history(Some(&store), session_id, &tasks, None)
         .await
         .expect("prepare history");
     assert_eq!(prepared.seeds.len(), 2, "both distinct agents keep history");
@@ -476,7 +477,8 @@ async fn colliding_agent_ids_get_separate_paths_histories_and_metrics() {
         .expect("append underscore metrics");
 
     let root_task = Ulid::new();
-    harvest_supervised_history(Some(&store), session_id, Some(root_task), &prepared.seeds).await;
+    harvest_supervised_history(Some(&store), session_id, Some(root_task), &prepared.seeds, None)
+        .await;
 
     let dotted_stream = store
         .load_agent_messages(session_id, dotted_id, CancellationToken::new())
@@ -543,7 +545,7 @@ async fn duplicate_physical_paths_disable_history_before_spawn() {
         ("reviewer".to_owned(), "second".to_owned()),
     ];
     let prepared =
-        prepare_supervised_history(None, Ulid::new(), &tasks).await.expect("prepare history");
+        prepare_supervised_history(None, Ulid::new(), &tasks, None).await.expect("prepare history");
     assert!(prepared.paths.is_empty(), "a shared path must not be handed to a child");
     assert!(prepared.seeds.is_empty(), "no seed may be written to a shared path");
     let _ = tokio::fs::remove_dir_all(&prepared.directory).await;
@@ -584,7 +586,7 @@ async fn harvest_persists_an_interrupted_tail_for_load_time_repair() {
         .await
         .expect("append unresolved call");
 
-    harvest_supervised_history(Some(&store), session_id, None, &[seed]).await;
+    harvest_supervised_history(Some(&store), session_id, None, &[seed], None).await;
 
     let accumulated = store
         .load_agent_messages(session_id, "reviewer", CancellationToken::new())
@@ -647,7 +649,7 @@ async fn metrics_are_harvested_even_when_history_is_unreadable() {
         initial_seed_len: 2,
         paths: paths.clone(),
     };
-    harvest_supervised_history(Some(&store), session_id, None, &[seed]).await;
+    harvest_supervised_history(Some(&store), session_id, None, &[seed], None).await;
 
     let messages = store
         .load_agent_messages(session_id, "reviewer", CancellationToken::new())

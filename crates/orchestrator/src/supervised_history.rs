@@ -836,3 +836,18 @@ mod tests {
         assert!(name.starts_with(&"a".repeat(48)));
     }
 }
+
+/// Assignment-specific transport. Only the coordinator sets these paths.
+pub const ASSIGNMENT_ENV: &str = "CONCERTO_AGENT_ASSIGNMENT_PATH";
+pub const RESULT_ENV: &str = "CONCERTO_AGENT_RESULT_PATH";
+
+/// Child observations. Identity, accounting and verification authority stay
+/// with the parent. Exit status alone cannot establish successful work.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct AssignmentResult {
+    pub task_id: concerto_core::types::TaskId,
+    pub completed: bool,
+    pub summary: String,
+    pub files: Vec<camino::Utf8PathBuf>,
+    pub tool_calls: u32,
+}
