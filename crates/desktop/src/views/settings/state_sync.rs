@@ -66,7 +66,7 @@ impl State {
         self.relationship_warning = None;
     }
 
-    /// Refresh the Settings provider list from the live merged config.
+    /// Refresh the Settings provider list from the global user profile.
     ///
     /// The provider rows here are seeded from config at startup and mutated
     /// by the add/delete/credential form actions; a (re)loaded config
@@ -93,6 +93,8 @@ impl State {
         } else {
             Vec::new()
         };
+        self.global_default_model =
+            config.model_settings.as_ref().and_then(|ms| ms.global_default_model.clone());
         // Rebuild the derived caches from the refreshed rows.
         self.rebuild_cache();
         // Per-row transient UI state may dangle after a row replacement;
@@ -137,41 +139,103 @@ impl State {
         self.project_context_update_frequency = project_context.update_frequency;
         self.project_context_max_bytes = project_context.max_bytes;
         self.project_context_global_path = project_context.global_path.clone();
+        self.project_context_update_frequency_input = project_context.update_frequency.to_string();
+        self.project_context_max_bytes_input =
+            project_context.max_bytes.map(|bytes| bytes.to_string()).unwrap_or_default();
     }
 
-    /// Drop every in-flight edit and re-seed the config-backed form rows from
-    /// the live config.
-    ///
-    /// Called by the App when the user confirms discarding unsaved Settings
-    /// edits. Clearing every ownership flag first is load-bearing: each
-    /// `sync_*_from_config` refresh is gated on the flag it owns
-    /// ([`Self::sync_providers_from_config`] on `settings_dirty`,
-    /// [`Self::sync_relationships_from_config`] on `relationship_dirty`,
-    /// [`Self::sync_project_context_from_config`] on `project_context_dirty`),
-    /// so a sticky `settings_dirty` would otherwise leave the abandoned
-    /// snapshot in the form and a later `SaveSettings` would publish it
-    /// [ADR-57 §3d]. The unified default-model pick has no `sync_*` helper, so
-    /// it is re-seeded directly (mirroring [`Self::from_config`]) — otherwise a
-    /// discarded default-model change would resurface on the next save. The
-    /// footer notice is cleared too so it cannot report a save that did not
-    /// just happen.
+    /// A clean editor may stay open across a profile reload. Refresh its
+    /// remaining persisted fields without closing transient forms, interrupting
+    /// plugin operations or replacing the separate shell security editor.
+    pub(crate) fn sync_profile_fields(&mut self, profile: &AppConfig) {
+        if self.settings_dirty {
+            return;
+        }
+        let fresh = Self::from_config(profile);
+        self.policy_time_window_enabled = fresh.policy_time_window_enabled;
+        self.policy_time_window_start_hour = fresh.policy_time_window_start_hour;
+        self.policy_time_window_end_hour = fresh.policy_time_window_end_hour;
+        self.policy_time_window_timezone = fresh.policy_time_window_timezone;
+        self.policy_time_window_auto_approve_below_usd =
+            fresh.policy_time_window_auto_approve_below_usd;
+        self.policy_rules = fresh.policy_rules;
+        self.retry_enabled = fresh.retry_enabled;
+        self.retry_initial_delay_ms = fresh.retry_initial_delay_ms;
+        self.retry_max_delay_ms = fresh.retry_max_delay_ms;
+        self.retry_multiplier = fresh.retry_multiplier;
+        self.retry_fixed_delay_ms = fresh.retry_fixed_delay_ms;
+        self.retry_respect_after = fresh.retry_respect_after;
+        self.retry_jitter = fresh.retry_jitter;
+        self.retry_max_elapsed_seconds = fresh.retry_max_elapsed_seconds;
+        self.memory_enabled = fresh.memory_enabled;
+        self.memory_ttl_days = fresh.memory_ttl_days;
+        self.session_spend_cap_usd = fresh.session_spend_cap_usd;
+        self.git_auto_init = fresh.git_auto_init;
+        self.strict_verification_gate = fresh.strict_verification_gate;
+        self.retry_time_to_first_byte_seconds = fresh.retry_time_to_first_byte_seconds;
+        self.retry_stream_idle_timeout_seconds = fresh.retry_stream_idle_timeout_seconds;
+        self.retry_max_attempts = fresh.retry_max_attempts;
+        self.memory_exclude_patterns = fresh.memory_exclude_patterns;
+        self.memory_summary_keep_per_session = fresh.memory_summary_keep_per_session;
+        self.memory_summary_retention_days = fresh.memory_summary_retention_days;
+        self.audit_encrypt_at_rest = fresh.audit_encrypt_at_rest;
+        self.audit_retention_days = fresh.audit_retention_days;
+        self.audit_archive_dir = fresh.audit_archive_dir;
+        self.observability_prometheus_port = fresh.observability_prometheus_port;
+        self.observability_otlp_endpoint = fresh.observability_otlp_endpoint;
+        self.observability_langfuse_host = fresh.observability_langfuse_host;
+        self.updates_check_on_startup = fresh.updates_check_on_startup;
+        self.updates_update_endpoint = fresh.updates_update_endpoint;
+        self.context_trigger_tokens = fresh.context_trigger_tokens;
+        self.context_retain_user_turns = fresh.context_retain_user_turns;
+        self.context_minimum_user_turns = fresh.context_minimum_user_turns;
+        self.context_cache_stable_prefix = fresh.context_cache_stable_prefix;
+        self.harness_checkpoint_retention_days = fresh.harness_checkpoint_retention_days;
+        self.harness_recall_limit = fresh.harness_recall_limit;
+        self.harness_verify_selector = fresh.harness_verify_selector;
+        self.shell_profiles = fresh.shell_profiles;
+        self.shell_active_profile = fresh.shell_active_profile;
+        self.skills_enabled = fresh.skills_enabled;
+        self.skills_search_paths = fresh.skills_search_paths;
+        self.skills_auto_load = fresh.skills_auto_load;
+        self.skills_allow_all = fresh.skills_allow_all;
+        self.skills_enabled_ids = fresh.skills_enabled_ids;
+        self.skills_max_chars = fresh.skills_max_chars;
+        self.mcp_enabled = fresh.mcp_enabled;
+        self.mcp_servers = fresh.mcp_servers;
+        self.skills_max_chars_input = fresh.skills_max_chars_input;
+        self.retry_fixed_delay_error = None;
+        self.retry_max_elapsed_error = None;
+        if self.selected_shell_profile.is_some_and(|i| i >= self.shell_profiles.len()) {
+            self.selected_shell_profile = None;
+        }
+    }
+
+    /// Discard all configuration edits together. Resetting only the visible
+    /// rows leaves advanced fields, policy rules and extension toggles armed
+    /// for the next save. Keep process handles and outstanding operations.
     pub fn discard_edits(&mut self, config: &AppConfig) {
-        self.settings_dirty = false;
-        self.relationship_dirty = false;
-        self.project_context_dirty = false;
-        self.settings_saved_notice = false;
-        // The credential-edit guard blocks `sync_providers_from_config`; drop
-        // it before the re-seed, along with the in-flight provider form.
-        self.editing_key_for = None;
-        self.key_edit_text.clear();
-        self.show_form = false;
-        self.form_api_key.clear();
-        self.global_default_model =
-            config.model_settings.as_ref().and_then(|ms| ms.global_default_model.clone());
-        self.sync_relationships_from_config(config);
-        self.sync_providers_from_config(config);
-        self.sync_display_from_config(config);
-        self.sync_project_context_from_config(config);
+        let mut profile = Self::from_config(config);
+        profile.selected_theme = self.selected_theme;
+        profile.font_size = self.font_size;
+        profile.collapsed_sections = std::mem::take(&mut self.collapsed_sections);
+        profile.active_extension_tab = self.active_extension_tab;
+        profile.plugin_manager = self.plugin_manager.take();
+        profile.plugin_approval = self.plugin_approval.take();
+        profile.plugins_loading = self.plugins_loading;
+        profile.plugin_action_busy = self.plugin_action_busy;
+        profile.plugin_picker_busy = self.plugin_picker_busy;
+        profile.skills_loading = self.skills_loading;
+        profile.skill_crud_busy = self.skill_crud_busy;
+        profile.mcp_credentials_pending = self.mcp_credentials_pending;
+        profile.mcp_probing = std::mem::take(&mut self.mcp_probing);
+        profile.shell_security_busy = self.shell_security_busy;
+        if self.shell_security_busy {
+            profile.shell_security_pending = self.shell_security_pending.take();
+        }
+        profile.refreshing_providers = std::mem::take(&mut self.refreshing_providers);
+        profile.refreshing_providers.retain(|id| profile.providers.iter().any(|p| &p.id == id));
+        *self = profile;
     }
 
     /// Build the `AppConfig` fragments this page owns, merging onto `base`.
@@ -203,7 +267,7 @@ impl State {
         cfg.policy = Some(PolicyConfig {
             rules: self.policy_rules.clone(),
             time_window,
-            approval_timeout_secs: None,
+            approval_timeout_secs: base.policy.as_ref().and_then(|p| p.approval_timeout_secs),
         });
         // Only the studio may publish relationships unless the user explicitly
         // edited them here; otherwise this startup snapshot would silently

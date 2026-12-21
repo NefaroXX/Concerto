@@ -57,7 +57,64 @@ fn advanced_toggle<'a>(
         .into()
 }
 
+fn check_number<T: std::str::FromStr>(field: &str, value: &str) -> Result<(), String> {
+    let value = value.trim();
+    if value.is_empty() || value.parse::<T>().is_ok() {
+        Ok(())
+    } else {
+        Err(format!("{field} needs a whole number in range or a blank value."))
+    }
+}
+
 impl State {
+    /// Validate text before the typed conversion can turn malformed input
+    /// into an absent limit or preserve a previous value without notice.
+    pub(crate) fn validate_settings_inputs(&self) -> Result<(), String> {
+        let cap = self.session_spend_cap_usd.trim();
+        if !cap.is_empty() && !cap.parse::<f64>().is_ok_and(|v| v.is_finite() && v > 0.0) {
+            return Err("Enter a positive spend cap in USD or leave it blank for no cap.".into());
+        }
+        let threshold = self.policy_time_window_auto_approve_below_usd.trim();
+        if self.policy_time_window_enabled
+            && !threshold.is_empty()
+            && !threshold.parse::<f64>().is_ok_and(|v| v.is_finite() && v >= 0.0)
+        {
+            return Err("Auto-approval requires a finite, nonnegative USD threshold.".into());
+        }
+        for (field, value) in [
+            ("Retry delay", &self.retry_fixed_delay_ms),
+            ("Retry time limit", &self.retry_max_elapsed_seconds),
+            ("Audit retention", &self.audit_retention_days),
+            ("Instruction reminder interval", &self.project_context_update_frequency_input),
+        ] {
+            if let Some(reason) = Self::validate_optional_positive_int(value) {
+                return Err(format!("{field} — {reason}"));
+            }
+        }
+        let max_bytes = self.project_context_max_bytes_input.trim();
+        if !max_bytes.is_empty()
+            && !max_bytes
+                .parse::<usize>()
+                .is_ok_and(|v| (1..=concerto_config::ProjectContextConfig::MAX_BYTES).contains(&v))
+        {
+            return Err(
+                "Enter 1–1,048,576 bytes for project instructions or leave it blank.".into()
+            );
+        }
+        check_number::<u64>("First byte timeout", &self.retry_time_to_first_byte_seconds)?;
+        check_number::<u64>("Stream timeout", &self.retry_stream_idle_timeout_seconds)?;
+        check_number::<u32>("Retry attempts", &self.retry_max_attempts)?;
+        check_number::<u32>("Summaries per session", &self.memory_summary_keep_per_session)?;
+        check_number::<u16>("Summary retention", &self.memory_summary_retention_days)?;
+        check_number::<usize>("Skills budget", &self.skills_max_chars_input)?;
+        check_number::<u16>("Prometheus port", &self.observability_prometheus_port)?;
+        check_number::<u64>("Context trigger", &self.context_trigger_tokens)?;
+        check_number::<usize>("Retained turns", &self.context_retain_user_turns)?;
+        check_number::<usize>("Minimum turns", &self.context_minimum_user_turns)?;
+        check_number::<u64>("Checkpoint retention", &self.harness_checkpoint_retention_days)?;
+        check_number::<u32>("Recall limit", &self.harness_recall_limit)
+    }
+
     /// Handle the Advanced coverage `Message` group. The parent `State::update`
     /// routes the four `Advanced*` variants here; every arm arms the dirty flag
     /// and a non-Advanced message (never routed by the parent) is a no-op.
@@ -101,9 +158,11 @@ impl State {
                     }
                     AdvancedField::ProjectContextUpdateFrequency => {
                         self.project_context_update_frequency_input = value;
-                        if let Ok(parsed) =
-                            self.project_context_update_frequency_input.trim().parse()
-                        {
+                        let input = self.project_context_update_frequency_input.trim();
+                        if input.is_empty() {
+                            self.project_context_update_frequency =
+                                concerto_config::ProjectContextConfig::default().update_frequency;
+                        } else if let Ok(parsed) = input.parse() {
                             self.project_context_update_frequency = parsed;
                         }
                         self.project_context_dirty = true;

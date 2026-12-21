@@ -233,7 +233,9 @@ fn truncate(s: &str, max: usize) -> String {
 fn save_footer<'a>(state: &'a State, theme: &'a AppTheme) -> Element<'a, Message> {
     let palette = &theme.palette;
 
-    let status: Element<'_, Message> = if state.settings_dirty {
+    let status: Element<'_, Message> = if let Some(error) = &state.settings_save_error {
+        text(error.as_str()).size(12).color(palette.danger).width(Length::Fill).into()
+    } else if state.settings_dirty {
         // Unsaved policy/relationship/memory/retry/shell changes exist.
         text("Unsaved changes").size(12).color(palette.text_muted).width(Length::Fill).into()
     } else if state.settings_saved_notice {
