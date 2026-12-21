@@ -4312,3 +4312,46 @@ user workflows in the [harness review](harness-review.md).
   warnings with the H55 run and H28 tracking. No additions, removals or
   suppressions. The two new direct platform bindings were already in the
   lockfile. See ADR-88 for the operator procedure and its limits.
+
+## 2026-12-21 — H58, instruction file scope and size limits
+
+- Replaced unbounded reads with a regular-file check and one lookahead
+  byte per source. Enforced a shared UTF-8 byte limit including headings,
+  paths and truncation markers. A short source frees room for the other.
+  The default is 32 KiB, capped at 1 MiB. Empty and missing files clear
+  their own entries. A failed refresh preserves each usable source
+  independently. No update reminder for a failed or partial project file.
+- All 48 initial focused tests passed. The isolated read-only CLI included
+  both instruction markers once, used 599 of 600 bytes, then refused the
+  linked file without making another request. Work-mode regression tests
+  check that valid global rules remain on the wire. See `h58-after.log`.
+- Reproduced a separate path mismatch. A literal `~/rules/AGENTS.md`
+  inside the checkout supplied the global instructions instead of the
+  operator's home file (`h58-home-before.log`). Expanded the home path in
+  the shared loader and rejected other relative paths. Updated the desktop
+  labels and operator docs. Invalid file locations, budgets and reminder
+  intervals cannot replace a valid saved profile.
+
+### GitHub runner recovery
+
+- Windows passed on #390. Retried only the unassigned macOS job on the
+  same revision `c100be7`. Replacement job `156847034402` acquired a
+  hosted runner and started executing the native checks.
+
+### H58 follow-up verification
+
+- The expanded focused build caught an obsolete boolean argument in a
+  second desktop path-label caller. Corrected it and reran the expanded
+  suite. All 64 tests passed. Repeated both loopback checks. The user home
+  marker was present, the checkout marker was absent and the symlink and
+  599-byte results held. See `h58-focused3.log`, `h58-home-after.log` and
+  `h58-after2.log`.
+- Post-merge CI on #389 (`635c1cc2`) passed 14/14. GitHub runs
+  `50814583567`, `50814583588` and `50814583793` completed successfully.
+
+- Implementation `7c60310` passed all 18 local stages in `h58-ci`.
+  Rechecked 885 inputs and compared all 68 duplicate-version warnings
+  with H57. No changes or suppressions. Rust passed 6,354 tests with
+  zero failures and 17 ignored. All 65 benchmark smoke cases and 13
+  Python tests passed. Both audit views and the desktop palette check
+  passed with compiler warnings denied throughout.

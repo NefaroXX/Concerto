@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Reject linked or special `AGENTS.md` files during optional project
+  instruction loading. Enforce `max_bytes` on the combined UTF-8 section
+  and avoid asking for updates to partial project instructions.
 - Require explicit approval of a project's `.concerto.toml` before it
   can select providers, enable extensions, raise spending limits or
   change tool permissions. Inspect a checkout with

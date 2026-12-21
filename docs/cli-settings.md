@@ -85,6 +85,29 @@ Approval covers the configuration document. Referenced programs, remote
 providers and file contents can change independently. Keep normal tool
 approvals, credential boundaries and operating-system protections in place.
 
+## Project instructions
+
+`concerto config set project_context.enabled true` includes the user
+configuration directory's `AGENTS.md` and the project root's `AGENTS.md`
+in prompts. This is off by default. Review both files before enabling it.
+Project instructions take precedence on conflicts. This setting is
+independent of approval for `.concerto.toml`.
+
+To override the global file, set `project_context.global_path` to an
+absolute path or use `~/` for your home directory. Other relative paths
+are rejected. The default follows the platform configuration directory.
+
+Use regular UTF-8 files. Concerto skips missing and empty files. A symlink,
+special file, invalid text or a byte budget too small for headings can
+cause a read error. Work mode warns and continues with available rules.
+`--read-only` and `--plan` stop before sending a prompt on such errors.
+
+`project_context.max_bytes` limits the combined section in bytes, including
+paths, headings and truncation markers. The default is 32,768 and the
+maximum is 1,048,576. When a file is shorter, the other can use its spare
+space. Truncating the project file disables the optional coordinator
+reminder to update it.
+
 ## Agents and advisory blueprints
 
 ```sh

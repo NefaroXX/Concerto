@@ -362,15 +362,15 @@ enabled = false
 
 # Project AGENTS.md injection (ADR-70). Reads the global AGENTS.md at
 # <config_dir>/concerto/AGENTS.md plus the project's <root>/AGENTS.md and
-# appends both to the system prompt, truncated independently to max_bytes.
+# appends both regular UTF-8 files to the system prompt. Avoid symlinks.
 # Default off until you opt in (injected into every prompt) — set
 # `enabled = true`. Conflicts are resolved project-over-global, with both
 # sources named in the prompt. <config_dir> is ~/.config on Linux and
 # %APPDATA% on Windows.
 [project_context]
 enabled = false
-# global_path = "~/.config/concerto/AGENTS.md"  # default when unset (per-platform)
-# max_bytes = 32768  # 32 KiB per file; per-file truncation with a marker
+# global_path = "~/rules/AGENTS.md"  # absolute or ~/ path. Unset uses the platform default.
+# max_bytes = 32768  # 32 KiB combined, including headings and truncation markers
 auto_update_agents_md = false  # coordinator nudge only; never edits files
 update_frequency = 1  # nudge every N dispatches when auto_update is on
 
