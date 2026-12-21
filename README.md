@@ -51,6 +51,11 @@ model provider. That connector is independent of the OpenCode agent.
 
 ## Features
 
+**Precise file edits.** Ask the agent to change a specific line or block.
+The [filesystem tool](docs/cli-settings.md#exact-text-edits) can replace one
+unique match while preserving the rest of the file byte for byte. It checks
+for competing edits before publishing the approved result.
+
 **Two native frontends.** The `concerto-desktop` Iced 0.14 GUI provides chat,
 a diff viewer, an in-app code editor, an integrated terminal panel, a memory
 explorer and graph, an agent graph, settings, an orchestration studio, a tool

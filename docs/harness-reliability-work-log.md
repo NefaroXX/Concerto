@@ -4039,3 +4039,27 @@ user workflows in the [harness review](harness-review.md).
   ignored, 65 benchmark cases and 13 Python checks. Both supply-chain
   gates passed. The 68 duplicate-version warnings tracked in H28 were
   unchanged. Based this branch on the verified interruption changes.
+
+## 2026-12-21 — H52, exact edits and stale file protection
+
+- The filesystem tool required a complete file for even a one-line change.
+  Added a unique literal replacement to its write operation. The executor
+  resolves the edit through an authorized, bounded read, then presents the
+  complete proposed write to the usual policy decision. A caller can also
+  require an earlier read's content hash.
+- Gate replay runs before expansion. Refuse a conflicting read claim and
+  prohibit merging different bytes into a version-bound approval. Recheck
+  the shared overlay and disk before publication. Preserve the original for
+  review and update the overlay only after a successful disk replacement.
+  The tools crate now uses its existing `tempfile` dependency at runtime.
+- All 78 targeted checks passed, including overlap, deletion, stale claims,
+  refused reads and writes, approval-time changes, cancellation, replays,
+  native tool aliases and an end-to-end model call. The independent
+  `target/harness-reliability/h52-after.log` fixture preserved Unicode
+  and CRLF, reported a single edit and recorded an allowed read followed
+  by one approved write. An earlier fixture sent whole-file content and
+  was discarded. Started the complete `h52-ci` run.
+- Saved the implementation in `f561898`. All 18 local stages passed on
+  878 verified inputs. Counted 6,313 passing tests, zero failures and 17
+  ignored. All 65 benchmark cases, 13 Python checks and both dependency
+  gates passed. The H28 duplicate-version warning list remained at 68.

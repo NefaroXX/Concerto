@@ -527,6 +527,37 @@ may override saved values. See [the capability plan](desktop-cli-parity.md)
 for the interaction checklist and runtime boundaries.
 
 
+## Exact text edits
+
+For a small change to an existing file, the agent can use the `filesystem`
+tool with a unique literal match. An empty `new_string` deletes the match.
+
+```json
+{
+  "operation": "write",
+  "path": "src/main.rs",
+  "old_string": "let enabled = false;",
+  "new_string": "let enabled = true;"
+}
+```
+
+The tool first requests a policy-governed read. If the match is missing,
+empty, repeated or identical to its replacement, the operation fails.
+Include adjacent text to disambiguate a match. Whitespace and line endings
+must match exactly. Leave out `content` and `content_b64` for this operation.
+
+For an exact replacement, Concerto pins the revision it read, evaluates the
+complete proposed file under write policy and checks the revision again
+before replacing the file. A model can also pass a prior read's
+`content_hash` as `expected_content_hash` on a text write. Review changes
+and read again after a conflict. Inputs and results are limited to 1 MiB of
+UTF-8 text without NUL bytes.
+
+Publication replaces the directory entry. On Unix the new file retains
+ordinary permission bits. Other hard links continue to refer to the previous
+file. Coordinate external writers because another process can still race
+the last check. Concerto does not automatically revert a completed write.
+
 ## Workspace files and context
 
 These commands require no provider. Put startup options such as `--project DIR`
