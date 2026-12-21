@@ -15,6 +15,8 @@ use crate::session_manager::{
     ProjectSessionManager, SessionManagerConfig, SessionSelection, SessionStart,
 };
 
+use crate::run_progress::RunObserver;
+pub use crate::run_progress::{RunEvidence, RunProgress};
 pub use crate::runtime_runner_impl::{
     init_memory_system, memory_enabled, ActiveMemoryServices, AgentRunRequest, InspectionMode,
     SharedServices,
@@ -36,7 +38,7 @@ pub async fn run_shared_agent_with_session(
     services: SharedServices,
     selection: SessionSelection,
 ) -> Result<AgentOutput, OrchestratorError> {
-    run_with_session(request, services, selection, None).await
+    run_with_session(request, services, selection, None, None).await
 }
 
 /// Inspect project files and answer or propose a plan. This reads the
@@ -47,12 +49,19 @@ pub async fn inspect_with_session(
     selection: SessionSelection,
     mode: InspectionMode,
 ) -> Result<AgentOutput, OrchestratorError> {
-    if !request.force_single_agent || request.resume_checkpoint_json.is_some() {
-        return Err(OrchestratorError::AgentLoopError(
-            "inspection cannot dispatch a coordinator or execute a checkpoint".into(),
-        ));
-    }
-    run_with_session(request, services, selection, Some(mode)).await
+    run_with_session(request, services, selection, Some(mode), None).await
+}
+
+/// Also retain this run's evidence when an error or caller deadline prevents
+/// returning a normal output. The observer is scoped to this invocation.
+pub async fn run_with_progress(
+    request: AgentRunRequest,
+    services: SharedServices,
+    selection: SessionSelection,
+    inspection: Option<InspectionMode>,
+    progress: &mut RunProgress,
+) -> Result<AgentOutput, OrchestratorError> {
+    run_with_session(request, services, selection, inspection, Some(progress.begin())).await
 }
 
 async fn run_with_session(
@@ -60,7 +69,15 @@ async fn run_with_session(
     mut services: SharedServices,
     selection: SessionSelection,
     inspection: Option<InspectionMode>,
+    observer: Option<RunObserver>,
 ) -> Result<AgentOutput, OrchestratorError> {
+    if inspection.is_some()
+        && (!request.force_single_agent || request.resume_checkpoint_json.is_some())
+    {
+        return Err(OrchestratorError::AgentLoopError(
+            "inspection cannot dispatch a coordinator or execute a checkpoint".into(),
+        ));
+    }
     if request.cancel_token.is_cancelled() {
         return Err(OrchestratorError::Cancelled);
     }
@@ -119,8 +136,11 @@ async fn run_with_session(
     services.session_manager = Some(manager);
     match inspection {
         Some(mode) => {
-            crate::runtime_runner_impl::run_inspection(request, services, start, mode).await
+            crate::runtime_runner_impl::run_inspection(request, services, start, mode, observer)
+                .await
         }
-        None => crate::runtime_runner_impl::run_shared_agent(request, services, start).await,
+        None => {
+            crate::runtime_runner_impl::run_shared_agent(request, services, start, observer).await
+        }
     }
 }
