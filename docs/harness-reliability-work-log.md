@@ -4017,3 +4017,25 @@ user workflows in the [harness review](harness-review.md).
   13 Python tests and both supply-chain gates. The same 68 H28 duplicate
   warnings remained. Pushed a separate topic branch based on the reviewed
   #388 tip while its hosted checks were running.
+
+## 2026-12-21 — H51, private automation exports
+
+- Reused two mode-`0644` output files in an isolated CLI fixture. Both
+  stayed world-readable. Two names for the same destination let the report
+  overwrite the trace, and final symlinks overwrote both sentinel files.
+  Recorded this in `target/harness-reliability/h51-before.log`.
+- Prepare a fresh sibling file per output. Publish events before dispatch,
+  serialize and sync the complete report before replacement, and recheck
+  its parent. Reject a shared destination before any run or export. Refuse
+  final links and nonregular files. Preserve warning-only report failures.
+  A closed stdout pipe no longer panics during result delivery.
+- Promoted the CLI's existing `tempfile` dependency to runtime. No lockfile
+  changes. All 50 focused checks passed. Repeated the fixture with the rebuilt
+  binary. Both outputs used `0600`, both sentinel files survived, and the
+  collision left the old file intact and returned exit 1. See `h51-after.log`.
+  Started the complete `h51-ci` battery.
+- Saved the implementation in `7389b1b`. All 18 local stages passed.
+  Verified 876 inputs, 6,303 passing tests with zero failures and 17
+  ignored, 65 benchmark cases and 13 Python checks. Both supply-chain
+  gates passed. The 68 duplicate-version warnings tracked in H28 were
+  unchanged. Based this branch on the verified interruption changes.

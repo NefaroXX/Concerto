@@ -108,7 +108,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `files_modified`, `tool_call_count`, `tokens_in`, `tokens_out`, `cost_usd`)
   with diagnostics on stderr; argument-parse errors are the one path that
   bypasses it. Exit codes: 0 done, 1 error, 2 needs_user, 3 awaiting_approval,
-  4 blocked, 5 iteration_cap, 6 timeout. Runs persist to the same
+  4 blocked, 5 iteration_cap, 6 timeout, 130 Ctrl+C, 143 SIGTERM on Unix.
+  Runs persist to the same
   sessions/audit database as the TUI.
 - **`concerto run` observability flags.** Three opt-in, file-based side
   channels (stdout stays reserved for the single result object; a value
@@ -117,18 +118,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (trimmed, non-empty, ≤128 characters, no control characters) echoed as
   `run_id` in the stdout JSON, the report, and every events line (`null` when
   unset). `--events-json PATH` streams live NDJSON progress into a
-  truncate-created mode-`0600` file: one flushed
+  freshly published file. Each line contains one flushed
   `{"seq","ts","run_id","event":…}` object per line with strictly monotonic
   `seq`, externally tagged run events, a 10 s `heartbeat` line during quiet
   periods, and a terminal `run_finished` line carrying `status`, `exit_code`
   and `session_id` on every outcome (a hard kill may truncate the trace).
   Multi-agent tool activity is visible there even though the report's
   `tool_calls` is `[]` for multi-agent runs. `--report-path FILE` writes, at
-  the end of every outcome (done/error/needs_user/awaiting_approval/blocked/
-  iteration_cap/timeout), the stdout object plus an ordered `tool_calls`
-  array (`[]` for multi-agent runs) to a
-  truncate-created mode-`0600` file; a failed report write warns on stderr
-  and does not change the outcome or exit code. The stdout JSON additionally
+  the end of a run, the stdout object plus an ordered `tool_calls` array
+  (`[]` for multi-agent runs). Each output replaces an ordinary writable
+  file with a fresh private file (mode `0600` on Unix). A shared destination
+  stops the run before dispatch. Neither export writes through a symlink.
+  A failed report write warns on stderr and preserves the last complete
+  report and exit code. The stdout JSON additionally
   always carries `run_id` and `provider_error_class` (`null` when not
   applicable; populated for provider-family terminal failures, e.g.
   `PROVIDER_RETRIES_EXHAUSTED` when provider retries are exhausted, and `null`

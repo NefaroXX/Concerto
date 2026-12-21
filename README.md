@@ -313,7 +313,8 @@ status code an external orchestrator can branch on
 
 ```bash
 concerto run [PROMPT] [-p|--project DIR] [-m|--multi-agent] [-f|--fast] \
-    [--new | --resume ID|active] \
+    [--new | --resume ID|active] [--provider ID] [--model MODEL] \
+    [--read-only | --plan] \
     [--json] [--approvals deny|auto] [--timeout SECS] [--run-id LABEL] \
     [--events-json PATH] [--report-path FILE]
 ```
@@ -378,13 +379,16 @@ for specialist assignments and fallback behavior.
 - **Observability for orchestrators.** Three opt-in, file-based side channels —
   stdout stays reserved for the single result object. A value starting with
   `-` is rejected for all three (mid-form missing-value guard), and
-  `--events-json -` is rejected with a dedicated message:
+  `--events-json -` is rejected with a dedicated message. Use two distinct
+  files in trusted, writable directories. Each export replaces its directory
+  entry with a fresh file (mode `0600` on Unix). Concerto refuses symlinks
+  as output files. A shared destination stops the run with exit 1.
   - `--run-id LABEL` — caller-supplied correlation id (trimmed, non-empty, at
     most 128 characters, no control characters). It is echoed as `run_id` in
     the stdout JSON, the report, and every events line; `null` when not
     supplied.
   - `--events-json PATH` — live NDJSON progress while the run executes,
-    truncate-created mode `0600` (unix). Every line is one flushed JSON object
+    opened before dispatch. Each line is a flushed JSON object
     `{"seq","ts","run_id","event":…}` with strictly monotonic `seq`; run
     events are externally tagged (`{"<variant>":…}`), a `heartbeat` line
     arrives every 10 s during quiet periods, and the run always ends with a
@@ -393,12 +397,11 @@ for specialist assignments and fallback behavior.
     flushed lines survive, and the last line then simply is not
     `run_finished`. Multi-agent tool activity is visible here even though the
     report's `tool_calls` is `[]` for multi-agent runs.
-  - `--report-path FILE` — at the end of *every* run outcome
-    it writes the stdout object plus an ordered `tool_calls` array.
-    This includes observed single-agent attempts on errors and interruptions.
-    Multi-agent traces are available through `--events-json`.
-    Truncate-created mode `0600` (unix). A failed report write warns on
-    stderr and does not change the run outcome or the exit code.
+  - `--report-path FILE` — publishes the stdout object and an ordered
+    `tool_calls` array at the end of a run. This includes single-agent
+    attempts observed before errors and interruptions. Multi-agent traces
+    are available through `--events-json`. A failed report write warns on
+    stderr and preserves the last report and the task exit code.
 - **Approvals.** With the default `--approvals deny`, a request for
   approval is refused. This can include ordinary file writes under the
   configured shell security settings. A run that stops for approval reports

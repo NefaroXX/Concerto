@@ -226,11 +226,19 @@ stays reserved for the single result object. A value starting with `-` is
 rejected for all three (mid-form missing-value guard); `--events-json -` is
 rejected with a dedicated message.
 
+Use separate files in trusted, writable directories. A shared destination,
+including a path through a directory alias, fails with exit 1 before either
+export or task starts. Concerto replaces each output with a fresh file
+(mode `0600` on Unix), even when a previous file had wider permissions.
+It refuses final symlinks, read-only files and special files. A hard link
+elsewhere still points to the old contents. Use a new path for each run
+if another process follows progress by file descriptor.
+
 - **`--run-id LABEL`** — caller-supplied correlation id: trimmed, non-empty,
   at most 128 characters, no control characters. Echoed as `run_id` in the
   stdout JSON, the report, and every events line; `null` when not supplied.
 - **`--events-json PATH`** — live NDJSON progress while the run executes,
-  truncate-created mode `0600` (unix). Every line is one flushed JSON object
+  opened before dispatch. Each line is a flushed JSON object
   `{"seq","ts","run_id","event":…}` with strictly monotonic `seq`; run events
   are externally tagged (`{"<variant>":…}`), a `heartbeat` line arrives every
   10 s during quiet periods, and the run always ends with a terminal
@@ -240,12 +248,13 @@ rejected with a dedicated message.
   though the report's `tool_calls` is `[]` for multi-agent runs. An unopenable
   path is a normal error outcome (exit 1) reported through the usual JSON
   contract.
-- **`--report-path FILE`** — at the end of *every* run outcome
-  it writes the stdout object plus an ordered `tool_calls` array. This
-  includes single-agent attempts observed before an error, timeout or
-  cancellation. Multi-agent runs report `[]`. Output is truncate-created
-  with mode `0600` on Unix. A failed report
-  write warns on stderr and does not change the run outcome or the exit code.
+- **`--report-path FILE`** — publishes the stdout object plus an ordered
+  `tool_calls` array at the end of a run. This includes single-agent
+  attempts observed before an error, timeout or cancellation. Multi-agent
+  runs report `[]`. The CLI writes the complete report before replacing the
+  old one. A failure, including a redirected report directory, warns on
+  stderr and leaves the previous report and task exit code intact. Check
+  `run_id` before consuming a reused report path.
 
 The stdout JSON and report carry `recording.status` independently of the task's
 `status`: `complete`, `incomplete`, or `unknown`, covering the session event log
