@@ -742,6 +742,25 @@ that can slip; `Confidence` discipline that remains backed by boundary
 enforcement rather than a proof (limitation 5); and per-contract compatibility
 tests that must each be written and kept green (Compatibility section).
 
+## Amendment 2026-12-21 — Git state at run start (H46)
+
+Starting a turn must preserve the user's working files, index and stash
+list. The same rule applies to automatic continuations and supervised
+specialists. A nested project may share a worktree with unrelated work.
+Calling `git stash push` at turn start silently removed edits across that
+whole tree. The loop now uses a bounded, cancellable `git rev-parse` probe
+and retains the existing acknowledgement when history is unavailable.
+
+Only an explicit stash checkpoint can add a stash. Capture requires the
+worktree root and uses `git stash create` followed by `git stash store`.
+A clean tree yields no checkpoint. Restore applies the exact captured
+object with `--index`, preserving staged changes. Git retains the stash
+for recovery because a positional drop can remove someone else's stash
+under concurrent use. An operator may remove that stash after verification.
+Untracked files remain outside Git stash coverage. The in-memory undo
+manager must still be available for Git stash restoration. Scoped byte
+checkpoints and their authorization checks are unchanged.
+
 ## References
 
 - Failure vocabulary / retry predicate & typed mapping:

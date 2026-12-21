@@ -209,10 +209,12 @@ configuration. See [policy-rules.md](policy-rules.md) and
 [Security Boundaries](../SECURITY_BOUNDARIES.md).
 
 `VirtualFs` stages filesystem changes for review (the human review chains) and
-supplies diffs; agent `filesystem` tool writes are written to disk at `execute`
-time, with the overlay as their post-disk audit/diff record. Session
-undo/snapshot support uses Git infrastructure where configured. These are safety
-layers, not a substitute for an OS sandbox or independent backups.
+supplies diffs. Agent `filesystem` writes happen on disk at execution time.
+The loop probes for Git history at startup and leaves existing edits in
+place. Explicit Git stash checkpoints capture tracked changes at the worktree
+root. Restoration applies the captured object with its staged state and
+retains the stash. Untracked files require a different recovery method.
+Keep independent backups.
 
 ## Shell execution
 

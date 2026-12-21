@@ -345,8 +345,7 @@ where
     }
 }
 
-/// Initialize a git repo with one initial commit so the child's undo stash
-/// (mirrors `supervisor_agent_process.rs`).
+/// Give the child's read-only Git history check a committed revision.
 fn git_commit_all(dir: &Path) {
     let git = |args: &[&str]| {
         let status = Command::new("git")

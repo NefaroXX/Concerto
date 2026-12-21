@@ -248,9 +248,7 @@ where
     }
 }
 
-/// Initialize a git repo with one initial commit so the child's undo stash
-/// (`git stash push`) succeeds — a freshly `git init`-ed directory has no
-/// commits and stash refuses to run (the loop then aborts via its ack gate).
+/// Give the child's read-only Git history check a committed revision.
 fn git_commit_all(dir: &std::path::Path) {
     let git = |args: &[&str]| {
         let status = Command::new("git")

@@ -880,17 +880,17 @@ pub enum SessionError {
 /// Undo operation errors.
 ///
 /// These errors occur during git stash-based undo operations. They cover
-/// missing stashes, failed pops, and already-committed changes.
+/// missing stashes, failed restores, and already-committed changes.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum UndoError {
-    /// Git stash pop failed.
+    /// Git stash restoration failed.
     ///
     /// Failed to apply the stashed changes back to the working directory.
     /// This can occur due to merge conflicts or git errors.
-    #[error("stash pop failed: {reason}")]
+    #[error("stash restore failed: {reason}")]
     StashPopFailed {
-        /// Reason for the stash pop failure.
+        /// Reason for the restore failure.
         reason: String,
     },
 
