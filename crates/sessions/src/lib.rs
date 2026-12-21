@@ -130,6 +130,14 @@ pub struct Session {
     pub total_cost_usd: f64,
 }
 
+impl Session {
+    /// Compare against the original stored project key. Re-resolving the
+    /// stored path could follow a symlink that replaced a project on disk.
+    pub fn belongs_to(&self, project_dir: &camino::Utf8Path) -> bool {
+        self.project_dir == normalize_project_dir(project_dir)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionSummary {
     pub id: Ulid,
@@ -316,7 +324,8 @@ pub trait SessionStore: Send + Sync {
         cancel: CancellationToken,
     ) -> Result<Option<Ulid>, SessionError>;
 
-    /// Upsert the active session mapping for a project.
+    /// Upsert the active session mapping. Missing or foreign sessions
+    /// must leave the project's current selection unchanged.
     async fn set_active_session_for_project(
         &self,
         project_dir: &camino::Utf8Path,
@@ -713,9 +722,8 @@ pub(crate) async fn run_migrations(pool: &SqlitePool) -> Result<(), SessionError
 
 /// Normalise a project directory path for consistent storage and lookup.
 ///
-/// Resolves lexical `.`/`..` components (portable, no filesystem access) and
-/// returns a canonical string. The same project must always map to the same
-/// key regardless of how the path was supplied.
+/// Use the canonical project path, with a lexical fallback when the resolved
+/// directory cannot be represented as UTF-8.
 fn normalize_project_dir(path: &camino::Utf8Path) -> camino::Utf8PathBuf {
     let canonical = concerto_core::helpers::canonical_project_path(path.as_std_path());
     if let Ok(utf8) = camino::Utf8PathBuf::from_path_buf(canonical) {
@@ -913,9 +921,9 @@ impl SessionStore for SqliteSessionStore {
         project_dir: &camino::Utf8Path,
         provider: &str,
         model: &str,
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
     ) -> Result<Session, SessionError> {
-        // Cancellation checked at statement boundaries; single-statement fast path.
+        check_cancel(&cancel)?;
         let id = Ulid::new();
         let created_at = time::OffsetDateTime::now_utc();
         let created_at_unix = created_at.unix_timestamp();
@@ -946,9 +954,9 @@ impl SessionStore for SqliteSessionStore {
     async fn load_session(
         &self,
         id: Ulid,
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
     ) -> Result<Option<Session>, SessionError> {
-        // Cancellation checked at statement boundaries; single-statement fast path.
+        check_cancel(&cancel)?;
         let row = sqlx::query(
             "SELECT id, created_at, project_dir, provider, model, total_tokens_in, total_tokens_out, total_cost_usd FROM sessions WHERE id = ?"
         )
@@ -1315,7 +1323,7 @@ impl SessionStore for SqliteSessionStore {
              LEFT JOIN messages m ON s.id = m.session_id
              WHERE s.project_dir = ?
              GROUP BY s.id
-             ORDER BY s.created_at DESC
+             ORDER BY s.created_at DESC, s.id DESC
              LIMIT ?",
         )
         .bind(project_dir.as_str())
@@ -1463,20 +1471,28 @@ impl SessionStore for SqliteSessionStore {
     async fn get_active_session_for_project(
         &self,
         project_dir: &camino::Utf8Path,
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
     ) -> Result<Option<Ulid>, SessionError> {
-        // Cancellation checked at statement boundaries; single-statement fast path.
+        check_cancel(&cancel)?;
         let project_dir = normalize_project_dir(project_dir);
-        let row =
-            sqlx::query("SELECT session_id FROM project_active_sessions WHERE project_dir = ?")
-                .bind(project_dir.as_str())
-                .fetch_optional(&self.pool)
-                .await?;
+        // Older databases can have a valid session ID mapped to the wrong
+        // project. Keep "broken mapping" distinct from "no selection".
+        let row = sqlx::query(
+            "SELECT s.id AS session_id FROM project_active_sessions a \
+             LEFT JOIN sessions s ON s.id = a.session_id AND s.project_dir = a.project_dir \
+             WHERE a.project_dir = ?",
+        )
+        .bind(project_dir.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
 
         match row {
             Some(row) => {
-                let id_str: String =
-                    row.try_get("session_id").map_err(|e| SessionError::Database(e.to_string()))?;
+                let id_str = row.try_get::<Option<String>, _>("session_id")?.ok_or_else(|| {
+                    SessionError::Validation(
+                        "the active session does not belong to this project".into(),
+                    )
+                })?;
                 let id = Ulid::from_string(&id_str).map_err(|_| {
                     SessionError::Serialization("invalid ULID in database".to_string())
                 })?;
@@ -1490,21 +1506,28 @@ impl SessionStore for SqliteSessionStore {
         &self,
         project_dir: &camino::Utf8Path,
         session_id: Ulid,
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
     ) -> Result<(), SessionError> {
-        // Cancellation checked at statement boundaries; single-statement fast path.
+        check_cancel(&cancel)?;
         let project_dir = normalize_project_dir(project_dir);
         let updated_at = time::OffsetDateTime::now_utc().unix_timestamp();
-        sqlx::query(
+        // Check ownership in the same statement as the switch. A missing or
+        // foreign session must leave the current mapping untouched.
+        let result = sqlx::query(
             "INSERT INTO project_active_sessions (project_dir, session_id, updated_at) \
-             VALUES (?, ?, ?) \
+             SELECT project_dir, id, ? FROM sessions WHERE project_dir = ? AND id = ? \
              ON CONFLICT(project_dir) DO UPDATE SET session_id = excluded.session_id, updated_at = excluded.updated_at",
         )
+        .bind(updated_at)
         .bind(project_dir.as_str())
         .bind(session_id.to_string())
-        .bind(updated_at)
         .execute(&self.pool)
         .await?;
+        if result.rows_affected() != 1 {
+            return Err(SessionError::Validation(format!(
+                "session {session_id} does not exist in this project"
+            )));
+        }
         Ok(())
     }
 
@@ -3362,6 +3385,55 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(active, Some(session.id));
+    }
+
+    #[tokio::test]
+    async fn active_session_rejects_wrong_project_missing_and_cancelled_changes() {
+        let store = SqliteSessionStore::connect_in_memory().await.unwrap();
+        let project = camino::Utf8Path::new("session-fixture-a");
+        let other = camino::Utf8Path::new("session-fixture-b");
+        let cancel = CancellationToken::new();
+        let active = store.create_session(project, "p", "m", cancel.clone()).await.unwrap();
+        let inactive = store.create_session(project, "p", "m", cancel.clone()).await.unwrap();
+        let foreign = store.create_session(other, "p", "m", cancel.clone()).await.unwrap();
+        store.set_active_session_for_project(project, active.id, cancel.clone()).await.unwrap();
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        for (id, token) in [
+            (foreign.id, cancel.clone()),
+            (Ulid::new(), cancel.clone()),
+            (inactive.id, cancelled.clone()),
+        ] {
+            assert!(store.set_active_session_for_project(project, id, token).await.is_err());
+            assert_eq!(
+                store.get_active_session_for_project(project, cancel.clone()).await.unwrap(),
+                Some(active.id)
+            );
+        }
+        assert!(store.get_active_session_for_project(project, cancelled).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn active_session_detects_and_can_replace_legacy_foreign_mappings() {
+        let store = SqliteSessionStore::connect_in_memory().await.unwrap();
+        let cancel = CancellationToken::new();
+        let project = camino::Utf8Path::new("active-fixture");
+        let other = camino::Utf8Path::new("legacy-foreign");
+        let active = store.create_session(project, "p", "m", cancel.clone()).await.unwrap();
+        let foreign = store.create_session(other, "p", "m", cancel.clone()).await.unwrap();
+        sqlx::query("INSERT INTO project_active_sessions (project_dir,session_id,updated_at) VALUES (?,?,0)")
+            .bind(active.project_dir.as_str())
+            .bind(foreign.id.to_string())
+            .execute(&store.pool).await.unwrap();
+        assert!(matches!(
+            store.get_active_session_for_project(project, cancel.clone()).await,
+            Err(SessionError::Validation(_))
+        ));
+        store.set_active_session_for_project(project, active.id, cancel.clone()).await.unwrap();
+        assert_eq!(
+            store.get_active_session_for_project(project, cancel).await.unwrap(),
+            Some(active.id)
+        );
     }
 
     #[tokio::test]

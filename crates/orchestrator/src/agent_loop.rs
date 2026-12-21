@@ -228,10 +228,8 @@ const MAX_CONTINUATION_ROUNDS: u32 = 8;
 /// non-convergence and escalating to the user.
 const MAX_STALE_ROUNDS: u32 = 6;
 
-/// Acknowledgement condition marker for "the undo stash could not be created
-/// (project is not a git repository, or git is unavailable)". Part of the
-/// [`ACK_REMEMBERED`] key `(session_id, project_root, condition)`.
-const UNDO_NOT_A_REPO_CONDITION: &str = "undo-commit-failed";
+/// No Git history is available to recover committed content.
+const UNDO_NOT_A_REPO_CONDITION: &str = "git-history-unavailable";
 
 /// Key identifying one acknowledgement condition:
 /// `(session_id, project_root, condition)`. The session id is stored in its
@@ -249,7 +247,7 @@ type AckKey = (String, std::path::PathBuf, &'static str);
 /// correctly re-asks once per invocation. Deliberately not persisted to any
 /// store — a fresh process re-asks once, which is the safe direction. Only
 /// continuing acknowledgements are recorded: an abort ends the run and must
-/// never be replayed as consent (see `setup_undo_stash`).
+/// never be replayed as consent (see `acknowledge_git_history`).
 static ACK_REMEMBERED: std::sync::LazyLock<std::sync::Mutex<HashSet<AckKey>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
 
@@ -950,8 +948,9 @@ impl AgentLoop {
             EventKind::TaskStarted { task_id: task.id, description: task.description.clone() },
         );
 
-        // Phase 1: Setup undo stash
-        self.setup_undo_stash(task.session_id, task.id, correlation_id, cancel.clone()).await?;
+        // A turn must see the user's current files and index, including
+        // changes made earlier in the same run or by another specialist.
+        self.acknowledge_git_history(task.session_id, correlation_id, cancel.clone()).await?;
 
         let session = SessionContext::new(task.session_id, self.project_root.clone());
 
@@ -1343,34 +1342,28 @@ impl AgentLoop {
     // Phase helpers (extracted from `run_once` for clarity)
     // ------------------------------------------------------------------
 
-    /// Phase 1: Create undo stash for this session/task.
-    /// If the undo commit fails (not a git repo), prompt the user to continue.
-    async fn setup_undo_stash(
+    /// Warn when committed history is unavailable. A probe never shelves edits.
+    async fn acknowledge_git_history(
         &mut self,
         session_id: Ulid,
-        task_id: TaskId,
         correlation_id: Ulid,
         cancel: CancellationToken,
     ) -> Result<(), OrchestratorError> {
-        let undo_failed = {
-            let mut undo = self.undo_manager.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(e) = undo.commit(session_id, task_id) {
-                tracing::warn!("undo commit failed (not a git repo or git error): {e}");
-                true
-            } else {
-                false
-            }
-        };
-        if undo_failed {
-            let warning = "This project is not a git repository (or git is unavailable), so \
-                            changes made during this task cannot be automatically undone. \
-                            Continue anyway?";
-            // Ask once per `(session_id, project_root, condition)` across the
-            // whole process: a non-git project cannot become a git repo
-            // mid-run, and the runtime rebuilds the loop for every user
-            // message, so this must outlive any single loop instance. Only a
-            // continuing run is ever remembered, so a skipped prompt is
-            // truthfully acknowledged.
+        let probe = self
+            .undo_manager
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .history_available(cancel.clone());
+        let has_history = probe.await;
+        if cancel.is_cancelled() {
+            self.state = AgentState::Cancelled;
+            return Err(OrchestratorError::Cancelled);
+        }
+        if !has_history {
+            let warning = "No Git history was found for this project. Changes take effect on disk. Continue anyway?";
+            // Ask once per session and project across loop instances. The
+            // runtime rebuilds the loop for every message. Only a continuing
+            // acknowledgement is remembered.
             let ack =
                 if ack_is_remembered(session_id, &self.project_root, UNDO_NOT_A_REPO_CONDITION) {
                     true
@@ -4577,8 +4570,7 @@ mod tests {
         make_loop_with_dir(provider, approval, max_iterations, "/tmp")
     }
 
-    /// Like `make_loop` but with an explicit project directory (used for
-    /// undo-commit failure tests where /tmp is not a git repo).
+    /// Like `make_loop` but with an explicit project directory.
     fn make_loop_with_dir(
         provider: Arc<dyn LlmProvider>,
         approval: Arc<dyn ApprovalSink>,
@@ -4840,7 +4832,7 @@ mod tests {
     }
 
     /// An approval sink that returns `true` for request_ack but denies
-    /// all policy approvals (for testing the undo-commit ack path).
+    /// all policy approvals (for testing the Git history acknowledgement).
     struct AckApproval;
     #[async_trait]
     impl ApprovalSink for AckApproval {
@@ -5034,8 +5026,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn undo_commit_fail_ack_true_continues() {
-        // undo.commit fails on a non-git dir; request_ack returns true → loop proceeds.
+    async fn agent_start_preserves_staged_unstaged_and_untracked_edits_and_stashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let nested = root.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let git = |args: &[&str]| {
+            let result =
+                std::process::Command::new("git").current_dir(root).args(args).output().unwrap();
+            assert!(
+                result.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            result.stdout
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "fixture@example.invalid"]);
+        git(&["config", "user.name", "Fixture"]);
+        let tracked = root.join("tracked.txt");
+        let inner = nested.join("inner.txt");
+        std::fs::write(&tracked, "base").unwrap();
+        std::fs::write(&inner, "base").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "--no-gpg-sign", "-qm", "seed"]);
+        std::fs::write(&tracked, "user stash").unwrap();
+        git(&["stash", "push", "-qm", "user stash"]);
+        std::fs::write(&tracked, "staged edit").unwrap();
+        git(&["add", "tracked.txt"]);
+        std::fs::write(&tracked, "unstaged edit").unwrap();
+        std::fs::write(&inner, "nested edit").unwrap();
+        std::fs::write(nested.join("new.txt"), "untracked").unwrap();
+        let state = || {
+            (
+                git(&["diff", "--cached", "--binary"]),
+                git(&["diff", "--binary"]),
+                git(&["stash", "list", "--format=%H %gs"]),
+                std::fs::read(nested.join("new.txt")).unwrap(),
+            )
+        };
+        let before = state();
+        for project in [nested.as_path(), root] {
+            let provider = Arc::new(ScriptedProvider::new(vec![vec![]]));
+            let mut agent = make_loop_with_dir(
+                provider,
+                Arc::new(DenyAckApproval),
+                2,
+                project.to_str().unwrap(),
+            );
+            let task = AgentTask::new(Ulid::new(), "Explain the current changes");
+            agent.run(task, CancellationToken::new()).await.unwrap();
+            assert_eq!(
+                state(),
+                before,
+                "starting in {} changed the user's Git state",
+                project.display()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_git_history_ack_true_continues() {
         let provider = Arc::new(ScriptedProvider::new(vec![vec![]])); // empty → done
         let approval = Arc::new(AckApproval);
 
@@ -5048,8 +5099,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn undo_commit_fail_ack_false_cancels() {
-        // undo.commit fails on a non-git dir; request_ack returns false → Cancelled.
+    async fn missing_git_history_ack_false_cancels() {
         let provider = Arc::new(ScriptedProvider::new(vec![vec![]])); // empty → done
         let approval = Arc::new(DenyAckApproval);
 

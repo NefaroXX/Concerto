@@ -753,7 +753,7 @@ pub trait OwnershipOracle: Send + Sync + std::fmt::Debug {
 /// orchestrator around `UndoManager`; `Ok` carries a human-readable detail
 /// for the outcome, `Err` carries the reason (surfaced, never retried blindly).
 pub trait StashRestorer: Send + Sync + std::fmt::Debug {
-    /// Pop the stash backing `checkpoint` (which must be a `GitStash` record).
+    /// Apply the stash backing `checkpoint` (which must be a `GitStash` record).
     fn restore_stash(&self, checkpoint: &CheckpointRecord) -> Result<String, String>;
 }
 
@@ -1070,7 +1070,7 @@ pub enum RestoreOutcome {
         /// Why auto-restore is unavailable.
         limitations: Vec<String>,
     },
-    /// `RestoreMethod::GitStash`: the stash pop ran outside the byte path.
+    /// `RestoreMethod::GitStash` applied the snapshot outside the byte path.
     StashRestored {
         /// The restore method (always `GitStash` here).
         method: RestoreMethod,
@@ -1424,7 +1424,7 @@ pub fn file_checkpoint_coverage(record: &CheckpointRecord) -> Vec<EffectCoverage
             ),
         },
         (_, RestoreMethod::GitStash) => EffectSupport::Qualified {
-            method: "git stash pop".to_string(),
+            method: "git stash apply --index".to_string(),
             limitation: "git-stash restore inherits the untracked-file gap (stash without -u)"
                 .to_string(),
         },

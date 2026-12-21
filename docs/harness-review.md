@@ -1,0 +1,37 @@
+# Coding harness workflow review
+
+Started on 2026-12-21 at `d492944`. The
+[work log](harness-reliability-work-log.md) records changes and verification.
+Use each row as an acceptance test. A command in help or a passing unit test
+alone cannot establish that a workflow works end to end.
+
+## Reference workflows
+
+The [Codex CLI guide](https://developers.openai.com/codex/cli/features/)
+covers returning to work, adding context, reviewing changes and running tasks
+in scripts. [Claude Code workflows](https://code.claude.com/docs/en/common-workflows)
+include planning and reviewing work before making changes. The
+[project instructions guide](https://developers.openai.com/codex/guides/agents-md/)
+describes scoped instructions. These are useful comparison points for real
+tasks. They supply no evidence about relative quality or speed.
+
+## Acceptance checks
+
+| Workflow | What a user must be able to verify | Evidence so far |
+| --- | --- | --- |
+| Start and continue | Start independently, select a prior conversation by ID, recover typed history exactly once, reject the wrong project and leave unrelated sessions alone. | H40, H43, H44 and H45 |
+| Choose a model | Select a configured provider and model for one run, see what actually ran, reject an invalid selection before sending any prompt. | H47. An unknown configured default reached the first provider in the loopback test. |
+| Use automation | Pipe input, bound runtime, stop a run, consume progress and get an unambiguous terminal result including spend and affected files. | H01, H05, H12, R4–R6. Exercise interruption and invalid outputs. |
+| Supply context | Attach chosen source ranges, apply trusted local instructions in scope, understand omissions and stay within a bounded context. | H08, H09, H40. Check nested workspaces and sensitive paths. |
+| Inspect and plan | Explore a codebase and review a change with an enforceable read-only boundary. Make any later writes separately reviewable. | H48. Forced single-agent mode retried an explanation 25 times. |
+| Edit and verify | Search, read and precisely modify existing files, handle ambiguity, preserve unrelated edits and run meaningful verification. | H02–H07, H15–H17, H46 and H49. Real Git worktree and Makefile checks cover preservation and verification. Exercise precise edits across tools. |
+| Recover and inspect | Find past work, inspect and independently continue a checkpoint, see durable failure information and avoid replaying an unknown effect. | ADR-87, R5. Check discovery and recovery after crashes. |
+| Work across interfaces | Get consistent behavior from desktop, terminal and automation for selection, instructions, permissions, cancellation and evidence. | ADR-84. Check each entry point for bypasses. |
+| Extend and delegate | Use tools, plugins, skills, MCP and specialist agents under the same project, budget and cancellation boundaries. | H42–H43. Check failures during startup, handoff and cleanup. |
+| Measure success | Reproduce outcomes on isolated fixtures, account for failures and skipped tests, distinguish offline checks from live model quality. | H10–H11, H16. Check representative user tasks and the evaluation runner. |
+
+Prioritize incorrect side effects and context loss, then missing controls,
+then time and cost. Use isolated projects, real SQLite stores and loopback
+providers for reproducible tests. Preserve the policy engine and opt-in trust
+settings. Record live provider coverage separately, including model, spend
+and failures. Keep unresolved cases explicit when recording each result.

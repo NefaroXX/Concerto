@@ -146,7 +146,7 @@ pub enum HarnessRestoreOutcome {
         /// Why auto-restore is unavailable.
         limitations: Vec<String>,
     },
-    /// The stash pop ran outside the byte path.
+    /// Git applied the snapshot outside the byte path.
     StashRestored {
         /// The restore method (always `git_stash` here).
         method: RestoreMethod,

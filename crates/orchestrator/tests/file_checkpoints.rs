@@ -916,10 +916,9 @@ async fn git_stash_checkpoint_delegates_to_undo_manager() {
     assert_eq!(record.restore_method, RestoreMethod::GitStash);
     assert!(record.limitations.iter().any(|l| l.contains("untracked-file")));
 
-    // Post-checkpoint mutation, then restore pops the stash. A stash pop
-    // requires a reconcilable tree (git refuses to overwrite local changes),
-    // so discard the post-checkpoint edit first — the pop's loud conflict on
-    // a dirty tree is the honest behavior, pinned by the refusal test below.
+    assert_eq!(h.disk("tracked.txt"), "dirty", "a checkpoint must preserve working files");
+    // Discard the test's later edit before applying the snapshot. The
+    // separate conflict test covers refusal to overwrite local changes.
     std::fs::write(h.root.join("tracked.txt"), "post").expect("post");
     std::process::Command::new("git")
         .args(["checkout", "--", "tracked.txt"])
@@ -942,7 +941,7 @@ async fn git_stash_checkpoint_delegates_to_undo_manager() {
         concerto_core::checkpoint::RestoreOutcome::StashRestored { .. } => {}
         other => panic!("expected StashRestored, got {other:?}"),
     }
-    assert_eq!(h.disk("tracked.txt"), "dirty", "stash pop restores stashed state");
+    assert_eq!(h.disk("tracked.txt"), "dirty", "restore applies the stashed state");
 }
 
 /// A stash restore onto a conflicting tree fails loudly (never a silent
@@ -997,7 +996,7 @@ async fn git_stash_restore_onto_conflicting_tree_fails_loudly() {
     .await
     .expect("stash checkpoint");
 
-    // Leave a conflicting local change in place: the pop must refuse.
+    // Leave a conflicting local change in place. The restore must refuse.
     std::fs::write(h.root.join("tracked.txt"), "post").expect("post");
     match restore_file_checkpoint(
         &h.executor,
@@ -1017,7 +1016,7 @@ async fn git_stash_restore_onto_conflicting_tree_fails_loudly() {
                 "git's refusal surfaces verbatim, got: {message}"
             );
         }
-        other => panic!("conflicting pop must fail loudly, got {other:?}"),
+        other => panic!("conflicting restore must fail loudly, got {other:?}"),
     }
     assert_eq!(h.disk("tracked.txt"), "post", "refused pop touches nothing");
 }

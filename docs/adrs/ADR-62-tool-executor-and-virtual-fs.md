@@ -267,11 +267,9 @@ entered the overlay; a bare Save bypasses the overlay entirely.
 anywhere in the tree. No reader should infer a tool-level rollback is
 available: it is a declared but unwired seam.
 
-`UndoManager`-based session undo exists and uses git infrastructure
-(`crates/tools/src/undo.rs:56-57`), but the stash command is
-`git stash push -m <msg>` **without** `-u`/`--include-untracked`
-(`undo.rs:57`), so untracked files are not captured by a stash-based restore.
-`session undo` support must not be read as a complete-workspace restore.
+The [ADR-82 amendment](ADR-82-harness-contract-surface.md#amendment-2026-12-21--git-state-at-run-start-h46)
+records the current Git behavior. The loop leaves pending edits in place.
+Explicit Git snapshots capture tracked changes only.
 
 ### Forward intent — open gap, no design committed
 

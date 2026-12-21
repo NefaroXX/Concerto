@@ -1,29 +1,53 @@
 //! Persistent-context wrapper around the shared runtime runner.
 //!
-//! All frontends continue to call this module. Before dispatch, it replaces the
-//! persisted history with preserved conversation text, checkpoint evidence,
-//! runtime outcomes and a recent tail of replayable tool exchanges. The underlying runner still owns provider, tool, memory, and session
-//! execution; after success we checkpoint any newly eligible history.
+//! Resolve the project and its session once, before any history is read or
+//! tools are started. The runner owns post-run checkpoint maintenance on
+//! each settlement path, before it closes the session recorders.
 
-use concerto_core::CancellationToken;
 use std::sync::Arc;
 
-use camino::Utf8PathBuf;
-use concerto_core::ids::Ulid;
+use camino::Utf8Path;
 use concerto_core::types::AgentOutput;
 use concerto_core::OrchestratorError;
 
 use crate::context_engine::ContextEngine;
-use crate::session_manager::{ProjectSessionManager, SessionManagerConfig};
+use crate::session_manager::{
+    ProjectSessionManager, SessionManagerConfig, SessionSelection, SessionStart,
+};
 
 pub use crate::runtime_runner_impl::{
     init_memory_system, memory_enabled, ActiveMemoryServices, AgentRunRequest, SharedServices,
 };
 
 pub async fn run_shared_agent(
+    request: AgentRunRequest,
+    services: SharedServices,
+) -> Result<AgentOutput, OrchestratorError> {
+    let selection =
+        request.session_id.map_or(SessionSelection::ProjectDefault, SessionSelection::Resume);
+    run_shared_agent_with_session(request, services, selection).await
+}
+
+/// Run with an explicit session policy. An input already carrying history
+/// cannot be redirected to a different session by the caller.
+pub async fn run_shared_agent_with_session(
     mut request: AgentRunRequest,
     mut services: SharedServices,
+    selection: SessionSelection,
 ) -> Result<AgentOutput, OrchestratorError> {
+    if request.cancel_token.is_cancelled() {
+        return Err(OrchestratorError::Cancelled);
+    }
+    if request.session_id.is_some_and(|id| selection != SessionSelection::Resume(id))
+        || (request.session_id.is_none()
+            && !request.conversation_history.is_empty()
+            && selection != SessionSelection::ProjectDefault)
+    {
+        return Err(OrchestratorError::AgentLoopError("conflicting session selection".into()));
+    }
+    let project = Utf8Path::from_path(&request.project_dir).ok_or_else(|| {
+        OrchestratorError::AgentLoopError("project path is not valid UTF-8".into())
+    })?;
     let manager = match services.session_manager.clone() {
         Some(manager) => manager,
         None => {
@@ -40,69 +64,31 @@ pub async fn run_shared_agent(
             })?)
         }
     };
-    services.session_manager = Some(manager.clone());
-    let store = manager.store();
+    let start = manager.prepare(project, selection, request.cancel_token.clone()).await.map_err(
+        |error| OrchestratorError::AgentLoopError(format!("session selection failed: {error}")),
+    )?;
 
-    let cancel = request.cancel_token.clone();
-    let context_config = services.config.context.clone();
-    let bus = services.bus.clone();
-    let known_session = match request.session_id {
-        Some(session_id) => Some(session_id),
-        None => active_session_id(&request.project_dir, store.as_ref(), cancel.clone()).await,
-    };
-    if let Some(session_id) = known_session {
-        let engine = ContextEngine::from_config(context_config.as_ref());
-        match engine
+    if let SessionStart::Existing(session) = &start {
+        request.session_id = Some(session.id);
+        request.conversation_history = ContextEngine::from_config(services.config.context.as_ref())
             .assemble(
-                store.clone(),
-                session_id,
+                manager.store(),
+                session.id,
                 &request.conversation_history,
-                cancel.clone(),
-                Some(&bus),
+                request.cancel_token.clone(),
+                Some(&services.bus),
             )
             .await
-        {
-            Ok(history) => request.conversation_history = history,
-            Err(error) => tracing::warn!(
-                %error,
-                %session_id,
-                "failed to materialize durable context checkpoints; using supplied history"
-            ),
-        }
+            .map_err(|error| {
+                OrchestratorError::AgentLoopError(format!(
+                    "could not restore history for session {}: {error}",
+                    session.id
+                ))
+            })?;
     }
-
-    let output = crate::runtime_runner_impl::run_shared_agent(request, services).await?;
-    let engine = ContextEngine::from_config(context_config.as_ref());
-    if let Err(error) = engine.maintain(store, output.session_id, cancel, Some(&bus)).await {
-        tracing::warn!(
-            %error,
-            session_id = %output.session_id,
-            "failed to persist post-run context checkpoint"
-        );
+    if request.cancel_token.is_cancelled() {
+        return Err(OrchestratorError::Cancelled);
     }
-    Ok(output)
-}
-
-async fn active_session_id(
-    project_dir: &std::path::Path,
-    store: &dyn concerto_sessions::SessionStore,
-    cancel: CancellationToken,
-) -> Option<Ulid> {
-    let project = match Utf8PathBuf::from_path_buf(project_dir.to_path_buf()) {
-        Ok(project) => project,
-        Err(path) => {
-            tracing::warn!(
-                path = %path.display(),
-                "cannot resolve active session for non-UTF-8 project path"
-            );
-            return None;
-        }
-    };
-    match store.get_active_session_for_project(&project, cancel).await {
-        Ok(session_id) => session_id,
-        Err(error) => {
-            tracing::warn!(%error, project = %project, "failed to resolve active project session");
-            None
-        }
-    }
+    services.session_manager = Some(manager);
+    crate::runtime_runner_impl::run_shared_agent(request, services, start).await
 }

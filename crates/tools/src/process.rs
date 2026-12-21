@@ -55,6 +55,22 @@ pub struct ProcessOutput {
     pub complete: bool,
 }
 
+impl ProcessOutput {
+    /// Keep verification evidence identical across native and profile-based
+    /// shell tools. Exit status alone cannot establish capture completeness.
+    pub(crate) fn into_tool_output(self, summary: String) -> concerto_core::types::ToolOutput {
+        concerto_core::types::ToolOutput {
+            summary,
+            data: serde_json::json!({
+                "exit_code": self.exit_code,
+                "stdout": self.stdout,
+                "stderr": self.stderr,
+                "complete": self.complete,
+            }),
+        }
+    }
+}
+
 /// Spawn and collect output from a child process with cancel and timeout.
 pub struct ProcessHandle;
 

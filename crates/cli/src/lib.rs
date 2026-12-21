@@ -158,13 +158,35 @@ fn run_cli_inner(
     if explicit_project.is_none() && remaining.first().map(String::as_str) == Some("projects") {
         return run_projects_subcommand(&remaining[1..]);
     }
-    let resume_session = remaining.first().map(String::as_str) == Some("sessions")
-        && remaining.get(1).map(String::as_str) == Some("resume");
+    let command = remaining.first().map(String::as_str);
+    if command == Some("run") {
+        // Startup flags can precede `run`. Its own operands, including the
+        // literal prompt after `--`, must pass through unchanged.
+        let mut run_args = Vec::new();
+        if multi_agent {
+            run_args.push("-m".to_string());
+        }
+        if fast {
+            run_args.push("-f".to_string());
+        }
+        run_args.extend_from_slice(&remaining[1..]);
+        return dispatch::run::run_run_subcommand(&run_args, explicit_project.as_deref());
+    }
+    if command == Some("sessions")
+        && matches!(remaining.get(1).map(String::as_str), Some("--help" | "-h" | "help"))
+    {
+        dispatch::sessions::help();
+        return Ok(());
+    }
+    let resume_session =
+        command == Some("sessions") && remaining.get(1).map(String::as_str) == Some("resume");
     let project_root = if resume_session {
         if remaining.len() != 3 {
             anyhow::bail!("usage: concerto sessions resume <id>");
         }
-        select_session_for_resume(parse_session_id(&remaining[2])?)?
+        select_session_for_resume(parse_session_id(&remaining[2])?, explicit_project.as_deref())?
+    } else if command == Some("sessions") {
+        command_project_dir(explicit_project.as_deref())?
     } else {
         resolve_project_dir(explicit_project.as_deref())?
     };
@@ -203,23 +225,6 @@ fn run_cli_inner(
             "blueprint" => return settings::run_blueprint(&remaining[1..], &project_root),
             "credentials" => return settings::run_credentials(&remaining[1..]),
             "preferences" => return settings::run_preferences(&remaining[1..]),
-            // Reached only when a startup flag preceded `run` (e.g.
-            // `--project X run`): the headless fast path above already handled
-            // the common `run` / `--cli run` forms with their full flag set.
-            "run" => {
-                // Startup flags parsed before `run` (e.g. `concerto -m run ...`)
-                // were stripped by `invocation_args`; re-prepend them so `run`
-                // observes its own flags rather than silently dropping them.
-                let mut run_args: Vec<String> = Vec::new();
-                if multi_agent {
-                    run_args.push("-m".to_string());
-                }
-                if fast {
-                    run_args.push("-f".to_string());
-                }
-                run_args.extend_from_slice(&remaining[1..]);
-                return dispatch::run::run_run_subcommand(&run_args, Some(&project_root));
-            }
             other => {
                 eprintln!("error: unknown subcommand '{other}'");
                 eprintln!(
@@ -733,24 +738,28 @@ async fn run_prune(
     Ok(())
 }
 
-fn select_session_for_resume(id: concerto_core::ids::Ulid) -> anyhow::Result<PathBuf> {
+fn select_session_for_resume(
+    id: concerto_core::ids::Ulid,
+    explicit_project: Option<&Path>,
+) -> anyhow::Result<PathBuf> {
+    let mut registry = concerto_config::ProjectRegistry::load()?;
     let rt = tokio::runtime::Runtime::new()?;
-    let session_project = rt.block_on(async {
+    let project = rt.block_on(async {
         use concerto_sessions::SessionStore;
         let store = concerto_sessions::SqliteSessionStore::connect().await?;
         let session = store
             .load_session(id, CancellationToken::new())
             .await?
             .ok_or_else(|| concerto_sessions::SessionError::NotFound(id.to_string()))?;
-        store
-            .set_active_session_for_project(&session.project_dir, id, CancellationToken::new())
-            .await?;
-        Ok::<camino::Utf8PathBuf, concerto_sessions::SessionError>(session.project_dir)
+        let project =
+            registry.select(explicit_project.unwrap_or(session.project_dir.as_std_path()))?;
+        let utf8 = camino::Utf8Path::from_path(&project)
+            .ok_or_else(|| anyhow::anyhow!("project path is not valid UTF-8"))?;
+        store.set_active_session_for_project(utf8, id, CancellationToken::new()).await?;
+        Ok::<_, anyhow::Error>(project)
     })?;
-    let mut registry = concerto_config::ProjectRegistry::load().unwrap_or_default();
-    registry.select(session_project.as_std_path())?;
     registry.save()?;
-    Ok(session_project.as_std_path().to_path_buf())
+    Ok(project)
 }
 
 fn run_sessions_subcommand(args: &[String], project_root: &Path) -> anyhow::Result<()> {
@@ -810,83 +819,8 @@ fn run_sessions_subcommand(args: &[String], project_root: &Path) -> anyhow::Resu
             return Ok(());
         }
         "runtime" => return dispatch::runtime::run(&args[1..]),
-        "list" => {
-            let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(async {
-                match concerto_sessions::SqliteSessionStore::connect().await {
-                    Ok(store) => {
-                        use concerto_sessions::SessionStore;
-                        println!("=== Recent Sessions ===");
-                        let project =
-                            camino::Utf8PathBuf::from_path_buf(project_root.to_path_buf())
-                                .unwrap_or_else(|path| {
-                                    camino::Utf8PathBuf::from(path.to_string_lossy().as_ref())
-                                });
-                        match store
-                            .list_sessions_for_project(&project, 20, CancellationToken::new())
-                            .await
-                        {
-                            Ok(sessions) => {
-                                if sessions.is_empty() {
-                                    println!("No sessions found.");
-                                } else {
-                                    for s in &sessions {
-                                        println!(
-                                            "  {} — {} msgs, ${:.4}, created {:?}",
-                                            s.id, s.message_count, s.total_cost_usd, s.created_at
-                                        );
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                println!("Error listing sessions: {e}");
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        println!("Could not open session store: {e}");
-                        println!("No sessions have been created yet.");
-                    }
-                }
-            });
-        }
-        "show" => {
-            if args.len() < 2 {
-                anyhow::bail!("usage: concerto sessions show <session-id>");
-            }
-            let id_str = &args[1];
-            let ulid = id_str
-                .parse::<ulid::Ulid>()
-                .map_err(|e| anyhow::anyhow!("invalid session id '{}': {}", id_str, e))?;
-            let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(async {
-                match concerto_sessions::SqliteSessionStore::connect().await {
-                    Ok(store) => {
-                        use concerto_sessions::SessionStore;
-                        match store.load_messages(ulid, CancellationToken::new()).await {
-                            Ok(messages) => {
-                                println!(
-                                    "=== Session {} === ({} messages)",
-                                    id_str,
-                                    messages.len()
-                                );
-                                println!();
-                                for msg in &messages {
-                                    println!("[{:?}] {}", msg.role, msg.content);
-                                    println!();
-                                }
-                            }
-                            Err(e) => {
-                                eprintln!("error loading session {id_str}: {e}");
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("Could not open session store: {e}");
-                    }
-                }
-            });
-        }
+        "list" => return dispatch::sessions::list(&args[1..], project_root),
+        "show" => return dispatch::sessions::show(&args[1..]),
         "events" => {
             if args.len() < 2 {
                 anyhow::bail!("usage: concerto sessions events <session-id>");
@@ -907,7 +841,7 @@ fn run_sessions_subcommand(args: &[String], project_root: &Path) -> anyhow::Resu
                 anyhow::bail!("usage: concerto sessions resume <session-id>");
             }
             let id = parse_session_id(&args[1])?;
-            let session_project = select_session_for_resume(id)?;
+            let session_project = select_session_for_resume(id, Some(project_root))?;
             println!("Selected session {id} for {}", session_project.display());
         }
         "prune" => {
@@ -1593,9 +1527,8 @@ fn invocation_args(args: &[String]) -> anyhow::Result<(Vec<String>, Option<PathB
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
-            // Native program operands may contain -p/--project and startup
-            // flags. Only parse Concerto flags before the shell subcommand.
-            "shell" | "workspace" if remaining.is_empty() => {
+            // These commands own all operands after the subcommand.
+            "shell" | "workspace" | "run" if remaining.is_empty() => {
                 remaining.extend_from_slice(&args[index..]);
                 break;
             }
@@ -1618,23 +1551,35 @@ fn invocation_args(args: &[String]) -> anyhow::Result<(Vec<String>, Option<PathB
 }
 
 fn resolve_project_dir(explicit: Option<&Path>) -> anyhow::Result<PathBuf> {
-    let mut registry = concerto_config::ProjectRegistry::load().unwrap_or_default();
-    if let Some(path) = explicit {
-        let selected = registry.select(path)?;
-        registry.save()?;
-        return Ok(selected);
-    }
+    choose_project_dir(explicit, true)
+}
 
-    let current = std::env::current_dir()?;
-    let current_is_project = current.join(".git").exists()
-        || current.join(".concerto.toml").exists()
-        || current.join("Cargo.toml").exists();
-    if current_is_project || registry.active().is_none() {
-        let selected = registry.select(&current)?;
+/// A one-shot command may target another project without changing the
+/// default for the user's next interactive session.
+fn command_project_dir(explicit: Option<&Path>) -> anyhow::Result<PathBuf> {
+    choose_project_dir(explicit, false)
+}
+
+fn choose_project_dir(explicit: Option<&Path>, remember: bool) -> anyhow::Result<PathBuf> {
+    let mut registry = concerto_config::ProjectRegistry::load().unwrap_or_default();
+    let current;
+    let project = if let Some(path) = explicit {
+        path
+    } else {
+        current = std::env::current_dir()?;
+        let current_is_project = [".git", ".concerto.toml", "Cargo.toml"]
+            .iter()
+            .any(|marker| current.join(marker).exists());
+        if let Some(active) = registry.active().filter(|_| !current_is_project) {
+            return Ok(active.to_path_buf());
+        }
+        current.as_path()
+    };
+    let selected = registry.select(project)?;
+    if remember {
         registry.save()?;
-        return Ok(selected);
     }
-    Ok(registry.active().map(Path::to_path_buf).unwrap_or(current))
+    Ok(selected)
 }
 
 /// Parse CLI-specific args from an iterator, returning (multi_agent, fast, reconfigure, remaining).

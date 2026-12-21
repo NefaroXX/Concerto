@@ -1,13 +1,10 @@
 # Concerto
 
-A pre-release, local-first AI coding agent harness written in Rust.
-Concerto runs single-agent loops and gated multi-agent orchestration entirely
-on your machine against your choice of LLM providers: every model-generated
-file write, shell command, and git operation passes through a policy engine
-into a reversible filesystem overlay, and every decision is recorded on an
-append-only audit trail. Native Iced desktop and independent ratatui terminal
-frontends share one runtime, one configuration model, and one persistent
-project memory.
+Concerto is a local-first coding agent written in Rust. Run it from the
+terminal, the desktop app or a script. Choose a model, give it a project,
+and inspect its tool calls, changes and verification results. A shared policy
+engine governs model-initiated file, shell and Git operations. Sessions and
+project memory live on your machine.
 
 Version 0.1.0, source builds only, nothing published yet — this README
 describes what is actually implemented. For what is still open, see
@@ -39,51 +36,33 @@ Agents"* augmented-LLM pattern; ADR-55
 ([docs/adrs/ADR-55-intent-routing-and-authorization.md](docs/adrs/ADR-55-intent-routing-and-authorization.md))
 credits both.
 
-What diverged is everything around the loop: a first-match policy engine whose
-unmatched verdict is *deny*, not ask; a `VirtualFs` overlay that preserves
-originals for review or rejection; a supervised multi-agent coordinator with a
-delegation doctrine instead of a flat agent list; WASM plugins; an append-only
-audit trail; and SQLite-backed project memory.
-
-Concerto is not a fork of OpenCode and depends on no OpenCode code — the
-workspace has no `opencode` dependency and all of it is original. It would,
-though, not have this shape without OpenCode.
-
-*(A separate product with a similar name: **OpenCode Zen** is a hosted model
-gateway, and Concerto talks to it as one provider among many via
-`crates/providers/src/opencode.rs`. It is not the OpenCode agent discussed
-here.)*
+Concerto has its own Rust implementation. It can use OpenCode Zen as a
+model provider. That connector is independent of the OpenCode agent.
 
 ## Why Concerto?
 
-Hosted coding agents ask you to sync your source code to someone else's
-infrastructure and rely on prompt-level guardrails. Concerto keeps execution,
-state, and authorization on your machine:
-
-| Dimension | Typical cloud coding agent | Concerto |
-|---|---|---|
-| Code locality | Source synced to vendor runners | Local-first: code never leaves the machine |
-| Tool authorization | Prompt-level guardrails | First-match policy engine; unmatched actions are denied |
-| Reversibility | Post-hoc git repair | `VirtualFs` overlay preserves originals for review or rejection |
-| Extensibility | Vendor plugin stores | WASM plugins (tools, providers, memory adapters) + MCP servers |
-| State | Vendor-hosted history | SQLite sessions with replay primitives and spend tracking |
-| Auditability | Opaque by default | Typed event bus feeding an append-only audit log |
+| What you control | How it works |
+| --- | --- |
+| Where work runs | Tools run locally. A remote provider receives prompts and any source or tool results included in them. Choose a local model for local inference. |
+| Permissions | A policy engine checks tool requests. Actions requiring approval wait for a decision. |
+| Changes | Agent file writes take effect on disk. Diffs show changes and explicit checkpoints can restore covered files. Keep independent backups. |
+| Continuity | SQLite stores conversations, events and spend by session. Scripts can start fresh or resume by ID. |
+| Extensions | Add local skills, WASM plugins and MCP servers. |
 
 ## Features
 
 **Two native frontends.** The `concerto-desktop` Iced 0.14 GUI provides chat,
 a diff viewer, an in-app code editor, an integrated terminal panel, a memory
 explorer and graph, an agent graph, settings, an orchestration studio, a tool
-activity log, and a spend log. The `concerto-cli` ratatui 0.29 TUI provides an
+activity log, and a spend log. The `concerto-cli` ratatui 0.30 TUI provides an
 independent chat, approvals, diff review, provider setup, and single/multi-agent
 execution.
 
 **Single- and multi-agent execution.** A streaming plan/act/observe loop with
 bounded continuation, cancellation, cycle detection, and recoverable-error
-handling. Every non-empty run enters the same unified loop; the Coordinator
-(ADR-71) is the sole master of a run — it decides all dispatch, ordering, agent
-selection, and termination, and the run shape is recorded for every run. The
-five specialists (Architect, Researcher, Coder, Reviewer, Validator) are
+handling. In multi-agent mode, the coordinator decides when to reply directly
+or delegate work. It selects agents, orders tasks and decides when to stop.
+The five specialists (Architect, Researcher, Coder, Reviewer, Validator) are
 config-driven seeds with dependency-aware task scheduling and per-role
 provider/model assignments. Tools are granted per confirmed policy decision,
 never by a chat/plan/build keyword: boundaries are enforced by deny-class
@@ -126,17 +105,17 @@ Amazon Bedrock, Azure OpenAI, Google Vertex, and IBM watsonx are full agent
 SDKs rather than API endpoints, and none has a wrapper (DEFERRED row 6;
 [missing-providers.md](docs/missing-providers.md)).
 
-**Policy governance.** Every file write, shell command, and git operation
-passes through `SimplePolicyEngine` and the `VirtualFs` overlay — there is no
-bypass. Rules are evaluated first-match; anything unmatched is **denied** by
-the `default_deny` rule. (When MCP is enabled, the runtime appends an explicit
-`RequireApproval` rule for `mcp:*` after your own rules, so unmatched MCP tools
-ask rather than deny — an added rule, not the default.)
-Filesystem changes are materialized immediately while the overlay
-preserves original content for diff review and rejection. An approval request
-**parks until it is answered** — the previous 30 s auto-expiry is inert, and
-cancellation is the only escape. Every decision is recorded in an append-only
-audit log.
+**Policy governance.** `SimplePolicyEngine` applies the first matching rule.
+The default rule denies unmatched operations. When MCP is enabled, a
+`RequireApproval` rule for `mcp:*` follows the configured rules. The runtime
+records decisions in its audit log.
+
+**Working files.** Agent filesystem writes go directly to disk. The
+`VirtualFs` overlay provides diffs and supports staged editor review.
+Starting a turn leaves existing worktree edits, staged changes and Git
+stashes in place. [Checkpoints](docs/adrs/ADR-82-harness-contract-surface.md)
+have explicit coverage limits. Cancellation does not automatically undo
+completed work.
 
 **Sandboxing.** An opt-in containerized profile runs shell invocations through
 `docker` or `podman` on Linux/macOS, with a fail-closed admission gate and a
@@ -334,6 +313,7 @@ status code an external orchestrator can branch on
 
 ```bash
 concerto run [PROMPT] [-p|--project DIR] [-m|--multi-agent] [-f|--fast] \
+    [--new | --resume ID|active] \
     [--json] [--approvals deny|auto] [--timeout SECS] [--run-id LABEL] \
     [--events-json PATH] [--report-path FILE]
 ```
@@ -341,6 +321,22 @@ concerto run [PROMPT] [-p|--project DIR] [-m|--multi-agent] [-f|--fast] \
 `PROMPT` is one shell-quoted argument (extra words are joined); `-`, or no
 prompt at all, reads piped stdin — a terminal with no prompt fails fast with
 exit 1. `run`'s options must follow `run` (`concerto run --json`).
+
+**Choosing a conversation.** By default, a run continues the project's
+active session or creates one when there is none. Use `--new` for an
+independent task. Capture its `session_id` from the result and pass it to
+`--resume` for later turns. Both options preserve the active selection.
+Conversations in the same project still share its files and project memory.
+
+```sh
+concerto run --new --multi-agent --json "Explain the failing tests" > analysis.json
+concerto run --multi-agent --resume "$(jq -er .session_id analysis.json)" "Explain the smallest fix"
+concerto sessions list --json
+```
+
+Use `--resume active` to require a current session. A missing session, wrong
+project or unreadable history stops the run before a provider request.
+See [session commands](docs/cli-settings.md#session-selection) for details.
 
 - **`--json` contract.** Exactly one compact object on stdout, with the keys
   `mode` (`single`|`multi`), `status`, `session_id`, `run_id`,

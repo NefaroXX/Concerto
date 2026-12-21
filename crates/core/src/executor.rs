@@ -616,7 +616,7 @@ impl ToolExecutor {
     /// `None`.
     ///
     /// Wired in production through the single-agent loop
-    /// (`AgentLoop::setup_undo_stash` → `ToolExecutionBackend::record_ack_decision`),
+    /// (`AgentLoop::acknowledge_git_history` → `ToolExecutionBackend::record_ack_decision`),
     /// so every ack decision point — a continuing ack, an aborted ack, and a
     /// queue-full refusal (which surfaces to the sink as `false`) — records a
     /// row. The in-process backend delegates here; the supervised agent-process

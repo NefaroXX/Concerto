@@ -103,9 +103,8 @@ impl concerto_core::checkpoint::OwnershipOracle for GateOwnershipOracle {
     }
 }
 
-/// `RestoreMethod::GitStash` behind the existing [`UndoManager`]: restore pops
-/// the stash committed at checkpoint creation. Inherits the manager's
-/// untracked-file gap (stash without `-u`) — declared, not fixed here.
+/// Apply the tracked snapshot recorded by [`UndoManager`]. Git retains the
+/// stash after restoration. Untracked files are outside this method's scope.
 #[derive(Debug)]
 pub struct UndoStashRestorer {
     manager: Arc<Mutex<UndoManager>>,
@@ -127,7 +126,10 @@ impl concerto_core::checkpoint::StashRestorer for UndoStashRestorer {
         manager
             .rollback(self.task_id, self.session_id)
             .map(|()| {
-                format!("git stash popped for session {} task {}", self.session_id, self.task_id)
+                format!(
+                    "git stash applied and retained for session {} task {}",
+                    self.session_id, self.task_id
+                )
             })
             .map_err(|error| error.to_string())
     }
@@ -349,9 +351,8 @@ pub async fn create_file_checkpoint(
     Ok(record)
 }
 
-/// Anchor a stash-backed checkpoint: commit the working tree to the stash
-/// first, then record a `GitStash` checkpoint (bytes live in the stash, not
-/// the sidecar — no scoped-path snapshot is taken).
+/// Capture tracked worktree and index changes in a named stash without
+/// clearing either. The Git object holds the bytes for this checkpoint.
 #[allow(clippy::too_many_arguments)]
 pub async fn create_git_stash_checkpoint(
     store: &FileCheckpointStore,
@@ -388,6 +389,8 @@ pub async fn create_git_stash_checkpoint(
     }
     limitations
         .push("git-stash restore inherits the untracked-file gap (stash without -u)".to_string());
+    limitations
+        .push("restore applies tracked changes and keeps the named stash for recovery".into());
     let record = CheckpointRecord::new(
         checkpoint_id,
         session_id,
