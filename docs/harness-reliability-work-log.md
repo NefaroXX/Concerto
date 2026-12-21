@@ -4659,3 +4659,20 @@ configuration writer correctly rejecting a project-sourced profile.
   fixture makes one root wait for another root's dependent. A three-root
   test with a single dispatch checks the restored queue. Path tests cover
   owner, ancestor, absolute, relative and uncertain claims.
+
+### H72 independent checks
+
+- With the existing strict gate enabled, changed multi-agent work now
+  schedules a final review and test run from distinct non-writing peers.
+  This includes coordinator-decided work that actually changed files.
+  Eligibility follows the configured stage kinds and coverage. A review
+  requires a structured pass without major or critical findings. The
+  validator must supply current project test evidence from the native
+  verification ledger. Neither check can use a timeline reuse result.
+- Missing participants, rejected review, stale evidence or a workspace
+  change during checks hold completion. Feedback is attached to the
+  author's continuation. The guarantee concerns distinct agent identities,
+  which can share an underlying provider or model.
+- The orchestrator library passed 2,015 tests with one ignored. The new
+  Unix Makefile fixture exercised a passing check, rejected review and
+  stale check. The configured gate stays opt-in.

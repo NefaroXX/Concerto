@@ -375,3 +375,104 @@ async fn closing_prose_cannot_complete_a_run_with_unfinished_specialist_executio
     assert_eq!(dispatches[1].1.previous_results[0].task_id, held.id);
     assert!(dispatches[1].0.dependencies.is_empty());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn collaboration_strict_gate_requires_distinct_review_and_current_test_evidence(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::verify::{VerifierService, VerifyRequest, VerifySelector};
+    use concerto_core::types::AgentCompletionStatus;
+    for (verdict, stale, expected) in [
+        ("Pass", false, AgentCompletionStatus::Completed),
+        ("Fail", false, AgentCompletionStatus::Partial),
+        ("Pass", true, AgentCompletionStatus::Partial),
+    ] {
+        let workspace = tempfile::tempdir()?;
+        let root = workspace.path();
+        std::fs::write(root.join("Makefile"), "test:\n\t@test -s library.rs\n")?;
+        std::fs::write(root.join("library.rs"), "pub fn library() {}")?;
+        let service = Arc::new(VerifierService::new(
+            root.to_path_buf(),
+            concerto_eval::EvalEngine::new(root),
+        ));
+        let cancel = CancellationToken::new();
+        let request =
+            VerifyRequest { selector: VerifySelector::ProjectTests, ..VerifyRequest::project() };
+        let mut validator = ok_result("validator", "checked")?;
+        validator.verification = service
+            .verify(&request, &cancel)
+            .await
+            .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+        for record in &mut validator.verification {
+            record.evidence_ids.push("fixture-test-invocation".into());
+        }
+        assert_eq!(
+            service.check_ledger(&validator.verification, &cancel).await.fresh,
+            1,
+            "{:?}",
+            validator.verification
+        );
+        if stale {
+            std::fs::write(root.join("library.rs"), "pub fn library() -> bool { false }")?;
+        }
+        let reviewer = MockExpertAgent::always_succeed(
+            AgentId::new("reviewer"),
+            &serde_json::json!({"verdict":verdict}).to_string(),
+        );
+        let review_runs = reviewer.call_count_handle();
+        let validator = MockExpertAgent::sequence(AgentId::new("validator"), vec![Ok(validator)]);
+        let test_runs = validator.call_count_handle();
+        let registry = AgentRegistry::from_mocks(vec![
+            reviewer,
+            validator,
+            MockExpertAgent::always_fail(AgentId::new("coder"), "do not replay the author"),
+        ])
+        .with_verifier_service(service);
+        let mut coordinator = coordinator_for_ladder_with(
+            EventBus::new(256),
+            Arc::new(registry),
+            Default::default(),
+            Arc::new(MockProvider::default()),
+            None,
+        )
+        .with_strict_verification_gate(true);
+        let session = Ulid::new();
+        let (mut graph, id) = single_pending_graph(session, "coder");
+        graph.mark_done(&id);
+        let mut result = ok_result("coder", "produced")?;
+        result.task_id = id;
+        result.files_modified = vec!["library.rs".into()];
+        let task = AgentTask::new_coordinator_decides(session, "deliver library.rs");
+        let context = AgentContext::new(concerto_core::types::SessionContext::new(
+            session,
+            root.to_path_buf(),
+        ));
+        let (output, _) = coordinator
+            .execute_graph(
+                task,
+                context,
+                cancel,
+                graph,
+                HashMap::from([(id, result)]),
+                0.0,
+                1,
+                vec!["library.rs".into()],
+                vec![],
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+                vec![],
+                "deliver library.rs".into(),
+                "fixture".into(),
+                vec![],
+                None,
+                None,
+                None,
+            )
+            .await?;
+        assert_eq!(review_runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(test_runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(output.completion_status, expected, "{}", output.final_message);
+    }
+    Ok(())
+}

@@ -5,6 +5,7 @@
 //! drives review/validation loops (§3.8) until completion or cycle-limit.
 
 mod dispatch;
+mod independent;
 use crate::prompts::CompletedTurn;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -8959,6 +8960,7 @@ impl CoordinatorAgent {
         let implement_ids = self.registry.ids_for_stage(&AgentStage::new(implement_tag));
         let mut scheduler_aging: HashMap<TaskId, u32> = HashMap::new();
 
+        let mut checks = None;
         let mut workers = dispatch::Workers::default();
         let mut interrupted = false;
         loop {
@@ -9091,9 +9093,11 @@ impl CoordinatorAgent {
             // node keeps its resolver verdict.
             let (drift_ids, resolver_ids): (Vec<ReadyEntry>, Vec<ReadyEntry>) =
                 ready_ids.clone().into_iter().partition(|(task_id, _)| {
-                    self.plan_drift_redispatch
-                        .as_ref()
-                        .is_some_and(|redispatch| redispatch.nodes.contains(task_id))
+                    independent::is_check(&action_ledger, *task_id)
+                        || self
+                            .plan_drift_redispatch
+                            .as_ref()
+                            .is_some_and(|redispatch| redispatch.nodes.contains(task_id))
                 });
 
             // ADR-64 Phase 5: capsule projection — clone the timeline
@@ -9287,6 +9291,26 @@ impl CoordinatorAgent {
                     continue;
                 }
                 if graph.all_completed() {
+                    // Seal a changed workspace once, only after all writers have settled.
+                    // An interrupted or resumed invocation must prove the current state again.
+                    if self.strict_verification_gate
+                        && !all_files.is_empty()
+                        && checks.is_none()
+                        && !graph.is_empty()
+                    {
+                        checks = independent::Checks::schedule(
+                            self,
+                            &context,
+                            &mut graph,
+                            &completed_results,
+                            &mut action_ledger,
+                            &cancel,
+                        )
+                        .await;
+                        if checks.is_some() {
+                            continue;
+                        }
+                    }
                     break;
                 }
                 if let Some(error) = terminal_subtask_failure {
@@ -9783,24 +9807,33 @@ impl CoordinatorAgent {
         let verification = crate::agents::generic::verification::merged(
             &completed_results.values().collect::<Vec<_>>(),
         );
-        if self.strict_verification_gate
-            && matches!(
-                task.execution_mode,
-                TaskExecutionMode::ActionRequired { require_verification: true, .. }
-            )
-        {
+        let changed = self.strict_verification_gate && !all_files.is_empty();
+        if changed || independent::required(self.strict_verification_gate, &task) {
+            let refusal = if changed {
+                match checks {
+                    Some(checks) => checks.refusal(self, &context, &completed_results, &cancel).await,
+                    None => Some("Independent checks require a finished graph, a non-writing reviewer and a separate non-writing validator outside the author team.".to_owned()),
+                }
+            } else {
+                None
+            };
+            if cancel.is_cancelled() {
+                return Err(OrchestratorError::Cancelled);
+            }
             let ledger = match self.registry.verifier_service() {
                 Some(service) => service.check_ledger(&verification, &cancel).await,
                 None => crate::verify::GateLedger::default(),
             };
-            if ledger.fresh == 0 || crate::agents::generic::verification::has_failure(&verification)
+            if refusal.is_some()
+                || ledger.fresh == 0
+                || crate::agents::generic::verification::has_failure(&verification)
             {
                 completion_status = concerto_core::types::AgentCompletionStatus::Partial;
                 let note = format!(
                     "Canonical verification gate: required checks are missing, failed, incomplete or stale \
                      (records={}, fresh={}, stale={}). Continue the held task to repair or verify the \
-                     current workspace; preserve prior successful effects.",
-                    verification.len(), ledger.fresh, ledger.stale.len(),
+                     current workspace and preserve prior successful effects. {}",
+                    verification.len(), ledger.fresh, ledger.stale.len(), refusal.unwrap_or_default(),
                 );
                 // A settle-boundary refusal must remain actionable on Continue.
                 // Hold the latest checking/writing node in its dependency position.
@@ -9808,8 +9841,9 @@ impl CoordinatorAgent {
                     .iter()
                     .filter(|(id, result)| {
                         graph.get(id).is_some_and(|node| node.status == SubTaskStatus::Completed)
-                            && (!result.verification.is_empty()
-                                || !result.files_modified.is_empty())
+                            && !independent::is_check(&action_ledger, **id)
+                            && (!result.files_modified.is_empty()
+                                || (!changed && !result.verification.is_empty()))
                     })
                     .max_by_key(|(id, result)| {
                         (
@@ -10961,11 +10995,39 @@ impl CoordinatorAgent {
                     if stop_followups {
                         continue;
                     }
-                    // The revision subtask reuses the original
-                    // implement-stage role (custom or built-in).
-                    self.queue_revision_subtask(&mut *graph, task_id, sid, role.clone(), reason);
+                    // The strict completion guard sends objections to the writer
+                    // on Continue. A reviewer cannot repair its own verdict.
+                    if independent::is_check(action_ledger, task_id) {
+                        continue;
+                    }
+                    let author =
+                        if self.role_in_kind_stage(&role, StageKind::Review, AgentStage::is_review)
+                        {
+                            let Some(writer) = deps
+                                .iter()
+                                .filter_map(|id| graph.get(id))
+                                .find(|node| self.may_write(&node.role))
+                            else {
+                                recoverable_notes.push(format!(
+                                    "Review requires an author to address: {reason}"
+                                ));
+                                continue;
+                            };
+                            writer.role.clone()
+                        } else {
+                            role.clone()
+                        };
+                    self.queue_revision_subtask(&mut *graph, task_id, sid, author, reason);
                 }
                 AgentOutcome::Failed { error } => {
+                    // A failed independent check is evidence for the author.
+                    // Retrying a different reviewer until one agrees would lose it.
+                    if independent::is_check(action_ledger, task_id) {
+                        self.settle_release_task_ownership(&role, "independent check failed").await;
+                        completed_results.insert(task_id, result);
+                        graph.mark_done(&task_id);
+                        continue;
+                    }
                     // Issue #61: failure is a settle — release the role's
                     // leases; a retrying generation re-acquires on its
                     // first write.
