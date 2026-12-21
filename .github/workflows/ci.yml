@@ -138,6 +138,9 @@ jobs:
           ./target/debug/concerto config keys retry
           python3 scripts/cache-report-smoke.py ./target/debug/concerto
 
+      - name: Verify solo and team Rust repairs offline
+        run: python3 scripts/collaboration-benchmark.py ./target/debug/concerto-cli
+
       - name: Build single-frontend feature combinations
         run: |
           cargo build -p concerto --no-default-features --features desktop

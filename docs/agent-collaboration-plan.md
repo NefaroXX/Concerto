@@ -18,3 +18,34 @@ Run focused fault tests at each step. Before merge run workspace tests,
 warnings-denied lint, builds, benchmark smoke, supply-chain checks and the
 repository CI matrix. Record observed results in the
 [reliability work log](harness-reliability-work-log.md).
+
+## Delivered scope
+
+| Capability | Implementation and evidence |
+|---|---|
+| Scheduling and file ownership | H71 covers settlement, checkpointing, concurrency and reservations. H75 exposes automatic scheduling to the coordinator. |
+| Supervised work | H74 uses the parent graph and one scoped assignment per eligible execution worker. |
+| Independent checks | H72 requires distinct non-writing peers, fresh native test evidence and a stable workspace in strict mode. |
+| Shared context | H71 refreshes working memory and handoffs at settlement. H73 provides addressed inboxes with bounded history. |
+| Disagreement and reassignment | H73 flags explicit opposing positions. H75 rejects exact duplicate declarations and optionally selects available peers with equivalent permissions. |
+| Evaluation | H76 compares four real execution paths on clean and stale edits with a scripted provider. |
+
+See the [operator guide](agent-collaboration.md#dependency-aware-scheduling)
+for activation and limits. This release does not infer semantic contradictions,
+enforce OS-level file isolation or measure live-model performance.
+
+## Reproduce the comparison on Linux
+
+```bash
+cargo build --locked -p concerto-cli --bin concerto-cli -p concerto-orchestrator --bin orchestrator-agent-process
+python3 scripts/collaboration-benchmark.py "${CARGO_TARGET_DIR:-target}/debug/concerto-cli"
+```
+
+Each run starts with an isolated Rust project under `target/collaboration`.
+A local scripted endpoint supplies the same correction for every mode. The
+stale case first tries an edit with the wrong original text, then rereads
+the file and retries. The script checks rejection, exact source contents,
+native verification, recording integrity and token accounting. A separate
+offline Cargo invocation checks the result. In team runs it also verifies
+message delivery, reviewer access to the changed source and the dispatch
+path. Failure of any case makes the command exit unsuccessfully.

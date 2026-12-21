@@ -4730,3 +4730,23 @@ configuration writer correctly rejecting a project-sourced profile.
   specialist runs without authorization. The orchestrator library passed
   2,019 tests with one ignored. Warnings-denied orchestrator Clippy and
   workspace formatting passed.
+
+### H76 offline team comparison
+
+The Linux build job runs `scripts/collaboration-benchmark.py` on workspace
+binaries. All eight cases passed locally. Each team reviewer received the
+writer's note and read the corrected source. All four stale edits produced
+the expected tool rejection before a reread and successful correction.
+Every run preserved the unrelated line and passed a separate offline Cargo
+test covering negative, zero and positive inputs. Ruff checks passed.
+
+| Execution path | Clean requests | Stale requests | Clean / stale synthetic tokens |
+|---|---:|---:|---:|
+| Solo | 3 | 5 | 39 / 65 |
+| Direct team | 8 | 10 | 104 / 130 |
+| Scheduled team | 7 | 9 | 91 / 117 |
+| Supervised team | 8 | 10 | 104 / 130 |
+
+The fixture exercises real workers, tool calls and tests with scripted
+provider responses. The request counts describe this one task. Live model
+quality, latency and spend need separate measurement.
