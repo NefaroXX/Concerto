@@ -21,7 +21,7 @@ use tracing::error;
 pub struct SimplePolicyEngine {
     rules: Vec<PolicyRule>,
     audit: Arc<dyn AuditLog>,
-    compiled: HashMap<String, regex::Regex>,
+    compiled: CompiledPatterns,
     spend_tracker: Option<Arc<SpendTracker>>,
     rate_limiter: Option<Arc<RpmLimiter>>,
     /// ADR-55 §3: optional, session-scoped, non-durable source of
@@ -49,7 +49,7 @@ pub struct SimplePolicyEngine {
 
 impl SimplePolicyEngine {
     pub fn new(rules: Vec<PolicyRule>, audit: Arc<dyn AuditLog>) -> Self {
-        let compiled = precompile_command_patterns(&rules);
+        let compiled = CompiledPatterns::new(&rules);
         Self {
             rules,
             audit,
@@ -207,6 +207,11 @@ impl SimplePolicyEngine {
     }
 
     fn evaluate_rules(&self, action: &PolicyAction<'_>) -> Option<(PolicyVerdict, String)> {
+        // A broken denial must never silently fall through to a later allow,
+        // even when a caller omitted startup validation.
+        if !self.compiled.problems.is_empty() {
+            return Some((PolicyVerdict::Deny, "invalid_rule".into()));
+        }
         for rule in &self.rules {
             match rule {
                 PolicyRule::AutoApprove(cond) => {
@@ -405,13 +410,14 @@ impl SimplePolicyEngine {
                 .get("path")
                 .or_else(|| action.input.get("file_path"))
                 .and_then(|v| v.as_str())
-                .map(|p| {
-                    self.compiled.get(&format!("glob:{glob}")).is_some_and(|re| re.is_match(p))
-                })
+                .map(|p| self.compiled.globs.get(glob).is_some_and(|re| re.is_match(p)))
                 .unwrap_or(false),
             Condition::CommandPattern(pattern) => {
                 command_with_arguments(action.input).is_some_and(|command| {
-                    self.compiled.get(pattern).is_some_and(|regex| regex.is_match(command.as_ref()))
+                    self.compiled
+                        .regexes
+                        .get(pattern)
+                        .is_some_and(|regex| regex.is_match(command.as_ref()))
                 })
             }
             Condition::Operation(op) => {
@@ -437,7 +443,7 @@ impl SimplePolicyEngine {
                 path.is_some_and(|p| CodeCategory::classify(p) == *category)
             }
             Condition::SecretPattern(pattern) => {
-                let re = match self.compiled.get(pattern) {
+                let re = match self.compiled.regexes.get(pattern) {
                     Some(re) => re,
                     None => return false,
                 };
@@ -469,18 +475,14 @@ impl SimplePolicyEngine {
                 .as_ref()
                 .and_then(|f| f.resolved_executable.as_ref())
                 .and_then(|p| p.to_str())
-                .map(|p| {
-                    self.compiled.get(&format!("rexec:{pattern}")).is_some_and(|re| re.is_match(p))
-                })
+                .map(|p| self.compiled.regexes.get(pattern).is_some_and(|re| re.is_match(p)))
                 .unwrap_or(false),
             Condition::ArgvPattern(pattern) => action
                 .command_facts
                 .as_ref()
                 .map(|f| {
                     let joined = f.argv.join(" ");
-                    self.compiled
-                        .get(&format!("argv:{pattern}"))
-                        .is_some_and(|re| re.is_match(&joined))
+                    self.compiled.regexes.get(pattern).is_some_and(|re| re.is_match(&joined))
                 })
                 .unwrap_or(false),
             Condition::WorkingDir(glob) => action
@@ -488,7 +490,7 @@ impl SimplePolicyEngine {
                 .as_ref()
                 .and_then(|f| f.working_directory.as_ref())
                 .and_then(|p| p.to_str())
-                .map(|p| self.compiled.get(&format!("wd:{glob}")).is_some_and(|re| re.is_match(p)))
+                .map(|p| self.compiled.globs.get(glob).is_some_and(|re| re.is_match(p)))
                 .unwrap_or(false),
             Condition::ResolvedPathGlob(glob) => {
                 let facts = action.path_facts.as_ref();
@@ -496,9 +498,7 @@ impl SimplePolicyEngine {
                 // path so a rejected traversal is still gate-able.
                 facts
                     .and_then(|f| f.resolved_path.as_deref().or(f.attempted_path.as_deref()))
-                    .map(|p| {
-                        self.compiled.get(&format!("rpath:{glob}")).is_some_and(|re| re.is_match(p))
-                    })
+                    .map(|p| self.compiled.globs.get(glob).is_some_and(|re| re.is_match(p)))
                     .unwrap_or(false)
             }
             // ADR-55 §3: as a plain boolean predicate the intent condition
@@ -652,32 +652,16 @@ impl SimplePolicyEngine {
         self.record_audit(entry, cancel).await;
     }
 
-    /// Fail fast on misconfigured policy rules. Returns an error listing every
-    /// `CommandPattern`/`SecretPattern` regex and `PathGlob` that fails to
-    /// compile. Callers should invoke this once after construction (e.g. at
-    /// startup) rather than discovering invalid patterns only when evaluation
-    /// silently skips them.
+    /// Report every pattern that failed during construction. Rule evaluation
+    /// denies actions until the engine is rebuilt with valid rules.
     pub fn validate(&self) -> Result<(), PolicyError> {
         if let Some((security, _)) = &self.shell_security {
             security.validate().map_err(PolicyError::RuleViolation)?;
         }
-        let mut problems = Vec::new();
-        for rule in &self.rules {
-            let cond = match rule {
-                PolicyRule::AutoApprove(c)
-                | PolicyRule::AutoDeny(c)
-                | PolicyRule::RequireApproval(c)
-                | PolicyRule::RequireManagedToolApproval(c)
-                | PolicyRule::RequireToolchainApproval(c)
-                | PolicyRule::DenyNetworkEgress(c) => c,
-                PolicyRule::RequireApprovalWithTimeout { condition, .. } => condition,
-            };
-            collect_invalid(cond, &mut problems);
-        }
-        if problems.is_empty() {
+        if self.compiled.problems.is_empty() {
             Ok(())
         } else {
-            Err(PolicyError::InvalidRule(problems.join("; ")))
+            Err(PolicyError::InvalidRule(self.compiled.problems.join("; ")))
         }
     }
 
@@ -745,149 +729,70 @@ fn command_with_arguments(input: &serde_json::Value) -> Option<Cow<'_, str>> {
     }
 }
 
-/// Pre-compile all `CommandPattern` and `SecretPattern` regexes so they are
-/// compiled once at construction time rather than on every `evaluate` call.
-fn precompile_command_patterns(rules: &[PolicyRule]) -> HashMap<String, regex::Regex> {
-    let mut map = HashMap::new();
-    for rule in rules {
-        collect_patterns(rule, &mut map);
-    }
-    map
+/// Index patterns by their syntax. A user-controlled regex can contain any
+/// string prefix, so a prefixed glob key cannot safely share the same map.
+#[derive(Default)]
+struct CompiledPatterns {
+    regexes: HashMap<String, regex::Regex>,
+    globs: HashMap<String, regex::Regex>,
+    problems: Vec<String>,
 }
 
-fn collect_patterns(rule: &PolicyRule, map: &mut HashMap<String, regex::Regex>) {
-    let cond = match rule {
-        PolicyRule::AutoApprove(c)
-        | PolicyRule::AutoDeny(c)
-        | PolicyRule::RequireApproval(c)
-        | PolicyRule::RequireManagedToolApproval(c)
-        | PolicyRule::RequireToolchainApproval(c)
-        | PolicyRule::DenyNetworkEgress(c) => c,
-        PolicyRule::RequireApprovalWithTimeout { condition, .. } => condition,
-    };
-    collect_from_cond(cond, map);
-}
-
-fn collect_from_cond(cond: &Condition, map: &mut HashMap<String, regex::Regex>) {
-    match cond {
-        Condition::CommandPattern(pattern) | Condition::SecretPattern(pattern) => {
-            if let std::collections::hash_map::Entry::Vacant(e) = map.entry(pattern.clone()) {
-                if let Ok(re) = regex::Regex::new(pattern) {
-                    e.insert(re);
-                } else {
-                    error!(?pattern, "invalid regex in policy pattern");
-                }
-            }
-        }
-        Condition::PathGlob(glob) => {
-            // Namespace the key so a literal glob can never collide with a
-            // command/secret regex that happens to share the same source text.
-            if let std::collections::hash_map::Entry::Vacant(e) = map.entry(format!("glob:{glob}"))
-            {
-                let re_str = glob_to_regex(glob);
-                match regex::Regex::new(&re_str) {
-                    Ok(re) => {
-                        e.insert(re);
-                    }
-                    Err(err) => {
-                        error!(?glob, error = %err, "invalid glob in policy pattern");
-                    }
-                }
-            }
-        }
-        Condition::ResolvedExecutable(pattern) | Condition::ArgvPattern(pattern) => {
-            // Namespace the key so a regex that happens to share source text
-            // with a CommandPattern/SecretPattern cannot collide.
-            let key = if matches!(cond, Condition::ResolvedExecutable(_)) {
-                format!("rexec:{pattern}")
-            } else {
-                format!("argv:{pattern}")
+impl CompiledPatterns {
+    fn new(rules: &[PolicyRule]) -> Self {
+        let mut patterns = Self::default();
+        for rule in rules {
+            let condition = match rule {
+                PolicyRule::AutoApprove(c)
+                | PolicyRule::AutoDeny(c)
+                | PolicyRule::RequireApproval(c)
+                | PolicyRule::RequireManagedToolApproval(c)
+                | PolicyRule::RequireToolchainApproval(c)
+                | PolicyRule::DenyNetworkEgress(c) => c,
+                PolicyRule::RequireApprovalWithTimeout { condition, .. } => condition,
             };
-            if let std::collections::hash_map::Entry::Vacant(e) = map.entry(key) {
-                if let Ok(re) = regex::Regex::new(pattern) {
-                    e.insert(re);
-                } else {
-                    error!(?pattern, "invalid regex in policy pattern");
-                }
-            }
+            patterns.collect(condition);
         }
-        Condition::WorkingDir(glob) => {
-            // Namespace like PathGlob so a working-dir glob cannot collide.
-            if let std::collections::hash_map::Entry::Vacant(e) = map.entry(format!("wd:{glob}")) {
-                let re_str = glob_to_regex(glob);
-                match regex::Regex::new(&re_str) {
-                    Ok(re) => {
-                        e.insert(re);
-                    }
-                    Err(err) => {
-                        error!(?glob, error = %err, "invalid glob in policy pattern");
-                    }
-                }
-            }
-        }
-        Condition::ResolvedPathGlob(glob) => {
-            // Namespace like PathGlob/WorkingDir so the three glob namespaces
-            // can never collide on identical source text.
-            if let std::collections::hash_map::Entry::Vacant(e) = map.entry(format!("rpath:{glob}"))
-            {
-                let re_str = glob_to_regex(glob);
-                match regex::Regex::new(&re_str) {
-                    Ok(re) => {
-                        e.insert(re);
-                    }
-                    Err(err) => {
-                        error!(?glob, error = %err, "invalid glob in policy pattern");
-                    }
-                }
-            }
-        }
-        Condition::Not(inner) => collect_from_cond(inner, map),
-        Condition::All(conds) | Condition::Any(conds) => {
-            for c in conds {
-                collect_from_cond(c, map);
-            }
-        }
-        _ => {}
+        patterns
     }
-}
 
-/// Collect every command/secret regex and path glob in `cond` that fails to
-/// compile. Used by [`SimplePolicyEngine::validate`] to fail fast on
-/// misconfigured rules instead of silently skipping them during evaluation.
-fn collect_invalid(cond: &Condition, problems: &mut Vec<String>) {
-    match cond {
-        Condition::CommandPattern(pattern) | Condition::SecretPattern(pattern) => {
-            if regex::Regex::new(pattern).is_err() {
-                problems.push(format!("invalid regex pattern: {pattern}"));
+    fn collect(&mut self, condition: &Condition) {
+        let mut pending = vec![condition];
+        while let Some(next) = pending.pop() {
+            let (cache, pattern, syntax, expression) = match next {
+                Condition::CommandPattern(pattern)
+                | Condition::SecretPattern(pattern)
+                | Condition::ResolvedExecutable(pattern)
+                | Condition::ArgvPattern(pattern) => {
+                    (&mut self.regexes, pattern, "regex", Cow::Borrowed(pattern.as_str()))
+                }
+                Condition::PathGlob(glob)
+                | Condition::WorkingDir(glob)
+                | Condition::ResolvedPathGlob(glob) => {
+                    (&mut self.globs, glob, "glob", Cow::Owned(glob_to_regex(glob)))
+                }
+                Condition::Not(inner) => {
+                    pending.push(inner);
+                    continue;
+                }
+                Condition::All(children) | Condition::Any(children) => {
+                    pending.extend(children.iter().rev());
+                    continue;
+                }
+                _ => continue,
+            };
+            if let std::collections::hash_map::Entry::Vacant(entry) = cache.entry(pattern.clone()) {
+                match regex::Regex::new(&expression) {
+                    Ok(regex) => {
+                        entry.insert(regex);
+                    }
+                    Err(_) => {
+                        error!(syntax, "invalid policy pattern");
+                        self.problems.push(format!("invalid {syntax} pattern: {pattern}"));
+                    }
+                }
             }
         }
-        Condition::PathGlob(glob) => {
-            if regex::Regex::new(&glob_to_regex(glob)).is_err() {
-                problems.push(format!("invalid glob pattern: {glob}"));
-            }
-        }
-        Condition::ResolvedExecutable(pattern) | Condition::ArgvPattern(pattern) => {
-            if regex::Regex::new(pattern).is_err() {
-                problems.push(format!("invalid regex pattern: {pattern}"));
-            }
-        }
-        Condition::WorkingDir(glob) => {
-            if regex::Regex::new(&glob_to_regex(glob)).is_err() {
-                problems.push(format!("invalid glob pattern: {glob}"));
-            }
-        }
-        Condition::ResolvedPathGlob(glob) => {
-            if regex::Regex::new(&glob_to_regex(glob)).is_err() {
-                problems.push(format!("invalid glob pattern: {glob}"));
-            }
-        }
-        Condition::Not(inner) => collect_invalid(inner, problems),
-        Condition::All(conds) | Condition::Any(conds) => {
-            for c in conds {
-                collect_invalid(c, problems);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -977,12 +882,11 @@ fn action_is_network_op(action: &PolicyAction<'_>) -> bool {
 /// `ncat`, and `socat` added (F3, security review 2026-09-09).
 fn cmd_is_network_op(cmd: &str) -> bool {
     let lower = cmd.to_ascii_lowercase();
-    if lower.starts_with("curl ")
-        || lower.starts_with("wget ")
-        || lower.starts_with("ssh ")
-        || ["git clone", "git fetch", "git pull", "git push"]
-            .iter()
-            .any(|prefix| lower.starts_with(prefix))
+    // Standalone executables (including curl, wget and ssh) are handled
+    // by the word scan below. Git needs its compound verb.
+    if ["git clone", "git fetch", "git pull", "git push"]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
     {
         return true;
     }
@@ -1033,6 +937,9 @@ impl PolicyEngine for SimplePolicyEngine {
         action: &PolicyAction<'_>,
         cancel: CancellationToken,
     ) -> Result<PolicyVerdict, PolicyError> {
+        if cancel.is_cancelled() {
+            return Err(PolicyError::Cancelled);
+        }
         let (verdict, rule) =
             self.apply_shell_security(action, PolicyVerdict::Allow, String::new());
         if !matches!(verdict, PolicyVerdict::Allow) {
@@ -1117,30 +1024,28 @@ impl PolicyEngine for SimplePolicyEngine {
 /// Resolve existing ancestors before normalizing a missing leaf. Symlink errors
 /// and traversal above the filesystem root are denied rather than guessed.
 fn resolve_security_path(path: &std::path::Path) -> Option<std::path::PathBuf> {
-    if let Ok(resolved) = path.canonicalize() {
-        return Some(resolved);
-    }
-    let mut missing = Vec::new();
-    let mut ancestor = path;
-    loop {
-        if let Ok(mut resolved) = ancestor.canonicalize() {
-            for part in missing.iter().rev() {
-                match part {
-                    std::path::Component::Normal(name) => resolved.push(name),
-                    std::path::Component::CurDir => {}
-                    std::path::Component::ParentDir => {
-                        if !resolved.pop() {
-                            return None;
-                        }
-                    }
-                    _ => return None,
+    use std::path::Component;
+    let (ancestor, mut resolved) = path
+        .ancestors()
+        .find_map(|prefix| prefix.canonicalize().ok().map(|target| (prefix, target)))?;
+    for part in path.strip_prefix(ancestor).ok()?.components() {
+        match part {
+            Component::ParentDir => resolved = resolved.parent()?.to_owned(),
+            Component::Normal(name) => {
+                resolved.push(name);
+                // A parent step can re-enter an existing directory after
+                // a missing component. Resolve links there too. A dangling
+                // link has metadata but no trustworthy target.
+                match resolved.symlink_metadata() {
+                    Ok(_) => resolved = resolved.canonicalize().ok()?,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return None,
                 }
             }
-            return Some(resolved);
+            _ => return None,
         }
-        missing.push(ancestor.components().next_back()?);
-        ancestor = ancestor.parent()?;
     }
+    Some(resolved)
 }
 
 // ---- Phase 8: Multi-level spend tracker ------------------------------------
@@ -1347,6 +1252,12 @@ struct RateBucket {
     limit: u64,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RateSlot {
+    Granted,
+    Exhausted { limit: u64 },
+}
+
 impl RpmLimiter {
     pub fn new(default_rpm: u64) -> Self {
         Self { buckets: std::sync::RwLock::new(HashMap::new()), default_rpm }
@@ -1370,53 +1281,54 @@ impl RpmLimiter {
     /// Returns `Ok(true)` if allowed, `Err(PolicyError::RuleViolation)` if
     /// rate limited (the caller must deny the operation).
     pub fn check(&self, provider: &str) -> Result<bool, PolicyError> {
+        match self.take_slot(provider, OffsetDateTime::now_utc().unix_timestamp())? {
+            RateSlot::Granted => Ok(true),
+            RateSlot::Exhausted { limit } => Err(PolicyError::RuleViolation(format!(
+                "rate limit exceeded for {provider}: {limit} RPM"
+            ))),
+        }
+    }
+
+    fn take_slot(&self, provider: &str, now: i64) -> Result<RateSlot, PolicyError> {
         let mut buckets = self
             .buckets
             .write()
             .map_err(|e| PolicyError::RuleViolation(format!("rate limiter lock poisoned: {e}")))?;
-
-        let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let bucket = buckets.entry(provider.to_string()).or_insert(RateBucket {
             remaining: self.default_rpm,
             window_start: now,
             limit: self.default_rpm,
         });
 
-        // Reset window if more than 60 seconds have passed.
-        if now - bucket.window_start >= 60 {
+        if now.saturating_sub(bucket.window_start) >= 60 {
             bucket.remaining = bucket.limit;
             bucket.window_start = now;
         }
-
         if bucket.remaining == 0 {
-            return Err(PolicyError::RuleViolation(format!(
-                "rate limit exceeded for {provider}: {rpm} RPM",
-                rpm = bucket.limit
-            )));
+            return Ok(RateSlot::Exhausted { limit: bucket.limit });
         }
-
         bucket.remaining -= 1;
-        Ok(true)
+        Ok(RateSlot::Granted)
     }
 
-    /// Wait until one provider-request slot is available.
+    /// Retry only an exhausted bucket. Cancellation before admission
+    /// leaves the next request's slot available.
     pub async fn acquire(
         &self,
         provider: &str,
         cancel: &CancellationToken,
     ) -> Result<(), PolicyError> {
         loop {
-            match self.check(provider) {
-                Ok(_) => return Ok(()),
-                Err(PolicyError::RuleViolation(message))
-                    if message.starts_with("rate limit exceeded") =>
-                {
-                    tokio::select! {
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
-                        _ = cancel.cancelled() => return Err(PolicyError::Cancelled),
-                    }
-                }
-                Err(error) => return Err(error),
+            if cancel.is_cancelled() {
+                return Err(PolicyError::Cancelled);
+            }
+            let now = OffsetDateTime::now_utc().unix_timestamp();
+            if let RateSlot::Granted = self.take_slot(provider, now)? {
+                return Ok(());
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                _ = cancel.cancelled() => return Err(PolicyError::Cancelled),
             }
         }
     }
@@ -1440,16 +1352,12 @@ pub struct TimeWindowCondition {
 }
 
 impl TimeWindowCondition {
-    /// Returns `true` if the current time is **outside** the configured
-    /// window (i.e., it is after-hours or on a weekend/holiday by default).
-    /// When outside the window, operations below `auto_approve_below_usd`
-    /// are automatically approved without human intervention.
+    /// Hours include both endpoints and can wrap midnight.
     pub fn is_outside_window(&self) -> bool {
-        // Single source of truth for "now". `chrono` is required anyway for the
-        // configured-timezone conversion below, so use it for the UTC fallback
-        // too instead of mixing in a second time crate.
-        let now = chrono::Utc::now();
+        self.outside_at(chrono::Utc::now())
+    }
 
+    fn outside_at(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
         // Convert to the configured timezone.
         let hour = match self.timezone.parse::<chrono_tz::Tz>() {
             Ok(tz) => {
@@ -1478,7 +1386,10 @@ impl TimeWindowCondition {
     /// Returns `true` if the operation should be auto-approved based on
     /// estimated cost and current time.
     pub fn should_auto_approve(&self, estimated_cost_usd: f64) -> bool {
-        self.is_outside_window() && estimated_cost_usd < self.auto_approve_below_usd
+        estimated_cost_usd.is_finite()
+            && estimated_cost_usd >= 0.0
+            && self.is_outside_window()
+            && estimated_cost_usd < self.auto_approve_below_usd
     }
 }
 
@@ -1507,6 +1418,9 @@ mod tests {
         PathPolicyFacts, SandboxProfile,
     };
     use std::path::PathBuf;
+
+    mod boundaries;
+    mod limits;
 
     struct TestAuditLog {
         entries: std::sync::Mutex<Vec<AuditEntry>>,
@@ -2043,8 +1957,8 @@ mod tests {
         let rules = vec![PolicyRule::AutoApprove(Condition::CommandPattern("^git ".into()))];
         let audit = Arc::new(TestAuditLog { entries: std::sync::Mutex::new(Vec::new()) });
         let engine = SimplePolicyEngine::new(rules, audit);
-        assert_eq!(engine.compiled.len(), 1);
-        assert!(engine.compiled.contains_key("^git "));
+        assert_eq!(engine.compiled.regexes.len(), 1);
+        assert!(engine.compiled.regexes.contains_key("^git "));
     }
 
     #[tokio::test]
@@ -2092,8 +2006,8 @@ mod tests {
         let rules = vec![PolicyRule::AutoApprove(Condition::CommandPattern("[invalid".into()))];
         let audit = Arc::new(TestAuditLog { entries: std::sync::Mutex::new(Vec::new()) });
         let engine = SimplePolicyEngine::new(rules, audit);
-        // Invalid regex is silently skipped — matching will return false.
-        assert!(engine.compiled.is_empty());
+        assert!(engine.compiled.regexes.is_empty());
+        assert!(engine.validate().is_err());
     }
 
     // ---- ADR-28 §6: structured command-fact conditions ---------------------
