@@ -590,10 +590,12 @@ command, and no shell-string parsing is involved in the import.
 
 All workspace file operations go through the shared policy/executor and audit
 path. Explicit mutation commands supply operator approval, while policy denials
-remain binding. Writes use the byte-preserving VFS channel and materialize to
-disk; there is no automatic undo. Revision checks detect stale buffers but are
-not an atomic compare-and-swap against other processes; coordinate concurrent
-writers. Agent-staged changes still use the existing TUI Review changes screen.
+remain binding. Saves preserve exact text bytes. A create-only save refuses
+an existing file even if it appeared while approval was pending. Edits and
+deletions check the revision again just before changing the file on disk.
+Reload after a conflict. Coordinate other writers during the final operating
+system call. A completed mutation has no automatic undo. Agent-staged
+changes still use the existing TUI Review changes screen.
 
 Reads fail instead of truncating editable text above 1 MiB or accepting non-UTF-8
 files. Context accepts 1–32 explicit paths and at most 4 MiB total; search is
