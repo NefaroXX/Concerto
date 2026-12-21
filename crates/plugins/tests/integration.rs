@@ -934,6 +934,7 @@ async fn provider_plugin_via_manager() {
     let provider =
         mgr.create_provider("test-provider").await.expect("create_provider should succeed");
     assert_eq!(provider.provider_name(), "plugin:test-provider");
+    assert_eq!(provider.declared_model(), Some("test-model"));
 }
 
 #[tokio::test]

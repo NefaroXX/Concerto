@@ -61,6 +61,12 @@ pub trait LlmProvider: Send + Sync {
 
     fn provider_name(&self) -> &'static str;
 
+    /// The model named by a provider plugin's manifest, when present.
+    /// Reading the declaration must never call a plugin or network service.
+    fn declared_model(&self) -> Option<&str> {
+        None
+    }
+
     /// Verify the provider connection by making a lightweight API call.
     ///
     /// The default implementation returns `Ok(())`. Providers that support

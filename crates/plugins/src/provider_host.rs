@@ -374,6 +374,10 @@ impl LlmProvider for PluginBackedProvider {
         self.provider_name
     }
 
+    fn declared_model(&self) -> Option<&str> {
+        Some(&self.model)
+    }
+
     async fn list_models(
         &self,
         cancel: CancellationToken,
