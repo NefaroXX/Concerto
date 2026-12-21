@@ -51,14 +51,15 @@ passing repository tests alone does not close a finding.
 | H39 | P1 | Run settlement persists summaries instead of complete provider history | Implemented and verified through review follow-ups R1–R4/R6 on `88020d0`; full local battery and all 12 exact-head checks passed. Documented child-crash windows, shared same-role streams and stored-history growth remain scoped limits |
 | H40 | P2 | Headless multi-agent history clips messages and older obligations before dispatch | Fixed, published and exact-head verified (`91bf006`); loopback CLI request fixture plus the approved-plan routing control |
 | H41 | P1 | Settings CLI fixtures use XDG isolation on macOS, where application paths resolve to the real profile | Fixed and verified on Linux, published with H40 (`91bf006`); macOS hazard source-confirmed, portable coverage not claimed |
-| H42 | P1 | December security scan rejects vulnerable Wasmtime/serde_json and two yanked dependencies | Patched and verified locally in all 18 stages. See the H42 PR for remote results |
+| H42 | P1 | December security scan rejects vulnerable Wasmtime/serde_json and two yanked dependencies | Merged via PR #383. All 18 local stages, 12 PR jobs and 14 post-merge jobs passed |
+| H43 | P1 | An invalid archived turn can discard all recent specialist context | Fixed on `fix/bounded-specialist-restore`. All 18 local stages passed. [Integration results](https://github.com/NefaroXX/Concerto/pulls?q=is%3Apr+head%3Afix%2Fbounded-specialist-restore) |
 
-As of 2026-12-20, H01–H41 and R4/R5/R6 are
+As of 2026-12-21, H01–H41 and R4/R5/R6 are
 integrated through PR #381 (`bf1c23c`), with review evidence integrated by
 PR #382 (`bf99155`). Both merge commits passed their required checks. H28's
 remaining duplicate families and the other documented residuals remain scoped.
-The [December handoff](opencode-handoff-2026-12-20.md) covers H42 and links
-to the PR for integration status. Historical entries retain their dated status.
+H42 merged as `529c4c7`. Codex continues the work directly from H43 onward.
+Historical entries retain their dated status.
 
 | Round-two follow-up | Current status |
 | --- | --- |
@@ -3730,3 +3731,39 @@ Branch: `fix/harness-headless-history` (HEAD `34a09ee` before this change).
   rustc and Clippy. Rechecked all 870 recorded inputs after the run.
   The [verification record](verification/2026-12-20-security-local.json)
   includes the manifest and lockfile hashes, environment and stage results.
+
+## 2026-12-20 — H42 integration and H43 specialist restore
+
+- [PR #383](https://github.com/NefaroXX/Concerto/pull/383) passed 12 checks
+  on `a7aa27a`. The merge `529c4c7` preserved the tested tree and passed all
+  14 jobs across [CI](https://github.com/NefaroXX/Concerto/actions/runs/50692172093),
+  [native tests](https://github.com/NefaroXX/Concerto/actions/runs/50692172114)
+  and [dev builds](https://github.com/NefaroXX/Concerto/actions/runs/50692172187).
+  Both binary artifacts reference the merge SHA. The user directed Codex to
+  continue directly. The December handoff is now a historical checkpoint.
+- Both restore paths fetched and deserialized every row before applying
+  the 512-message prompt limit. With malformed JSON in the oldest of 513
+  rows, the file-backed AgentRunner regression observed **zero** of the
+  expected 512 recent messages. Retained failure in
+  `target/harness-reliability/h43-before.log`.
+- Added a prompt-only store method used by both runners. The SQLite query
+  reads backwards through `idx_agent_messages_stream` with a limit of 513
+  and decodes at most 512 turns. The extra row detects a truncated tool batch.
+  The full stream remains available to consumers that require all history.
+  No migration or pruning is involved.
+
+## 2026-12-21 — H43 verification
+
+- The same AgentRunner regression now restores all 512 recent messages in
+  order. The full read still reports a serialization error. SQLite tests
+  cover the exact cutoff, multiple orphaned results, stream isolation,
+  cancellation, retained rows and malformed data inside the active window.
+  Existing supervised tests also passed for repair, seed lengths and harvest.
+- Rust 1.96.0 passed all 18 local stages with compiler and Clippy warnings
+  denied. The workspace ran 6,253 tests successfully with 17 ignored across
+  87 groups. All nine benchmark targets passed 65 smoke cases. The default
+  and single-frontend builds, CLI and cache checks, four WASM guests, palette
+  and 13 Python tests passed. Fresh deny and both audit checks passed with
+  the same 68 tracked duplicate families and no new warnings.
+- Rechecked all 870 inputs against the source snapshot. Local results and
+  logs use the prefix `target/harness-reliability/h43-ci-`.

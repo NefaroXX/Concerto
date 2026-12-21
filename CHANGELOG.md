@@ -180,6 +180,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Specialists and supervised agents now restore recent SQLite history even
+  when an older turn outside the 512-message window contains malformed JSON.
+  Restoring a prompt no longer decodes the entire session history.
 - **Supervised child history keeps its harvest offset and hardens its files
   (H39b review).** A child now receives the parent's exact seed message count
   (`CONCERTO_AGENT_HISTORY_SEED_LEN`); startup trims its in-memory restore but
