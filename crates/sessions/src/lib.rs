@@ -598,6 +598,13 @@ impl SqliteSessionStore {
         Ok(Self { pool, _data_dir_lock: None, at_rest_key: None })
     }
 
+    /// Drain the pool before tearing down an application-owned runtime.
+    /// This closes all shared clients of this pool, including audit sinks.
+    /// The caller must finish its work first and bound the wait if needed.
+    pub async fn close(&self) {
+        self.pool.close().await;
+    }
+
     /// Audit writer on this store's already configured connection pool.
     pub fn audit_sink(&self) -> Arc<dyn concerto_core::traits::policy::AuditLog> {
         Arc::new(audit::SqliteAuditLog::new(self.pool.clone()))
@@ -2327,6 +2334,26 @@ mod tests {
     use concerto_core::traits::AuditLog;
     use concerto_core::types::{Role, TokenBudget, ToolCall, ToolResult};
     use serde_json::json;
+
+    #[tokio::test]
+    async fn close_drains_checked_out_connections_and_stops_shared_clients(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let store = SqliteSessionStore::connect_in_memory().await?;
+        let client = store.pool.clone();
+        let connection = client.acquire().await?;
+        let close = store.close();
+        tokio::pin!(close);
+        tokio::select! {
+            biased;
+            () = &mut close => panic!("closed with a connection still checked out"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(5), client.close_event()) => result?,
+        }
+        drop(connection);
+        tokio::time::timeout(std::time::Duration::from_secs(5), close).await?;
+        assert_eq!(client.size(), 0);
+        assert!(matches!(client.acquire().await, Err(sqlx::Error::PoolClosed)));
+        Ok(())
+    }
 
     /// Check the linked engine, including SQLCipher on Unix. A clean lockfile
     /// alone cannot prove that the bundled SQLCipher amalgamation is patched.

@@ -208,6 +208,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Prevent an intermittent Linux CLI crash after printing a session error.
+  Headless runs now drain the session database before runtime shutdown,
+  with bounded waits for stalled workers.
+
 - Reject missing or incompatible provider selections before inference.
   Single-agent and coordinator runs use the same model selection, including
   alternate models with different tool capabilities.
