@@ -23,7 +23,8 @@ schema_version = 8
 # schema v6; the intent *gate* remains always-on but routes authorization, not
 # topology. See docs/agent-collaboration.md.
 
-# Per-session spend cap in USD. Use a positive finite value. Omit for no cap.
+# Estimated session spending in USD. Omit for no cap. Must be finite and positive.
+# An individual response can cost more than estimated. See docs/cli-settings.md.
 session_spend_cap_usd = 5.0
 
 # Optional project-root allowlist (ADR-44). Empty (the default) is permissive.
@@ -99,6 +100,8 @@ provider_config_id = "local-provider"
 # described in docs/agent-collaboration.md.
 [multi_agent]
 default_enabled = false
+# Multiplies the session cap for multi-agent work. Set to 1.0 to use the
+# same cap as single-agent work, questions and plans.
 spend_cap_multiplier = 3.0
 max_concurrent_agents = 3
 max_concurrent_per_provider = 2

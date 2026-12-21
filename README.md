@@ -396,6 +396,11 @@ for specialist assignments and fallback behavior.
   [Interrupted runs](docs/cli-settings.md#interrupted-runs) retain the session
   ID once available and report observed usage and single-agent edits.
   Inspect the workspace before retrying an interrupted action.
+- **[Session spending](docs/cli-settings.md#session-spending)** is estimated
+  across resumes. Set `session_spend_cap_usd` to a positive amount. The
+  default multi-agent multiplier is 3. Set `multi_agent.spend_cap_multiplier`
+  to `1.0` for the same limit across modes. A response can exceed its
+  estimate. The next request stops if the balance is exhausted.
 - **Observability for orchestrators.** Three opt-in, file-based side channels —
   stdout stays reserved for the single result object. A value starting with
   `-` is rejected for all three (mid-form missing-value guard), and

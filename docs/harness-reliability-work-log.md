@@ -4520,3 +4520,57 @@ configuration writer correctly rejecting a project-sourced profile.
   an unnecessary second response in the simulation. No live service
   or credentials were used. See `h63-budget-before.log`. Prioritize
   admission, settlement and regression coverage for this path.
+
+## 2026-12-21 — H63, session spending at request boundaries
+
+- Added three headless regressions and observed all three fail in
+  `h63-before.log`. They exercise a resumed session, a paid response
+  before a correction, and an unaffordable first request.
+- Single-agent work and inspection share the policy tracker's balance.
+  Charge every completed model turn before deciding on another call,
+  including repairs. Check the coordinator's live balance before its
+  next decision. A capped request can reduce its output allowance.
+- Recheck saved session cost before dispatch. Preserve the session ID
+  and completed usage on refusal. Reject invalid limits and multiplier
+  overflow. Document the default 3× multi-agent limit, estimates, and
+  the remaining risk of unreported charges and concurrent sessions.
+- All 113 focused tests passed. The loopback server saw a 906-token
+  request limit, then reported $0.0175 in estimated usage. It received
+  zero further requests across four resumes at a $0.01 limit and a
+  separate unaffordable fresh run. Each refusal returned exit 4 with
+  zero new spend. See `h63-focused2.log` and `h63-limit-after2.log`.
+
+### Integration hold on #391
+
+- GitHub mutation job `156867575141` reached the 1,800-second limit.
+  Its partial artifact recorded 142 of 239 cases, with 33 missed, 33
+  caught and 76 that could not compile. The replacement macOS job
+  also failed to acquire a runner. The other 12 checks passed.
+- Hold the merge while reproducing the policy cases and measuring an
+  isolated incremental build with debug symbols disabled. Keep the
+  one-worker contract, tool pin, target selection, full tests and budget.
+
+### H63 verification
+
+- `0ef0111` passed `h63-ci2`, all 18 stages with the same 887
+  executable and configuration inputs verified. Rust reported 6,382
+  passed, zero failed and 17 ignored. Ran the ignored fan-out stress
+  case separately and it passed. All 65 benchmark cases and 13 Python
+  tests passed. The workspace, CLI, desktop and four WASM builds passed
+  alongside launcher, cache, startup and palette checks.
+- The first full run exposed a loss of evidence in two long coordinator
+  scenarios. New spending events filled their 256-slot live broadcast
+  channel before the tests read it. The collectors now use bounded
+  recorder subscriptions and assert zero drops before inspecting the
+  events. The expected six guard events remain required. Focused rerun
+  passed 140 tests, then the full battery passed. See
+  `h63-ci-test.log`, `h63-focused3.log` and `h63-stress.log`.
+- Rust compiler warnings were denied and Clippy passed. Both supply-chain
+  checks and complete audit validation passed. The 68 duplicate-version
+  diagnostics matched H59 exactly. The #390 merge now has 14 successful
+  jobs including the replacement macOS job.
+- The H65 loopback probe identified a separate issue with response
+  limits. A reply marked as truncated or filtered returned success.
+  A truncated reply with a complete-looking read caused a tool attempt
+  and an extra request. Preserve costs while preventing both effects
+  before integrating the spending changes. See `h65-stop-before.log`.
