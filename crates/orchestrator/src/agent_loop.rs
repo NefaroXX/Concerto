@@ -45,7 +45,7 @@ use crate::verify::{VerifierService, VerifySpawner};
 mod output_progress;
 use output_progress::{
     audited_file_changes, continuation_instruction, merge_run_progress, merge_verification,
-    verification_completion_blocker, ProgressFingerprint,
+    successful_calls, unsuccessful_action, verification_completion_blocker, ProgressFingerprint,
 };
 
 /// The single-agent loop driving plan → act → observe → plan cycles.
@@ -697,9 +697,9 @@ impl AgentLoop {
 
             match exit {
                 AgentRunExit::Done(mut output) => {
-                    if let Some(accumulated) = &mut cumulative_progress {
-                        merge_run_progress(accumulated, &output);
-                        output = accumulated.clone();
+                    if let Some(mut accumulated) = cumulative_progress.take() {
+                        merge_run_progress(&mut accumulated, &output);
+                        output = accumulated;
                     }
                     // Truthful completion (ADR-55 §1, completion fix):
                     // `AgentOutput.completion_status` is the single source
@@ -729,8 +729,9 @@ impl AgentLoop {
                             CancellationToken::new(),
                         )
                         .await;
-                    if let Some(accumulated) = &mut cumulative_progress {
-                        merge_run_progress(accumulated, &output);
+                    if let Some(mut accumulated) = cumulative_progress.take() {
+                        merge_run_progress(&mut accumulated, &output);
+                        output = accumulated;
                     }
                     // End-reason persistence (completion-fix): surface the
                     // loop-end reason into the session event log so the next
@@ -767,8 +768,9 @@ impl AgentLoop {
                     partial.completion_status =
                         concerto_core::types::AgentCompletionStatus::AwaitingUser;
                     partial.checkpoint_json = serde_json::to_string(&pending).ok();
-                    if let Some(accumulated) = &mut cumulative_progress {
-                        merge_run_progress(accumulated, &partial);
+                    if let Some(mut accumulated) = cumulative_progress.take() {
+                        merge_run_progress(&mut accumulated, &partial);
+                        partial = accumulated;
                     }
                     self.publish_end_reason(
                         session_id,
@@ -793,8 +795,9 @@ impl AgentLoop {
                             CancellationToken::new(),
                         )
                         .await;
-                    if let Some(accumulated) = &mut cumulative_progress {
-                        merge_run_progress(accumulated, &output);
+                    if let Some(mut accumulated) = cumulative_progress.take() {
+                        merge_run_progress(&mut accumulated, &output);
+                        output = accumulated;
                     }
                     self.publish_end_reason(session_id, "blocked", &reason, cancel.clone());
                     self.persist_run_partial(session_id, &output, cancel.clone()).await;
@@ -1004,7 +1007,8 @@ impl AgentLoop {
         let mut file_changing_tool_count = 0u32;
         let mut files_modified = Vec::new();
         let mut tool_events: Vec<ToolExecutionSummary> = Vec::new();
-        let prior_tool_calls = prior_progress.map_or(0, |output| output.tool_call_count);
+        let prior_successes =
+            prior_progress.map_or(0, |output| successful_calls(&output.tool_events));
         let prior_file_changes = prior_progress.map_or(0, audited_file_changes);
         let mut verification =
             prior_progress.map_or_else(Vec::new, |output| output.verification.clone());
@@ -1345,10 +1349,12 @@ impl AgentLoop {
 
         // Project verification can run arbitrary project commands. Even a
         // turn that touched no files must skip it during inspection.
-        let no_work_attempted = prior_tool_calls == 0
-            && tool_call_count == 0
+        // The report counts attempts. Only successful calls can satisfy the
+        // action requirement or justify running project verification.
+        let successes = prior_successes.saturating_add(successful_calls(&tool_events));
+        let no_successful_work = successes == 0
             && matches!(task.execution_mode, TaskExecutionMode::ActionRequired { .. });
-        let (eval_result, eval_verification) = if self.inspection_only || no_work_attempted {
+        let (eval_result, eval_verification) = if self.inspection_only || no_successful_work {
             (None, Vec::new())
         } else {
             self.state = AgentState::Evaluating;
@@ -1402,9 +1408,9 @@ impl AgentLoop {
         if let Some(exit) = self.decide_exit(
             &task,
             &output,
-            prior_tool_calls.saturating_add(tool_call_count),
+            successes,
             file_changing_tool_count,
-            prior_file_changes,
+            prior_progress,
             &eval_result,
             completed,
             messages,
@@ -2097,13 +2103,13 @@ impl AgentLoop {
         &mut self,
         task: &AgentTask,
         output: &AgentOutput,
-        tool_call_count: u32,
+        successful_calls: u32,
         file_changing_tool_count: u32,
         // Cross-round audited file-changing carry (completion-fix, see
         // `run_once`): the check reconciles with the audited write path, so
         // a write that succeeded in an earlier continuation round is not
         // treated as "no file-changing tool call succeeded".
-        prior_file_changes: u32,
+        prior_progress: Option<&AgentOutput>,
         eval_result: &Option<concerto_core::types::EvalResult>,
         completed: bool,
         messages: Vec<Message>,
@@ -2127,7 +2133,21 @@ impl AgentLoop {
             // The minimum applies to the completed task, across all rounds.
             // A capped round with real progress can continue toward it. Keep
             // the existing no-tools failure for a run that never acted at all.
-            if tool_call_count < min_tool_calls && (completed || tool_call_count == 0) {
+            if successful_calls < min_tool_calls && (completed || successful_calls == 0) {
+                if output.tool_events.iter().any(|event| !event.success)
+                    || prior_progress
+                        .is_some_and(|prior| prior.tool_events.iter().any(|event| !event.success))
+                {
+                    return Ok(Some(AgentRunExit::Blocked {
+                        reason: unsuccessful_action(
+                            output,
+                            prior_progress,
+                            successful_calls,
+                            min_tool_calls,
+                        ),
+                        partial: output.clone(),
+                    }));
+                }
                 return Err(OrchestratorError::ExecutionRequiredButNoTools);
             }
 
@@ -2137,11 +2157,16 @@ impl AgentLoop {
             // cross-round carry and this round's own audited tool counts).
             // The Blocked verdict fires only when BOTH views report zero.
             if file_changing_tool_count == 0
-                && prior_file_changes == 0
+                && prior_progress.is_none_or(|prior| audited_file_changes(prior) == 0)
                 && audited_file_changes(output) == 0
             {
                 return Ok(Some(AgentRunExit::Blocked {
-                    reason: "Action-required task failed: no file-changing tool call succeeded. Text-only provider claims are ignored. Expected filesystem operation \"write\" or \"delete\", or an equivalent file mutation tool. File-changing counting reconciles with the audited write path (round-local and cross-round).".to_string(),
+                    reason: unsuccessful_action(
+                        output,
+                        prior_progress,
+                        successful_calls,
+                        min_tool_calls,
+                    ),
                     partial: output.clone(),
                 }));
             }
@@ -3146,6 +3171,7 @@ impl AgentLoop {
                 correlation_id,
                 timeout_secs,
             }) => {
+                *tool_call_count += 1;
                 // The executor no longer arms an approval timer (requests park
                 // until answered), so this shape is no longer produced by the
                 // live approval flow — it is retained for scripted/test and
@@ -3284,6 +3310,7 @@ impl AgentLoop {
                 .await;
             }
             Err(e) => {
+                *tool_call_count += 1;
                 // Supremacy invariant (item: gate-direct-abort): a gate-proxy
                 // cancellation (in_process/gate_proxy `Cancelled`) is a
                 // documented terminal class — the control flow below is
@@ -9516,9 +9543,9 @@ mod tests {
             .decide_exit(
                 &task,
                 &output,
-                1, // tool_call_count >= min_tool_calls
-                0, // round file-changing counter: zero (the defect scenario)
-                0, // prior rounds carry: zero
+                1,    // tool_call_count >= min_tool_calls
+                0,    // round file-changing counter: zero (the defect scenario)
+                None, // no previous rounds
                 &None,
                 true,
                 Vec::new(),
@@ -9544,7 +9571,7 @@ mod tests {
             input_fingerprint: None,
         }];
         let blocked =
-            loop_.decide_exit(&task, &no_writes, 1, 0, 0, &None, true, Vec::new()).unwrap();
+            loop_.decide_exit(&task, &no_writes, 1, 0, None, &None, true, Vec::new()).unwrap();
         assert!(
             matches!(blocked, Some(AgentRunExit::Blocked { .. })),
             "with no audited mutation the ActionRequired verdict is still Blocked"
@@ -9707,7 +9734,8 @@ mod tests {
         // `new_action_required` carries `require_verification: true`.
         let task = AgentTask::new_action_required(Ulid::new(), "write code to file");
         let output = strict_gate_output(Vec::new());
-        let decision = loop_.decide_exit(&task, &output, 1, 1, 0, &None, true, Vec::new()).unwrap();
+        let decision =
+            loop_.decide_exit(&task, &output, 1, 1, None, &None, true, Vec::new()).unwrap();
         assert!(
             decision.is_none(),
             "flag off: unmet verification contract still proceeds (warn-and-continue)"
@@ -9725,7 +9753,8 @@ mod tests {
         let mut loop_ = make_loop(provider, approval, 4).with_strict_verification_gate(true);
         let task = AgentTask::new_action_required(Ulid::new(), "write code to file");
         let output = strict_gate_output(Vec::new());
-        let decision = loop_.decide_exit(&task, &output, 1, 1, 0, &None, true, Vec::new()).unwrap();
+        let decision =
+            loop_.decide_exit(&task, &output, 1, 1, None, &None, true, Vec::new()).unwrap();
         let reason = match decision {
             Some(AgentRunExit::Blocked { reason, .. }) => reason,
             other => panic!("flag on with an empty ledger must exit Blocked, got {other:?}"),
@@ -9755,7 +9784,8 @@ mod tests {
             VerificationSummary::unavailable("a.rs", "cargo check", "no manifest"),
             VerificationSummary::error("b.py", "py_compile", "spawn failed"),
         ]);
-        let decision = loop_.decide_exit(&task, &output, 1, 1, 0, &None, true, Vec::new()).unwrap();
+        let decision =
+            loop_.decide_exit(&task, &output, 1, 1, None, &None, true, Vec::new()).unwrap();
         let reason = match decision {
             Some(AgentRunExit::Blocked { reason, .. }) => reason,
             other => panic!("unmet ledger must exit Blocked, got {other:?}"),
@@ -9789,7 +9819,8 @@ mod tests {
             VerificationSummary::skipped("b.js", "npm test", "no test script"),
             VerificationSummary::passed("a.rs", "cargo check", "ok"),
         ]);
-        let decision = loop_.decide_exit(&task, &output, 1, 1, 0, &None, true, Vec::new()).unwrap();
+        let decision =
+            loop_.decide_exit(&task, &output, 1, 1, None, &None, true, Vec::new()).unwrap();
         let reason = match decision {
             Some(AgentRunExit::Blocked { reason, .. }) => reason,
             other => panic!("a pass without freshness axes must exit Blocked, got {other:?}"),
@@ -9826,7 +9857,8 @@ mod tests {
             "premise: the record carries the full R2 freshness set"
         );
         let output = fresh_gate_output("hello.html", vec![record]);
-        let decision = loop_.decide_exit(&task, &output, 1, 1, 0, &None, true, Vec::new()).unwrap();
+        let decision =
+            loop_.decide_exit(&task, &output, 1, 1, None, &None, true, Vec::new()).unwrap();
         assert!(
             decision.is_none(),
             "a fresh-passing record satisfies the contract and must proceed"
@@ -9858,12 +9890,14 @@ mod tests {
             fresh_test_record(dir.path(), "hello.html", "test-base#0", vec!["ev-1".to_owned()]);
         // Premise: fresh before the mutation.
         let output = fresh_gate_output("hello.html", vec![record]);
-        let premise = loop_.decide_exit(&task, &output, 1, 1, 0, &None, true, Vec::new()).unwrap();
+        let premise =
+            loop_.decide_exit(&task, &output, 1, 1, None, &None, true, Vec::new()).unwrap();
         assert!(premise.is_none(), "premise: the record is fresh before the mutation");
         // A later audited file-affecting write advances the run clock — the
         // file bytes are untouched, so only the supersession signal fires.
         record_test_write(&mut loop_, dir.path(), &task, "hello.html").await;
-        let decision = loop_.decide_exit(&task, &output, 1, 1, 0, &None, true, Vec::new()).unwrap();
+        let decision =
+            loop_.decide_exit(&task, &output, 1, 1, None, &None, true, Vec::new()).unwrap();
         let reason = match decision {
             Some(AgentRunExit::Blocked { reason, .. }) => reason,
             other => panic!("a superseded pass must exit Blocked, got {other:?}"),
@@ -9903,7 +9937,8 @@ mod tests {
             "premise: without generation the record is display-grade"
         );
         let output = fresh_gate_output("hello.html", vec![record]);
-        let decision = loop_.decide_exit(&task, &output, 1, 1, 0, &None, true, Vec::new()).unwrap();
+        let decision =
+            loop_.decide_exit(&task, &output, 1, 1, None, &None, true, Vec::new()).unwrap();
         let reason = match decision {
             Some(AgentRunExit::Blocked { reason, .. }) => reason,
             other => panic!("a generation-less pass must exit Blocked, got {other:?}"),
@@ -9935,7 +9970,8 @@ mod tests {
         let record =
             fresh_test_record(dir.path(), "hello.html", "other-base#0", vec!["ev-1".to_owned()]);
         let output = fresh_gate_output("hello.html", vec![record]);
-        let decision = loop_.decide_exit(&task, &output, 1, 1, 0, &None, true, Vec::new()).unwrap();
+        let decision =
+            loop_.decide_exit(&task, &output, 1, 1, None, &None, true, Vec::new()).unwrap();
         let reason = match decision {
             Some(AgentRunExit::Blocked { reason, .. }) => reason,
             other => panic!("a foreign-generation pass must exit Blocked, got {other:?}"),
@@ -9971,7 +10007,8 @@ mod tests {
         // only the bytes disagree with the recorded fingerprint.
         std::fs::write(dir.path().join("hello.html"), "<html><body>changed</body></html>\n")
             .expect("external edit written");
-        let decision = loop_.decide_exit(&task, &output, 1, 1, 0, &None, true, Vec::new()).unwrap();
+        let decision =
+            loop_.decide_exit(&task, &output, 1, 1, None, &None, true, Vec::new()).unwrap();
         let reason = match decision {
             Some(AgentRunExit::Blocked { reason, .. }) => reason,
             other => panic!("a fingerprint-mismatched pass must exit Blocked, got {other:?}"),
@@ -9991,7 +10028,8 @@ mod tests {
         let task = AgentTask::new_action_required(Ulid::new(), "write code to file");
         let output =
             strict_gate_output(vec![VerificationSummary::passed("a.rs", "cargo check", "ok")]);
-        let decision = loop_.decide_exit(&task, &output, 1, 1, 0, &None, true, Vec::new()).unwrap();
+        let decision =
+            loop_.decide_exit(&task, &output, 1, 1, None, &None, true, Vec::new()).unwrap();
         assert!(
             decision.is_none(),
             "flag off: even a stale ledger still proceeds (warn-and-continue)"
@@ -10013,7 +10051,8 @@ mod tests {
             ..VerificationSummary::passed("a.rs", "cargo check", "ok")
         };
         let output = strict_gate_output(vec![legacy_pass]);
-        let decision = loop_.decide_exit(&task, &output, 1, 1, 0, &None, true, Vec::new()).unwrap();
+        let decision =
+            loop_.decide_exit(&task, &output, 1, 1, None, &None, true, Vec::new()).unwrap();
         let reason = match decision {
             Some(AgentRunExit::Blocked { reason, .. }) => reason,
             other => panic!("a legacy pass must not satisfy the gate, got {other:?}"),
@@ -10106,7 +10145,8 @@ mod tests {
         );
         // The gate is satisfiable: this ledger proceeds.
         let output = fresh_gate_output("hello.html", records.clone());
-        let decision = loop_.decide_exit(&task, &output, 1, 1, 0, &None, true, Vec::new()).unwrap();
+        let decision =
+            loop_.decide_exit(&task, &output, 1, 1, None, &None, true, Vec::new()).unwrap();
         assert!(
             decision.is_none(),
             "a genuinely fresh sweep record must satisfy the gate end to end"
@@ -10132,7 +10172,8 @@ mod tests {
                 &CancellationToken::new(),
             )
             .await;
-        let decision = loop_.decide_exit(&task, &output, 1, 1, 0, &None, true, Vec::new()).unwrap();
+        let decision =
+            loop_.decide_exit(&task, &output, 1, 1, None, &None, true, Vec::new()).unwrap();
         let reason = match decision {
             Some(AgentRunExit::Blocked { reason, .. }) => reason,
             other => panic!("the mutated ledger must exit Blocked, got {other:?}"),
@@ -10186,12 +10227,14 @@ mod tests {
             records[0]
         );
         let output = fresh_gate_output("page_a.html", records.clone());
-        let premise = loop_.decide_exit(&task, &output, 1, 1, 0, &None, true, Vec::new()).unwrap();
+        let premise =
+            loop_.decide_exit(&task, &output, 1, 1, None, &None, true, Vec::new()).unwrap();
         assert!(premise.is_none(), "premise: the fresh pass satisfies the gate");
         // A later audited write to a DIFFERENT file must not stale the
         // page_a pass (the regression this test pins).
         record_test_write(&mut loop_, root.path(), &task, "page_b.html").await;
-        let decision = loop_.decide_exit(&task, &output, 1, 1, 0, &None, true, Vec::new()).unwrap();
+        let decision =
+            loop_.decide_exit(&task, &output, 1, 1, None, &None, true, Vec::new()).unwrap();
         assert!(decision.is_none(), "an unrelated write must not supersede the page_a pass");
         assert_eq!(
             crate::verify::record_freshness(
@@ -10239,11 +10282,13 @@ mod tests {
         .await;
         assert_eq!(records.len(), 1, "the sweep must check the written file");
         let output = fresh_gate_output("page_a.html", records);
-        let premise = loop_.decide_exit(&task, &output, 1, 1, 0, &None, true, Vec::new()).unwrap();
+        let premise =
+            loop_.decide_exit(&task, &output, 1, 1, None, &None, true, Vec::new()).unwrap();
         assert!(premise.is_none(), "premise: the fresh pass satisfies the gate");
         // A re-write of the SAME file supersedes the earlier pass.
         record_test_write(&mut loop_, root.path(), &task, "page_a.html").await;
-        let decision = loop_.decide_exit(&task, &output, 1, 1, 0, &None, true, Vec::new()).unwrap();
+        let decision =
+            loop_.decide_exit(&task, &output, 1, 1, None, &None, true, Vec::new()).unwrap();
         let reason = match decision {
             Some(AgentRunExit::Blocked { reason, .. }) => reason,
             other => panic!("a same-file rewrite must supersede the pass, got {other:?}"),
@@ -10291,7 +10336,8 @@ mod tests {
         // An executed write to an unrelated path advances the run clock; a
         // workspace-scope record has no single path to survive behind.
         record_test_write(&mut loop_, dir.path(), &task, "page_b.html").await;
-        let decision = loop_.decide_exit(&task, &output, 1, 1, 0, &None, true, Vec::new()).unwrap();
+        let decision =
+            loop_.decide_exit(&task, &output, 1, 1, None, &None, true, Vec::new()).unwrap();
         let reason = match decision {
             Some(AgentRunExit::Blocked { reason, .. }) => reason,
             other => {
@@ -10361,7 +10407,7 @@ mod tests {
             accumulated.verification
         );
         let decision =
-            loop_.decide_exit(&task, &accumulated, 1, 1, 0, &None, true, Vec::new()).unwrap();
+            loop_.decide_exit(&task, &accumulated, 1, 1, None, &None, true, Vec::new()).unwrap();
         assert!(decision.is_none(), "the multi-file ledger must be satisfiable at exit");
         let ledger = loop_.evaluate_gate_ledger(&accumulated);
         assert_eq!(
@@ -10379,7 +10425,8 @@ mod tests {
         let mut loop_ = make_loop(provider, approval, 4).with_strict_verification_gate(true);
         let task = AgentTask::new(Ulid::new(), "say something");
         let output = strict_gate_output(Vec::new());
-        let decision = loop_.decide_exit(&task, &output, 0, 0, 0, &None, true, Vec::new()).unwrap();
+        let decision =
+            loop_.decide_exit(&task, &output, 0, 0, None, &None, true, Vec::new()).unwrap();
         assert!(decision.is_none(), "the gate is scoped to the action-required path only");
     }
 
@@ -10397,7 +10444,8 @@ mod tests {
             TaskExecutionMode::ActionRequired { min_tool_calls: 1, require_verification: false },
         );
         let output = strict_gate_output(Vec::new());
-        let decision = loop_.decide_exit(&task, &output, 1, 1, 0, &None, true, Vec::new()).unwrap();
+        let decision =
+            loop_.decide_exit(&task, &output, 1, 1, None, &None, true, Vec::new()).unwrap();
         assert!(decision.is_none(), "the gate only enforces a contract the task itself required");
     }
 
@@ -10484,6 +10532,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn failed_call_after_a_write_keeps_progress_without_meeting_the_minimum() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = ToolCall {
+            id: "missing".into(),
+            name: "filesystem".into(),
+            arguments: serde_json::json!({"operation":"read","path":"missing.txt"}),
+            ..Default::default()
+        };
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![completion_test_write("first.txt", "one")],
+            vec![missing],
+            vec![],
+        ]));
+        let mut loop_ = make_loop_with_fs_tool(
+            dir.path(),
+            provider,
+            Arc::new(ApprovalTestHarness::always_approve()),
+            1,
+        );
+        let task = AgentTask::new_with_execution_mode(
+            Ulid::new(),
+            "perform two successful operations",
+            TaskExecutionMode::ActionRequired { min_tool_calls: 2, require_verification: false },
+        );
+        let output = loop_.run(task, CancellationToken::new()).await.unwrap();
+        assert_eq!(output.completion_status, concerto_core::types::AgentCompletionStatus::Partial);
+        assert_eq!(output.tool_call_count, 2);
+        assert_eq!(output.tool_events.len(), 2);
+        assert!(output.tool_events[0].success);
+        assert!(!output.tool_events[1].success);
+        assert_eq!(output.files_modified.len(), 1);
+        assert_eq!(std::fs::read_to_string(dir.path().join("first.txt")).unwrap(), "one");
     }
 
     #[tokio::test]

@@ -2059,3 +2059,54 @@ async fn inspection_pattern_search_only_sends_matching_visible_lines() {
     }
     fixture.assert_no_requests();
 }
+
+#[tokio::test]
+async fn failed_tools_are_counted_and_conflicts_give_recovery_instructions() {
+    for inspection in [false, true] {
+        let input = if inspection {
+            json!({"operation":"read", "path":"missing.txt"})
+        } else {
+            json!({"operation":"write", "path":"note.txt", "content":"replacement",
+                "expected_content_hash":"0".repeat(64)})
+        };
+        let fixture = Fixture::scripted(Some(tool_stream("filesystem", input))).await;
+        let path = fixture.project.join("note.txt");
+        std::fs::write(&path, "changed outside this run").unwrap();
+        let report = fixture.root.path().join("report.json");
+        let mut args = vec![
+            "run",
+            "--new",
+            "--json",
+            "--report-path",
+            report.to_str().unwrap(),
+            "--timeout",
+            "20",
+        ];
+        if inspection {
+            args.extend(["--read-only", "Read missing.txt."]);
+        } else {
+            args.extend(["--approvals", "auto", "Replace note.txt."]);
+        }
+        let result = fixture.json(&args, if inspection { 0 } else { 4 }).await;
+        assert_eq!(result["tool_call_count"], 1, "{result}");
+        assert_eq!(result["files_modified"], json!([]));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "changed outside this run");
+        let saved: Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+        assert_eq!(saved["tool_call_count"], 1);
+        assert_eq!(saved["tool_calls"].as_array().unwrap().len(), 1);
+        assert_eq!(saved["tool_calls"][0]["success"], false);
+        if !inspection {
+            assert_eq!(result["status"], "blocked");
+            assert_eq!(saved["tool_calls"][0]["failure"]["code"], "workspace.conflict");
+            let message = result["final_message"].as_str().unwrap();
+            assert!(
+                message.contains("workspace.conflict") && message.contains("read"),
+                "{message}"
+            );
+            assert!(
+                !message.contains("--read-only") && !message.contains("zero tool"),
+                "{message}"
+            );
+        }
+    }
+}
