@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Attach up to eight project files or line ranges with `run --file`.
+  Enforce read permissions before inference and report the selected
+  revisions without copying the file bodies into subsequent turns.
 - Search project text or paths recursively under the user's file policy.
   The CLI also supports provider-free recursive search and line selection.
   Results report skipped files and incomplete searches.

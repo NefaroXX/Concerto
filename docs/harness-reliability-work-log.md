@@ -4313,3 +4313,46 @@ configuration writer correctly rejecting a project-sourced profile.
 - Both supply-chain checks and complete audit validation passed. Compared
   all 68 duplicate-version warnings with H58. No differences or added
   exceptions. Compiler warnings remained fatal.
+
+### GitHub integration
+
+- The replacement native macOS job `156847034402` succeeded. Reviewed
+  [#390](https://github.com/NefaroXX/Concerto/pull/390) with 12 passing
+  checks and merged H52 and H53 into `dev` at `11aaeb8`. Verified both
+  parents and exact tree equality. Watching post-merge CI.
+- Opened [#391](https://github.com/NefaroXX/Concerto/pull/391) for the
+  governed line reads and recursive search at `4fc5501`. H57, H58 and
+  H60 are verified on topic branches behind that change.
+
+## 2026-12-21 — H56, explicit project context for a single turn
+
+- Added `run --file PATH[#L12-L23]` to work, inspection, plan and
+  coordinator turns. Resolve all reads through the authorized executor,
+  including its audit log. Reject invalid paths, duplicate selections,
+  incomplete ranges, output collisions, binary files and excessive sizes.
+  Limit each request to eight selections, 64 KiB of text and 96 KiB
+  after encoding. Any failed selection blocks the entire submission.
+- Keep untrusted data separate from the task, approval parser, checkpoint
+  and durable conversation. Report the path, full content revision, byte
+  count and line numbers. A model can still quote or act on the text.
+- Fixed a moved path in the new coordinator test during compilation.
+  All 49 focused tests passed in `h56-focused3.log`. The explicit
+  denial test covers inspection, planning and work with automatic
+  approvals, including the filesystem audit row in each mode.
+- An isolated CLI and loopback provider received one 29-byte CRLF line
+  and one 11-byte whole file exactly once. The marker was absent from
+  stdout JSON, the report, progress stream, session files and the next
+  resumed request. A missing file, short range, outside link, report
+  collision and denied read produced no further provider requests
+  (`h56-after2.log`).
+
+### H56 verification
+
+- `d9eff82` passed all 18 stages in `h56-ci`. Verified 886 source and
+  configuration inputs. Rust reported 6,369 passed, zero failed and 17
+  ignored. All 65 benchmark cases across nine targets and all 13 Python
+  tests passed. Both standalone frontends, the workspace, launcher,
+  cache checks and four WASM builds passed.
+- Denied compiler and Clippy warnings. Both supply-chain gates and the
+  complete audit check passed. Compared the 68 duplicate-version
+  diagnostics with H60 and found no changes. No exception was added.

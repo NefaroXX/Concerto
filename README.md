@@ -319,7 +319,7 @@ status code an external orchestrator can branch on
 ```bash
 concerto run [PROMPT] [-p|--project DIR] [-m|--multi-agent] [-f|--fast] \
     [--new | --resume ID|active] [--provider ID] [--model MODEL] \
-    [--read-only | --plan] \
+    [--read-only | --plan] [--file PATH]... \
     [--json] [--approvals deny|auto] [--timeout SECS] [--run-id LABEL] \
     [--events-json PATH] [--report-path FILE]
 ```
@@ -343,6 +343,11 @@ concerto sessions list --json
 Use `--resume active` to require a current session. A missing session, wrong
 project or unreadable history stops the run before a provider request.
 See [session commands](docs/cli-settings.md#session-selection) for details.
+
+**Selecting context.** Use `--file` once per project file or line range.
+For example, `concerto run --read-only --file 'Cargo.toml#L1-L15' --file README.md "Compare the project metadata"`.
+The selected text goes to the model for this turn under the project's
+read policy. See [file limits and privacy](docs/cli-settings.md#attaching-project-files).
 
 **Inspecting a project.** Use `run --read-only` for questions or `run --plan`
 for an advisory proposal. Both allow recursive text and path searches,
