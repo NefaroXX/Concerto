@@ -53,6 +53,12 @@ passing repository tests alone does not close a finding.
 | H41 | P1 | Settings CLI fixtures use XDG isolation on macOS, where application paths resolve to the real profile | Fixed and verified on Linux, published with H40 (`91bf006`); macOS hazard source-confirmed, portable coverage not claimed |
 | H42 | P1 | December security scan rejects vulnerable Wasmtime/serde_json and two yanked dependencies | Merged via PR #383. All 18 local stages, 12 PR jobs and 14 post-merge jobs passed |
 | H43 | P1 | An invalid archived turn can discard all recent specialist context | Merged via [PR #384](https://github.com/NefaroXX/Concerto/pull/384) as `64dc6da`. All 18 local stages, 12 PR jobs and 14 post-merge jobs passed |
+| H44 | P1 | The shared runtime accepts a session from another project and can proceed when durable context fails to load | Fixed, focused tests passed |
+| H45 | P1 | Automation cannot isolate a fresh conversation or pin a follow-up to a known session | Implemented, focused tests passed |
+| H46 | P0 | Starting an agent round silently stashes tracked edits throughout the worktree, including outside a nested project | Fixed, focused tests passed |
+| H47 | P1 | An unknown default model can send a prompt to the first configured provider | Reproduced with a loopback endpoint |
+| H48 | P1 | A single-agent informational task can retry prose 25 times and still demand a file change | Reproduced with a loopback endpoint |
+| H49 | P0 | The native shell drops capture completeness, preventing verification of successful edits | Reproduced through the CLI and audit log |
 
 As of 2026-12-21, H01–H41 and R4/R5/R6 are
 integrated through PR #381 (`bf1c23c`), with review evidence integrated by
@@ -3796,3 +3802,88 @@ Branch: `fix/harness-headless-history` (HEAD `34a09ee` before this change).
   WASM guests, 65 benchmark cases, palette check and 13 Python tests.
   Rechecked 870 input hashes and compared all 68 duplicate-version warnings
   with H43. No warning changed. Logs use `target/harness-reliability/deps-dec21-ci-*`.
+
+## 2026-12-21 — Competitive harness review
+
+[PR #385](https://github.com/NefaroXX/Concerto/pull/385) merged as `d492944`.
+All 12 PR jobs and 14 post-merge jobs passed. The next pass tracks complete
+user workflows in the [harness review](harness-review.md).
+
+- H44. The persistent wrapper reads history before checking the session's
+  project. The runner checks existence, repeats the history read and logs
+  assembly errors as warnings. The active mapping can also change between
+  the two lookups.
+- H45. `run` implicitly follows the active conversation. The existing
+  `sessions resume` command changes the active project and starts the TUI.
+  A batch job needs a way to read and append to one conversation without
+  redirecting the next interactive prompt.
+
+## 2026-12-21 — H46, preserve work in progress
+
+- An isolated provider probe nested inside a larger checkout triggered a
+  repository-wide `git stash push`. Restored all 11 tracked files from the
+  exact stash and verified a byte-identical diff. Both new files remained
+  intact. Discarded the test result from the changing checkout.
+- A separate disposable Git repository reproduced the issue before the fix.
+  Its nested-project test failed because the index, working files and stash
+  list changed without any requested edit.
+- Run startup now checks for Git history with a bounded, cancellable probe.
+  The existing acknowledgement and audit path remains for missing history.
+  Explicit Git snapshots preserve the index and worktree, reject nested
+  projects and clean trees, and restore by object ID. They keep the stash
+  available for recovery. See [ADR-82](adrs/ADR-82-harness-contract-surface.md).
+- The provider probe also separated two cases for H47. A configured extra
+  model reached the endpoint under the correct name. An unknown default
+  model was sent to the first endpoint too. H48 showed that requesting a
+  simple explanation in forced single-agent mode retried 25 times, then
+  returned an error with no session ID. Preserve the mandatory evidence
+  rules on real work while addressing these findings.
+
+## 2026-12-21 — H44–H46 focused verification
+
+- SQLite checks ownership in the same statement as activation and detects
+  inconsistent mappings. The shared runtime pins a validated session before
+  reading its history. The terminal and desktop controller no longer reads
+  the same history before handing the turn to the runner. Cancellation,
+  lookup and history errors stop preparation.
+- Added `run --new`, `run --resume ID` and `run --resume active`. Headless
+  commands preserve the active project. `sessions list --json` reports
+  selection and metadata. `sessions show ID --json` exposes message roles
+  and content. A literal prompt can follow `--`.
+- The original SQLite test rejected the implementation's acceptance of a
+  foreign session. The replacement passed all 223 session tests at that
+  point. The expanded set passed 30 focused tests, including the real CLI,
+  a project switch mid-turn, malformed history, a legacy foreign mapping,
+  staged and unstaged work, overlapping stash labels and restore conflicts.
+  Logs are under `target/harness-reliability/h44-*` and `h46-*`.
+
+## 2026-12-21 — H49, native verification
+
+- A loopback provider issued a real filesystem write. A Makefile checked the
+  contents and exited zero. SQLite recorded `ExecutionSucceeded` for
+  `make test`, yet the CLI returned `blocked` with exit 4. The profile-based
+  shell included `complete` in its result while the native process tool
+  discarded it. The evaluator correctly refused to certify missing evidence.
+- Both shell paths now use a single conversion from `ProcessOutput`. Keep
+  the evaluator's rejection of incomplete or missing capture status.
+- All five focused tests passed. The same edit with complete output returned
+  `done` and exit 0. With a four-byte limit, the successful command returned
+  incomplete evidence and the task stayed `blocked` with exit 4. Each
+  follow-up saw the original typed tool result exactly once. The fixture
+  uses a real CLI process, isolated Git repository and a loopback provider.
+  See `target/harness-reliability/h49-focused.log`.
+
+## 2026-12-21 — H44–H46 and H49 verification
+
+- Saved the worktree protection in `c877445`, session binding in `97b95bc`,
+  native verification in `164172d` and headless controls in `d6c5ebc`. After
+  recovery and commit, removed only the probe's stash after checking its
+  object ID and verified that the unrelated stash remained intact.
+- All 18 local stages passed under Rust 1.96.0, with compiler and Clippy
+  warnings denied. The workspace passed 6,268 tests, with zero failures and
+  17 ignored across 87 groups. The launcher, CLI, desktop, WASM, palette,
+  cache, 65 benchmark cases and 13 Python tests all passed.
+- Both supply-chain checks and the complete audit validator passed. Audited
+  1,078 packages. Compared all 68 duplicate-version warnings with the prior
+  scan. The H28 set is unchanged. Rechecked all 871 build and test inputs.
+  Local records use `target/harness-reliability/h44-h49-ci-*`.
