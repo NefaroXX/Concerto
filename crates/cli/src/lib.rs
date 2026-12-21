@@ -104,6 +104,13 @@ pub fn run_cli(
     reconfigure: bool,
     reduced_motion: Option<bool>,
 ) -> anyhow::Result<()> {
+    // SQLCipher can initialize libcrypto even for a plaintext session. Let
+    // rust-openssl initialize it first (NO_ATEXIT on OpenSSL >= 1.1.1b).
+    // Otherwise global cleanup can race a worker's thread-local destructor
+    // when the CLI exits, even after a successful database close.
+    #[cfg(target_os = "linux")]
+    openssl::init();
+
     let remaining: Vec<String> = std::env::args().skip(1).collect();
     run_cli_inner(multi_agent, fast, reconfigure, reduced_motion, &remaining)
 }

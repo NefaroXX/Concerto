@@ -220,6 +220,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   policy and extension toggles on discard. Keep the draft and show an error
   if validation or publication fails. Spending caps must be positive and
   finite. Omit the cap to leave spending unlimited.
+- Prevent an intermittent Linux CLI crash after printing a session error.
+  Headless runs now drain the session database before runtime shutdown,
+  with bounded waits for stalled workers.
 - Reject missing or incompatible provider selections before inference.
   Single-agent and coordinator runs use the same model selection, including
   alternate models with different tool capabilities.

@@ -45,3 +45,7 @@ concerto-mcp = { path = "../mcp", version = "0.1.0" }
 toml = { workspace = true }
 
 tempfile = "3"
+
+# Initialize before SQLCipher can register process cleanup on a worker.
+[target.'cfg(target_os = "linux")'.dependencies]
+openssl = "0.10"

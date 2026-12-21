@@ -370,7 +370,10 @@ While the agent is running, Ctrl+C or Unix SIGTERM reports `cancelled` (exit
 130 or 143). The CLI requests cancellation and gives the runner up to ten
 seconds to settle usage, flush history and close the recorders. The stop
 reason wins even if the runner finishes during cleanup. Startup, blocking
-system calls and final output can add wall time.
+system calls and final output can add wall time. After settling the run, the
+CLI allows up to one second for the session database to close and one second
+for runtime workers to finish. A database close timeout warns on stderr
+without changing the result.
 
 Use the returned `session_id` to inspect the correct conversation with
 `concerto sessions show ID --json`. The ID stays null if startup did not

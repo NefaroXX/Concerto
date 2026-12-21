@@ -1244,6 +1244,28 @@ async fn detached_run_resumes_by_id_without_steering_another_conversation() {
     assert!(!fixture.root.path().join("data/concerto/projects.json").exists());
 }
 
+// A valid JSON error can still be followed by a signal during native
+// teardown. Require the actual exit status and an immediately reusable DB.
+#[tokio::test]
+async fn rejected_runs_exit_cleanly_and_leave_the_database_reusable() {
+    let mut fixture = Fixture::new().await;
+    let missing = ulid::Ulid::new().to_string();
+    for selector in [missing.as_str(), "active", missing.as_str()] {
+        let result = fixture
+            .command(&["run", "--resume", selector, "--json", "--timeout", "5", "Continue"], 1)
+            .await;
+        let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["status"], "error");
+        assert!(report["session_id"].is_null());
+        assert!(report["final_message"].as_str().unwrap().contains("session not found"));
+        assert!(result.stderr.is_empty(), "{}", String::from_utf8_lossy(&result.stderr));
+    }
+    fixture.assert_no_requests();
+    let id = fixture.seed(&[history_message("User", OBLIGATION.into())]).await;
+    let state = fixture.json(&["sessions", "list", "--json"], 0).await;
+    assert_eq!(state["active_session_id"], id.to_string());
+}
+
 #[tokio::test]
 async fn rejected_selection_and_unreadable_history_stop_before_provider_or_project_mutation() {
     let mut fixture = Fixture::new().await;

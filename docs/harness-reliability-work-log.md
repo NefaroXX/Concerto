@@ -4240,6 +4240,32 @@ user workflows in the [harness review](harness-review.md).
   run summary and distinguish successful calls from failed attempts.
   These follow-ups are separate from the #391 branch.
 
+### H68, reliable CLI shutdown and portable search tests
+
+- Investigated both failures on #391. On Linux the missing-session command
+  printed a valid error and then aborted. A second isolated run reproduced a
+  segmentation fault on invocation 1,713. The main thread was in OpenSSL
+  process cleanup and another thread was still in libcrypto teardown.
+- Initialize OpenSSL before SQLCipher in the Linux CLI. The existing
+  rust-openssl binding requests no exit handler on OpenSSL 1.1.1b and newer.
+  No package version changed. Explicitly close the primary session pool
+  under the data lock and bound both pool and worker shutdown.
+- The patched binary completed 3,000 missing-ID probes under allocator
+  stress, 1,500 missing-active probes and 500 session listings. Require
+  the actual exit code, valid output and a reusable store. An empty WAL
+  occasionally remained after a normal exit, so its presence alone cannot
+  identify a crash. A separate test holds a checked-out connection and
+  checks that closing waits for it and stops new clients.
+- On macOS, the original fixture failed at file creation with an illegal
+  byte sequence. Exercise the replacement character and backslash on Unix
+  and check both colliding directory entries together on Linux. The raw
+  byte spelling must never open the other file.
+
+- The local Linux run passed 6,356 workspace tests with 17 ignored,
+  formatting, warnings-denied Clippy, both supply-chain checks, workspace,
+  desktop, CLI and WASM builds, plus the launcher and cache probes.
+  The macOS fixture still needs a native runner.
+
 ### H55 verification
 
 - Saved `1bd0c01`. All 18 stages passed on 883 verified inputs. Counted

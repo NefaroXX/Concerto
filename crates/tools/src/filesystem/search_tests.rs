@@ -152,13 +152,35 @@ async fn recursive_search_never_scans_a_partial_directory() {
     assert!(f.policy.calls.lock().unwrap().iter().all(|(op, _)| op != "read"));
 }
 
+// Linux permits both raw bytes and the literal replacement character in
+// the same directory. Neither entry can be opened by the ambiguous name.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn recursive_search_never_aliases_invalid_bytes_to_a_different_file() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let f = Fixture::new(SearchPolicy::default());
+    let raw = f.dir.path().join(std::ffi::OsStr::from_bytes(b"a\xff"));
+    std::fs::write(raw, "needle hidden").unwrap();
+    f.put("a\u{fffd}", "needle other");
+    let data = f.search(json!({})).await.unwrap();
+    assert_eq!(data["complete"], false);
+    assert_eq!(data["skipped"], 2);
+    assert_eq!(data["matches"], json!([]));
+    assert!(f.policy.calls.lock().unwrap().iter().all(|(op, _)| op != "read"));
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn recursive_search_counts_names_that_cannot_be_addressed() {
     use std::os::unix::ffi::OsStrExt;
     let f = Fixture::new(SearchPolicy::default());
-    let path = f.dir.path().join(std::ffi::OsStr::from_bytes(b"a\xff"));
-    std::fs::write(path, "needle").unwrap();
+    // Some Unix filesystems reject invalid bytes at creation. Exercise
+    // the lossy directory-listing spelling there as well, without needing
+    // the disk to support a non-UTF-8 name.
+    let lossy = std::ffi::OsStr::from_bytes(b"a\xff").to_string_lossy();
+    assert_eq!(lossy, "a\u{fffd}");
+    f.put(&lossy, "needle");
     f.put("weird\\name", "needle");
     f.put("ordinary", "needle");
     let data = f.search(json!({})).await.unwrap();
