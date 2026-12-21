@@ -32,7 +32,6 @@ use concerto_core::traits::approval::ApprovalDecision;
 use concerto_core::traits::policy::AuditEntry;
 use concerto_core::traits::provider::CompletionStream;
 use concerto_core::traits::tool::Tool;
-use concerto_core::transcript::GateLabels;
 use concerto_core::types::{
     CapabilitySet, CompletionChunk, CompletionRequest, TokenBudget, ToolCall, ToolOutput,
 };
@@ -493,11 +492,6 @@ async fn stage_tracker_supervised_spawn_failure_does_not_publish_complete() {
     let mut receiver = bus.subscribe();
     let session_id = Ulid::new();
     let task_id = TaskId::new();
-    let services = make_services(bus.clone());
-    let store: Arc<dyn SessionStore> = Arc::new(super::EventRecorderStore::new());
-    let event_recorder = start_event_recorder(&bus, store.clone(), session_id);
-    let transcript_recorder =
-        start_transcript_recorder(&bus, store, session_id, GateLabels::default());
     let stage_tracker = Arc::new(Mutex::new(StageTracker::new(bus.clone(), session_id, task_id)));
     stage_tracker.lock().unwrap_or_else(|error| error.into_inner()).set(RunStage::Execute);
     let policy = Arc::new(SimplePolicyEngine::new(Vec::new(), Arc::new(TestAudit)));
@@ -524,32 +518,24 @@ async fn stage_tracker_supervised_spawn_failure_does_not_publish_complete() {
         binary: directory.path().join("missing-agent-process"),
         project_root: directory.path().to_path_buf(),
         session_id,
-        tasks: vec![("worker".into(), "complete the task".into())],
+        executor: make_executor(),
+        providers: vec![],
         plan_id: None,
         spawn_env: Vec::new(),
     };
-    let output = tokio::time::timeout(
+    let mut task =
+        concerto_core::types::SubTask::new(session_id, AgentId::new("worker"), "complete the task");
+    task.id = task_id;
+    let context =
+        AgentContext::new(SessionContext::new(session_id, directory.path().to_path_buf()));
+    let assignment = supervised_dispatch::Assignment::fixture(&run, task.role.clone());
+    let outcome = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        drive_supervised_run(
-            run,
-            &services,
-            &stage_tracker,
-            None,
-            task_id,
-            transcript_recorder,
-            event_recorder,
-            CancellationToken::new(),
-        ),
+        assignment.execute(&task, &context, &CancellationToken::new()),
     )
     .await
-    .expect("a failed spawn settles without waiting for the run budget")
-    .expect("a failed spawn returns a partial output");
-    assert!(
-        output.recording_integrity.as_ref().is_some_and(|health| health.is_complete()),
-        "the supervised runtime reports complete recording independently of failed work"
-    );
-    assert_eq!(output.completion_status, AgentCompletionStatus::Partial);
-    assert!(output.final_message.contains("failed agents: worker"));
+    .expect("a failed spawn settles without waiting for the run budget");
+    assert!(matches!(outcome, Err(OrchestratorError::Unrecoverable { .. })));
     assert_eq!(drain_stage_events(&mut receiver, session_id), [RunStage::Execute]);
     pool.close().await;
 }

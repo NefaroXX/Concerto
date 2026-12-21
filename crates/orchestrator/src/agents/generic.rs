@@ -32,6 +32,7 @@
 //! the coordinator's existing snapshot path keeps working.
 
 mod freeform;
+pub(crate) mod mail;
 mod prompt;
 pub(crate) mod verification;
 
@@ -90,6 +91,7 @@ const MAX_REVIEW_TOTAL_CHARS: usize = 24_000;
 
 /// A specialist whose behavior is defined entirely by configuration.
 pub struct GenericSpecialistAgent {
+    peers: Arc<Vec<String>>,
     id: AgentId,
     name: String,
     stage: Option<AgentStage>,
@@ -152,6 +154,7 @@ impl GenericSpecialistAgent {
         cap_config: AgentCapabilities,
     ) -> Self {
         Self {
+            peers: Arc::default(),
             id,
             name,
             stage,
@@ -1382,7 +1385,11 @@ impl GenericSpecialistAgent {
             },
         );
 
-        let prompt = self.build_prompt(task, &context).await;
+        let mut prompt = self.build_prompt(task, &context).await;
+        let mailbox = self.mailbox(&context, task);
+        if let Some(inbox) = &mailbox {
+            inbox.inject(&mut prompt, &cancel).await;
+        }
         let tool_def = ToolDefinition {
             name: contract.tool_name.into(),
             description: contract.tool_description.into(),
@@ -1420,6 +1427,10 @@ impl GenericSpecialistAgent {
                     .filter(|definition| definition.name != contract.tool_name),
             );
         }
+        if let Some(inbox) = &mailbox {
+            inbox.advertise(&mut investigate_tools);
+        }
+        let has_executor_tools = has_executor_tools || mailbox.is_some();
         investigate_tools.push(tool_def.clone());
         let start = std::time::Instant::now();
         // H39b: restored prior turns lead the conversation; the current task
@@ -1600,6 +1611,12 @@ impl GenericSpecialistAgent {
                 });
 
                 for tool_call in tool_calls {
+                    if let Some(inbox) = &mailbox {
+                        if let Some(reply) = inbox.handle(&tool_call, &cancel).await {
+                            messages.push(reply);
+                            continue;
+                        }
+                    }
                     if tool_call.name == contract.tool_name {
                         // A real submission attempt through the contract tool.
                         tool_call_count = tool_call_count.saturating_add(1);

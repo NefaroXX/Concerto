@@ -147,6 +147,22 @@ fn register_seeded_agents(
     // manual/test construction paths keeps runner detection unprofiled.
     shell_profile: Option<ShellProfileConfig>,
 ) {
+    // Native eval agents never enter a model turn and cannot read mail.
+    let is_validator = |cfg: &CustomAgentConfig| {
+        let stage = cfg.stage.as_ref();
+        facade
+            .and_then(|f| stage.and_then(|tag| f.stage_kind(tag.as_str())))
+            .map(|kind| kind == StageKind::Acceptance)
+            .unwrap_or_else(|| stage.is_some_and(AgentStage::is_validate))
+    };
+    let mut peers: Vec<_> = merged
+        .iter()
+        .filter(|(id, cfg)| !cfg.disabled && id.as_str() != "coordinator" && !is_validator(cfg))
+        .map(|(id, _)| id.to_string())
+        .collect();
+    peers.sort();
+    let peers = Arc::new(peers);
+    registry.peers = peers.clone();
     for (id, cfg) in merged {
         if cfg.disabled || id.as_str() == "coordinator" {
             continue;
@@ -186,14 +202,8 @@ fn register_seeded_agents(
         // behaves the same. Without a facade (tests, manual registries) the
         // legacy tag classification is kept, byte-identical on the default
         // `standard` blueprint.
-        let is_verify_stage = facade
-            .and_then(|facade| {
-                stage
-                    .as_ref()
-                    .and_then(|tag| facade.stage_kind(tag.as_str()))
-                    .map(|kind| kind == StageKind::Acceptance)
-            })
-            .unwrap_or_else(|| stage.as_ref().is_some_and(AgentStage::is_validate));
+        let is_verify_stage = is_validator(cfg);
+        let peer_ids = peers.clone();
         let skills = skills_section.to_string();
         let environment_card = environment_card.to_string();
         let executor_owned = executor.clone();
@@ -270,6 +280,7 @@ fn register_seeded_agents(
                     capabilities.clone(),
                 )
                 .with_output_mode(output_mode)
+                .with_peers(peer_ids.clone())
                 .with_skills_section(&skills)
                 .with_environment_card(&environment_card)
                 .with_shared_verifier(verifier.clone())
@@ -286,6 +297,7 @@ pub type AgentRebuildFactory =
 
 /// Maps agent IDs to their registered implementations.
 pub struct AgentRegistry {
+    pub(crate) peers: Arc<Vec<String>>,
     agents: HashMap<AgentId, Arc<dyn ExpertAgent>>,
     verifier: crate::verify::SharedVerifier,
     /// Per-role rebuild factories (ADR-45 tier 1b): reconstruct the same
@@ -305,6 +317,7 @@ impl AgentRegistry {
     pub fn new() -> Self {
         Self {
             agents: HashMap::new(),
+            peers: Arc::default(),
             verifier: crate::verify::SharedVerifier::default(),
             factories: HashMap::new(),
             configs: HashMap::new(),

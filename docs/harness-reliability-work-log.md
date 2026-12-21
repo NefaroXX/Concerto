@@ -4641,3 +4641,148 @@ configuration writer correctly rejecting a project-sourced profile.
   with 91 unviable, no misses and no timeouts. Merged into dev at
   `11c3ec1`. The native write-version checks passed on Linux, macOS
   and Windows. This platform result applies to #391.
+
+### H71 agent scheduling and ownership
+
+- #392 merged at `b597de8`. The PR and post-merge checks passed.
+- [Collaboration delivery plan](agent-collaboration-plan.md) records the
+  work order and acceptance criteria. Graph workers now release dependents
+  on settlement. Each active specialist owns one history stream. Writers
+  reserve declared artifact paths, including ancestor paths, and an unknown
+  write set excludes other writers. These reservations coordinate tasks.
+  The policy engine and write gate still govern actual tool calls.
+- Admission respects remaining dispatch capacity. Failure drains siblings
+  before a possible takeover. Cancellation, pending steering and terminal
+  errors stop admission while already-started work settles. Restoring a
+  checkpoint resets interrupted workers to pending.
+- Orchestrator library tests passed 2,013 with one ignored. A notification
+  fixture makes one root wait for another root's dependent. A three-root
+  test with a single dispatch checks the restored queue. Path tests cover
+  owner, ancestor, absolute, relative and uncertain claims.
+
+### H72 independent checks
+
+- With the existing strict gate enabled, changed multi-agent work now
+  schedules a final review and test run from distinct non-writing peers.
+  This includes coordinator-decided work that actually changed files.
+  Eligibility follows the configured stage kinds and coverage. A review
+  requires a structured pass without major or critical findings. The
+  validator must supply current project test evidence from the native
+  verification ledger. Neither check can use a timeline reuse result.
+- Missing participants, rejected review, stale evidence or a workspace
+  change during checks hold completion. Feedback is attached to the
+  author's continuation. The guarantee concerns distinct agent identities,
+  which can share an underlying provider or model.
+- The orchestrator library passed 2,015 tests with one ignored. The new
+  Unix Makefile fixture exercised a passing check, rejected review and
+  stale check. The configured gate stays opt-in.
+
+### H73 peer communication
+
+- Added session migration 046 for run-scoped advisory mail. Registered
+  model-driven specialists can send a note, support or objection to a
+  specific peer. The latest eight messages are injected at dispatch and
+  peers can page back during execution. Opposing positions by different
+  senders on the same topic are marked contested.
+- The runtime supplies sender, task, run and session. Notes are separate
+  from evidence, approvals and model usage. Duplicate messages from the
+  same task are suppressed. Each recipient can receive 128 notes per run.
+- Orchestrator library tests passed 2,016 with one ignored. The file-backed
+  SQLite fixture closed and reopened the database, then checked conflict
+  flags, recipient, run and session isolation, forged sender rejection,
+  prompt escaping, cancellation, quota, pagination and session deletion.
+
+### H74 supervised assignments
+
+- Removed the early broadcast of one root objective to all child processes.
+  Supervision runs freeform execution assignments under the same coordinator
+  that owns the graph, policy decisions, checks, budget and completion.
+  Planning, structured agents, native validators and explicit provider
+  rebuilds remain in process. A missing worker binary or a provider that
+  cannot be reconstructed produces a warning and uses the local runner.
+- A private assignment file carries the scope, original task ID, session,
+  dependencies, handoffs and peer inbox. The parent restricts IPC tool
+  discovery and execution to the assignment. Children can send and refresh
+  peer notes through the parent. The parent checks the result ID and
+  requires a bounded result file even on a clean child exit. The child
+  cannot supply the final verification ledger.
+- The runner harvests raw child turns and usage before cancellation returns.
+  Child crash replay is disabled on this path. The coordinator owns recovery.
+  IPC handlers drain before the supervisor writes its shutdown checkpoint.
+- The orchestrator suite passed 2,126 tests with three ignored before the
+  final handler-drain edit. The real worker integration exercised a gated
+  write with the assigned task and session IDs. The offline CLI comparison
+  after the edit confirmed exact edits, independent checks and message
+  delivery across the process boundary. Full workspace checks follow.
+
+### H75 coordinator scheduling and coverage
+
+- A standalone `declare_obligations` call can release a graph with
+  `schedule: true`. Omitting `after` still chains work. Explicit `after: []`
+  creates an independent root. Invalid edges, malformed artifact lists
+  and duplicate open assignments fail before graph mutation.
+- With `flexible_owner: true` a busy owner's work may move to a free
+  specialist at declaration time. Coverage, effective permissions, output
+  mode and validation behavior must match. Every graph dispatch checks
+  policy against the actual owner. An unwired coordinator fails closed.
+- An existing replan fixture omitted the policy engine. It now explicitly
+  allows its mock assignments. A separate denial test verifies that no
+  specialist runs without authorization. The orchestrator library passed
+  2,019 tests with one ignored. Warnings-denied orchestrator Clippy and
+  workspace formatting passed.
+
+### H76 offline team comparison
+
+The Linux build job runs `scripts/collaboration-benchmark.py` on workspace
+binaries. All eight cases passed locally. Each team reviewer received the
+writer's note and read the corrected source. All four stale edits produced
+the expected tool rejection before a reread and successful correction.
+Every run preserved the unrelated line and passed a separate offline Cargo
+test covering negative, zero and positive inputs. Ruff checks passed.
+
+| Execution path | Clean requests | Stale requests | Clean / stale synthetic tokens |
+|---|---:|---:|---:|
+| Solo | 3 | 5 | 39 / 65 |
+| Direct team | 8 | 10 | 104 / 130 |
+| Scheduled team | 7 | 9 | 91 / 117 |
+| Supervised team | 8 | 10 | 104 / 130 |
+
+The fixture exercises real workers, tool calls and tests with scripted
+provider responses. The request counts describe this one task. Live model
+quality, latency and spend need separate measurement.
+
+### H77 supervised verification failures
+
+The first full workspace pass completed with 6,457 passed and 17 ignored.
+Six additional offline controls confirmed that all three team paths held
+completion on rejected review and on failing tests. They also exposed an
+inaccurate diagnosis. The supervisor described a failed child test as an
+interruption.
+
+The child now reports a verification failure flag derived from structured
+runtime results. The parent records a verification failure in the specialist
+continuation. The flag grants no positive verification credit. Earlier
+results without the flag keep the conservative partial behavior.
+The Linux CI comparison now requires all eight successful repairs and all
+six correctly blocked controls, including the supervised failure reason.
+
+After the correction, all 14 offline cases, 2,019 active orchestrator
+library tests, five worker-process integration tests and workspace Clippy
+passed locally. One orchestrator library test was ignored.
+
+### H78 migration-aware cached builds
+
+The full workspace build reused an older sessions library. All six positive
+team cases produced the right edit and passed Cargo tests, but none delivered
+the peer note. Inspecting the fixture database showed that `agent_mail`
+was absent. The focused inbox test had embedded a separate copy of the SQL
+files and missed the discrepancy.
+
+- Track the migration directories in Cargo for sessions, memory and the
+  orchestrator test and benchmark fixtures. The inbox regression now creates
+  its database through the production session store.
+- Using the same build cache, all 14 CLI cases passed and the database showed
+  version 46 and the delivered note. The file-backed inbox test also passed.
+- An isolated Cargo fixture confirmed that adding a session migration
+  rebuilt sessions and orchestrator, adding a memory migration rebuilt
+  memory, and unchanged rebuilds compiled no libraries.

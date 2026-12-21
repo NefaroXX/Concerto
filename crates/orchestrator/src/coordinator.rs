@@ -4,6 +4,8 @@
 //! each ready node to the appropriate `ExpertAgent` via `AgentRunner`, and
 //! drives review/validation loops (§3.8) until completion or cycle-limit.
 
+mod dispatch;
+mod independent;
 use crate::prompts::CompletedTurn;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -358,7 +360,7 @@ Restructuring an open task (use sparingly, deterministically):
 - Both tools are validated against the real graph BEFORE anything changes; a rejected split or merge is a structured error you can read and fix, never a crash.
 
 Declaring work before dispatching it:
-- When the turn needs work, FIRST declare it with declare_obligations (one structured call naming each obligation's owning specialist and work text, chained in order), THEN dispatch each item with call_specialist passing its task_id. Declaration creates Outstanding, not-yet-dispatched work without running anything.
+- When the turn needs work, FIRST declare it with declare_obligations (name each obligation's owner and work text). Send scheduled declarations alone in a single tool call. By default dispatch each item with call_specialist passing its task_id. For independent assignments use after: [] and set schedule: true on the declaration to give the dependency graph to the scheduler. Use flexible_owner: true only when an equivalent registered peer may take a busy owner's assignment. Unscheduled declarations remain Outstanding until dispatched.
 - Declared Implement/Verify work blocks completion until it is dispatched with evidence: closing the run in prose while such obligations stand open is re-prompted, then reported Partial — never accepted as completion. Prose answers the explanation half freely and discharges nothing else.
 - Revise undispatched or unfinished NeedsRevision work with update_obligations (description, artifacts, owner, or release a declared node to Pending). Continue unfinished specialist execution with call_specialist using the SAME task_id; its progress survives and its dependents stay blocked. Completed or in-flight work cannot be edited there.
 
@@ -724,14 +726,18 @@ fn declare_obligations_tool_definition() -> ToolDefinition {
         name: DECLARE_OBLIGATIONS_TOOL.to_string(),
         description: "Declare obligation-bearing work before dispatching it. Each item \
                       becomes a not-yet-dispatched graph node (Outstanding obligation) \
-                      chained in order; dispatch each later with `call_specialist` \
-                      passing its `task_id`. Declared Implement/Verify work blocks \
+                      chained by default. Use schedule=true for automatic graph execution \
+                      or dispatch later via `call_specialist` with its `task_id`. Implement/Verify work blocks \
                       completion until dispatched with evidence — prose alone never \
                       discharges it."
             .to_string(),
         parameters: serde_json::json!({
             "type": "object",
             "properties": {
+                "schedule": {
+                    "type": "boolean",
+                    "description": "Release these obligations for policy-gated graph execution after planning. Do not call them again. Default false."
+                },
                 "obligations": {
                     "type": "array",
                     "minItems": 1,
@@ -752,10 +758,14 @@ fn declare_obligations_tool_definition() -> ToolDefinition {
                                 "items": { "type": "string" },
                                 "description": "Optional workspace-root-relative paths this obligation should produce (canonicalized; fabricated-traversal paths are rejected)."
                             },
+                            "flexible_owner": {
+                                "type": "boolean",
+                                "description": "Allow a compatible peer to take a busy owner's assignment. Default false."
+                            },
                             "after": {
                                 "type": "array",
                                 "items": { "type": "integer" },
-                                "description": "Optional indices of strictly EARLIER obligations (positions in this obligations list) that must finish before this one runs. Defaults to chaining after the previous item."
+                                "description": "Optional indices of strictly EARLIER obligations (positions in this obligations list) that must finish before this one runs. Omit to chain after the previous item. An explicit empty list starts an independent root."
                             }
                         },
                         "required": ["agent_id", "task"]
@@ -2753,12 +2763,14 @@ struct DeclareObligationItem {
     task: String,
     expected_artifacts: Vec<String>,
     after: Vec<usize>,
+    flexible_owner: bool,
 }
 
 /// `declare_obligations` tool arguments: 1–[`MAX_DECLARE_OBLIGATIONS`]
 /// items chained in order (each item defaults to running after the previous
 /// one; explicit `after` indices name strictly earlier items instead).
 struct DeclareObligationsArgs {
+    schedule: bool,
     obligations: Vec<DeclareObligationItem>,
     notes: Option<String>,
     supporting_evidence_ids: Vec<String>,
@@ -2774,26 +2786,38 @@ impl DeclareObligationsArgs {
         let items = arguments.get("obligations").and_then(serde_json::Value::as_array)?;
         let obligations = items
             .iter()
-            .filter_map(|item| {
+            .enumerate()
+            .filter_map(|(index, item)| {
                 let agent_id = item.get("agent_id").and_then(serde_json::Value::as_str)?;
                 let task = item.get("task").and_then(serde_json::Value::as_str)?;
-                let expected_artifacts = parse_string_array(item, "expected_artifacts")
-                    .into_iter()
-                    .map(|raw| {
-                        crate::declared_artifacts::path_without_description(&raw).into_owned()
-                    })
-                    .collect::<Vec<_>>();
-                let after = item
-                    .get("after")
-                    .and_then(serde_json::Value::as_array)
-                    .map(|values| {
-                        values.iter().filter_map(serde_json::Value::as_u64).collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(|index| usize::try_from(index).ok())
-                    .collect::<Vec<_>>();
+                // Never narrow a writer's reservation by dropping malformed paths.
+                let expected_artifacts = match item.get("expected_artifacts") {
+                    None => Vec::new(),
+                    Some(value) => value
+                        .as_array()?
+                        .iter()
+                        .map(|path| {
+                            Some(
+                                crate::declared_artifacts::path_without_description(path.as_str()?)
+                                    .into_owned(),
+                            )
+                        })
+                        .collect::<Option<Vec<_>>>()?,
+                };
+                let after = match item.get("after") {
+                    None => index.checked_sub(1).into_iter().collect(),
+                    Some(value) => value
+                        .as_array()?
+                        .iter()
+                        .map(|dep| usize::try_from(dep.as_u64()?).ok())
+                        .collect::<Option<Vec<_>>>()?,
+                };
+                let flexible_owner = match item.get("flexible_owner") {
+                    None => false,
+                    Some(value) => value.as_bool()?,
+                };
                 Some(DeclareObligationItem {
+                    flexible_owner,
                     agent_id: agent_id.to_owned(),
                     task: task.to_owned(),
                     expected_artifacts,
@@ -2806,7 +2830,16 @@ impl DeclareObligationsArgs {
         }
         let notes = arguments.get("notes").and_then(serde_json::Value::as_str);
         let supporting_evidence_ids = parse_string_array(arguments, "supporting_evidence_ids");
-        Some(Self { obligations, notes: notes.map(str::to_owned), supporting_evidence_ids })
+        let schedule = match arguments.get("schedule") {
+            None => false,
+            Some(value) => value.as_bool()?,
+        };
+        Some(Self {
+            schedule,
+            obligations,
+            notes: notes.map(str::to_owned),
+            supporting_evidence_ids,
+        })
     }
 }
 
@@ -6025,6 +6058,9 @@ impl CoordinatorAgent {
             }
             tried.insert(fallback_pipe_identity(&fallback_profile));
             attempts += 1;
+            if self.iteration_cap_reached() {
+                return None;
+            }
             self.model_dispatch_count = self.model_dispatch_count.saturating_add(1);
             self.append_dispatch_failover_decision(
                 subtask.session_id,
@@ -6299,6 +6335,9 @@ impl CoordinatorAgent {
                             });
                             // ADR-52: a ladder-tier dispatch is a real model
                             // dispatch and counts toward the run-wide cap.
+                            if self.iteration_cap_reached() {
+                                return FallbackOutcome::Exhausted;
+                            }
                             self.model_dispatch_count = self.model_dispatch_count.saturating_add(1);
                             match self
                                 .runner
@@ -6365,6 +6404,9 @@ impl CoordinatorAgent {
                     Ok(profile) => {
                         // ADR-52: a takeover dispatch is a real model dispatch
                         // and counts toward the run-wide cap.
+                        if self.iteration_cap_reached() {
+                            return FallbackOutcome::Exhausted;
+                        }
                         self.model_dispatch_count = self.model_dispatch_count.saturating_add(1);
                         match self
                             .runner
@@ -6479,6 +6521,9 @@ impl CoordinatorAgent {
                     );
                     // ADR-52: a ladder-tier dispatch is a real model dispatch
                     // and counts toward the run-wide cap.
+                    if self.iteration_cap_reached() {
+                        return FallbackOutcome::Exhausted;
+                    }
                     self.model_dispatch_count = self.model_dispatch_count.saturating_add(1);
                     match self
                         .runner
@@ -6556,6 +6601,9 @@ impl CoordinatorAgent {
                 (Some(planning_profile), true) => {
                     // ADR-52: tier-2 coordinator takeover is a real model
                     // dispatch and counts toward the run-wide cap.
+                    if self.iteration_cap_reached() {
+                        return FallbackOutcome::Exhausted;
+                    }
                     self.model_dispatch_count = self.model_dispatch_count.saturating_add(1);
                     match self
                         .runner
@@ -8943,8 +8991,12 @@ impl CoordinatorAgent {
         let implement_ids = self.registry.ids_for_stage(&AgentStage::new(implement_tag));
         let mut scheduler_aging: HashMap<TaskId, u32> = HashMap::new();
 
+        let mut checks = None;
+        let mut workers = dispatch::Workers::default();
+        let mut interrupted = false;
         loop {
-            if cancel.is_cancelled() {
+            let stopping = interrupted || cancel.is_cancelled();
+            if stopping && workers.is_empty() {
                 // `Cancelled` terminal class (immediate exit, ADR-42
                 // NonRecoverable): the operator cancelled the run — no
                 // Coordinator decision event is recorded and no recovery is
@@ -8989,8 +9041,10 @@ impl CoordinatorAgent {
             // Hand control back before dispatching another batch. The shared
             // conversation runner resumes this checkpoint with the queued
             // message, so steering can affect the next scheduling decision.
-            if let Some(inbox) =
-                self.conversation_inbox.as_ref().filter(|inbox| inbox.has_pending())
+            if let Some(inbox) = self
+                .conversation_inbox
+                .as_ref()
+                .filter(|inbox| workers.is_empty() && inbox.has_pending())
             {
                 inbox.yield_to_input();
                 return Ok(self
@@ -9014,15 +9068,16 @@ impl CoordinatorAgent {
                     .await);
             }
 
-            // ── Issue #58: deterministic critical-path-ready batch order ──
-            // `ready_tasks()` yields in HashMap order; the batch used to be
-            // dispatched in that raw order. It is now ranked by the pure
-            // scheduler (live graph re-derived each cycle, so #57 splits and
-            // merges are naturally reflected) and each pick carries a WHY
-            // reason, surfaced as one whiteboard thought per cycle. The
-            // whole batch still dispatches, so the aging reset below is the
-            // "everything was picked" branch of the starvation protocol.
-            let ready_ids: Vec<(TaskId, AgentId)> = {
+            // Close admission before draining. Already-started siblings still
+            // own their effects, usage and history even on a terminal exit.
+            let draining = stopping
+                || non_recoverable_exit.is_some()
+                || self.conversation_inbox.as_ref().is_some_and(|inbox| inbox.has_pending())
+                || (!workers.is_empty()
+                    && (self.iteration_cap_reached() || self.spend_tracker.check(0.001).is_err()));
+            let ready_ids: Vec<ReadyEntry> = if draining {
+                vec![]
+            } else {
                 let registered: HashSet<AgentId> = self.registry.ids().into_iter().collect();
                 let scheduling = crate::scheduler::SchedulerContext {
                     attempts: &subtask_attempts,
@@ -9030,7 +9085,7 @@ impl CoordinatorAgent {
                     aging: &scheduler_aging,
                 };
                 let picks = crate::scheduler::schedule_batch(&graph, &scheduling, None);
-                scheduler_aging.clear();
+
                 if picks.len() > 1 {
                     let summary = picks
                         .iter()
@@ -9069,9 +9124,11 @@ impl CoordinatorAgent {
             // node keeps its resolver verdict.
             let (drift_ids, resolver_ids): (Vec<ReadyEntry>, Vec<ReadyEntry>) =
                 ready_ids.clone().into_iter().partition(|(task_id, _)| {
-                    self.plan_drift_redispatch
-                        .as_ref()
-                        .is_some_and(|redispatch| redispatch.nodes.contains(task_id))
+                    independent::is_check(&action_ledger, *task_id)
+                        || self
+                            .plan_drift_redispatch
+                            .as_ref()
+                            .is_some_and(|redispatch| redispatch.nodes.contains(task_id))
                 });
 
             // ADR-64 Phase 5: capsule projection — clone the timeline
@@ -9259,8 +9316,32 @@ impl CoordinatorAgent {
                 ));
             }
 
-            if ready_ids.is_empty() {
+            if ready_ids.is_empty() && workers.is_empty() {
+                // Cached results may themselves have just unlocked a child.
+                if !graph.ready_tasks().is_empty() {
+                    continue;
+                }
                 if graph.all_completed() {
+                    // Seal a changed workspace once, only after all writers have settled.
+                    // An interrupted or resumed invocation must prove the current state again.
+                    if self.strict_verification_gate
+                        && !all_files.is_empty()
+                        && checks.is_none()
+                        && !graph.is_empty()
+                    {
+                        checks = independent::Checks::schedule(
+                            self,
+                            &context,
+                            &mut graph,
+                            &completed_results,
+                            &mut action_ledger,
+                            &cancel,
+                        )
+                        .await;
+                        if checks.is_some() {
+                            continue;
+                        }
+                    }
                     break;
                 }
                 if let Some(error) = terminal_subtask_failure {
@@ -9309,13 +9390,12 @@ impl CoordinatorAgent {
             }
 
             // ── 2a. ADR-52 global run cap (doom guard) ─────────────────
-            // Checked at batch boundaries BEFORE the next ready batch is
-            // dispatched. Every dispatch (ready batch, retries, escalation,
+            // Checked before admission and at each fallback dispatch. Every dispatch (ready batch, retries, escalation,
             // replan follow-ups, and fallback-ladder tiers) advances
             // `model_dispatch_count`, so once the cap is consumed we pause
             // with a Partial outcome instead of spending more tokens —
             // mirroring the ladder-exhausted / terminal-failure exits below.
-            if self.iteration_cap_reached() {
+            if workers.is_empty() && self.iteration_cap_reached() {
                 let cap = self.max_total_iterations.unwrap_or(0);
                 let final_message = format!(
                     "Automation paused after reaching the run-wide dispatch cap ({cap} \
@@ -9367,200 +9447,118 @@ impl CoordinatorAgent {
             // exhausted. No Coordinator decision is recorded here — the
             // decision loop's own budget check throws the SAME class and the
             // cap is user policy, not a recoverable provider condition.
-            if self.spend_tracker.check(0.001).is_err() {
+            if workers.is_empty() && self.spend_tracker.check(0.001).is_err() {
                 return Err(OrchestratorError::NoBudgetForDelegation);
             }
-
-            // ── 2b. Clone subtasks & mark_running before dispatch ──
-            let mut batch = Vec::new();
-            for (task_id, role) in &ready_ids {
-                let subtask = graph.get(task_id).ok_or_else(|| {
+            let expected = self.expected_artifacts_snapshot();
+            for (task_id, role) in ready_ids {
+                if self.iteration_cap_reached()
+                    || cancel.is_cancelled()
+                    || workers.len() >= self.runner.concurrency_limit()
+                {
+                    break;
+                }
+                let paths = expected.get(&task_id).cloned().unwrap_or_default();
+                let claim = dispatch::Claim::new(
+                    role.clone(),
+                    self.may_write(&role),
+                    &context.session.project_dir,
+                    &paths,
+                );
+                if !workers.available(&claim) {
+                    let wait = scheduler_aging.entry(task_id).or_default();
+                    *wait = wait.saturating_add(1);
+                    continue;
+                }
+                scheduler_aging.remove(&task_id);
+                let mut subtask = graph.get(&task_id).cloned().ok_or_else(|| {
                     OrchestratorError::AgentLoopError(format!("task {task_id} vanished from graph"))
                 })?;
-                let desc = subtask.description.clone();
-                let deps = graph.dependencies_of(task_id);
-                let mut previous_results: Vec<_> = deps
+                if !self.permit_graph_dispatch(&subtask, &paths, &cancel).await {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    graph.mark_blocked(&task_id);
+                    action_ledger.push(checkpoint::CheckpointAction {
+                        kind: "dispatch-denied".into(),
+                        task_id: Some(task_id),
+                        timestamp: time::OffsetDateTime::now_utc(),
+                        evidence: None,
+                    });
+                    recoverable_notes.push(format!(
+                        "Policy did not authorize scheduled subtask {task_id} for {role}."
+                    ));
+                    continue;
+                }
+                subtask.status = SubTaskStatus::Running;
+                subtask.dependencies = graph.dependencies_of(&task_id);
+                let mut previous_results: Vec<_> = subtask
+                    .dependencies
                     .iter()
-                    .filter_map(|dependency_id| completed_results.get(dependency_id).cloned())
+                    .filter_map(|id| completed_results.get(id).cloned())
                     .collect();
-                previous_results.extend(retry_feedback.get(task_id).into_iter().flatten().cloned());
-                let sid = subtask.session_id;
-                let run_subtask = SubTask {
-                    id: *task_id,
-                    parent_id: None,
-                    session_id: sid,
-                    role: role.clone(),
-                    description: desc.clone(),
-                    status: concerto_core::types::SubTaskStatus::Running,
-                    dependencies: deps.clone(),
-                    deliverable: None,
-                    created_at: time::OffsetDateTime::now_utc(),
-                    completed_at: None,
+                previous_results
+                    .extend(retry_feedback.get(&task_id).into_iter().flatten().cloned());
+                let agent_context = AgentContext {
+                    session: context.session.clone(),
+                    parent_task: Some(task.clone()),
+                    working_memory: context.working_memory.clone(),
+                    retrieved_chunks: context.retrieved_chunks.clone(),
+                    previous_results: previous_results.clone(),
+                    budget_remaining_usd: None,
+                    workspace_capsule: projection_for_capsule.as_ref().map(|projection| {
+                        crate::capsule::build_capsule(projection, &task_id, &graph, &paths)
+                    }),
+                    expected_artifacts: paths,
+                    workspace_snapshot_digest: self.snapshot_digest(&cancel).await,
+                    environment_manifest_digest: self.environment_manifest_summary(),
+                    run_id: self.run_id.clone(),
+                    workspace_generation: self.snapshot_generation(),
+                    agent_history: AgentHistory::default(),
                 };
-                graph.mark_running(task_id);
-                *subtask_attempts.entry(*task_id).or_insert(0) += 1;
-                // Record the dispatch decision in the checkpoint action ledger.
+                graph.mark_running(&task_id);
+                *subtask_attempts.entry(task_id).or_insert(0) += 1;
                 action_ledger.push(checkpoint::CheckpointAction {
                     kind: "dispatched".into(),
-                    task_id: Some(*task_id),
+                    task_id: Some(task_id),
                     timestamp: time::OffsetDateTime::now_utc(),
                     evidence: None,
                 });
-                batch.push(ReadyTask {
-                    id: *task_id,
-                    role: role.clone(),
-                    subtask: run_subtask,
-                    description: desc,
-                    dependencies: deps,
+                let ready = ReadyTask {
+                    id: task_id,
+                    role,
+                    description: subtask.description.clone(),
+                    dependencies: subtask.dependencies.clone(),
+                    subtask,
                     previous_results,
-                });
-            }
-
-            // ── 2c. Dispatch all ready tasks concurrently ────────────
-            // Note: the budget check runs before dispatch so a batch can
-            // make a bounded overshoot on the cap if several tasks finish
-            // within the same iteration — acceptable given narrow graph
-            // width (typically 2-3 ready tasks even after decomposition).
-            // ADR-52: every ready task entering the batch is a real model
-            // dispatch and advances the run-wide cap.
-            self.model_dispatch_count = self.model_dispatch_count.saturating_add(batch.len());
-            let this: &CoordinatorAgent = &*self;
-            let session = context.session.clone();
-            let parent_task = task.clone();
-            let working_memory = context.working_memory.clone();
-            let retrieved_chunks = context.retrieved_chunks.clone();
-            // Pre-compute artifact expectations under the mutex lock so the
-            // async closure below does not need to hold a reference.
-            let expected_for_batch: Vec<(TaskId, Vec<camino::Utf8PathBuf>)> = {
-                let map = self.expected_artifacts.lock().unwrap_or_else(|error| error.into_inner());
-                batch
-                    .iter()
-                    .map(|ready| {
-                        let artifacts = map.get(&ready.id).cloned().unwrap_or_default();
-                        (ready.id, artifacts)
-                    })
-                    .collect()
-            };
-            // ADR-64 Phase 5: pre-compute workspace capsules for each task
-            // in the batch. The projection was cloned out of the resolver
-            // block; build_capsule is pure (no I/O, no LLM calls).
-            let capsules_for_batch: Vec<(TaskId, Option<concerto_core::types::WorkspaceCapsule>)> =
-                if let Some(ref projection) = projection_for_capsule {
-                    expected_for_batch
-                        .iter()
-                        .map(|(tid, artifacts)| {
-                            let capsule =
-                                crate::capsule::build_capsule(projection, tid, &graph, artifacts);
-                            (*tid, Some(capsule))
-                        })
-                        .collect()
-                } else {
-                    batch.iter().map(|ready| (ready.id, None)).collect()
                 };
-            let futures = batch.iter().map(|ready| {
-                let tid = ready.id;
-                let rl = ready.role.clone();
-                let subtask = ready.subtask.clone();
-                let previous_results = ready.previous_results.clone();
-                let ctx_sesh = session.clone();
-                let ctx_parent = parent_task.clone();
-                let ctx_wm = working_memory.clone();
-                let ctx_rc = retrieved_chunks.clone();
-                let project_id = context.session.project_id.clone();
-                let cancel_clone = cancel.clone();
-                let task_artifacts = expected_for_batch
-                    .iter()
-                    .find(|(id, _)| *id == tid)
-                    .map(|(_, a)| a.clone())
-                    .unwrap_or_default();
-                let task_capsule = capsules_for_batch
-                    .iter()
-                    .find(|(id, _)| *id == tid)
-                    .and_then(|(_, c)| c.clone());
-                async move {
-                    let profile = match this.model_selector.select_for_session(
-                        &rl,
-                        None,
-                        tid,
-                        Some(subtask.session_id),
-                    ) {
-                        Ok(p) => p,
-                        Err(e) => return (tid, rl, String::new(), Err(e)),
-                    };
-                    let query = MemoryQuery {
-                        text: subtask.description.clone(),
-                        project_id: project_id.clone(),
-                        namespace: MemoryNamespace::Project(project_id),
-                        top_k: 3,
-                        filters: vec![],
-                    };
-                    let role_chunks = match this
-                        .memory_store
-                        .retrieve_with_evidence(&query, cancel_clone.clone())
-                        .await
-                    {
-                        Ok(chunks) if !chunks.is_empty() => chunks,
-                        Ok(_) | Err(_) => ctx_rc,
-                    };
-                    let agent_ctx = AgentContext {
-                        session: ctx_sesh,
-                        parent_task: Some(ctx_parent),
-                        working_memory: ctx_wm,
-                        retrieved_chunks: role_chunks,
-                        previous_results,
-                        budget_remaining_usd: None,
-                        expected_artifacts: task_artifacts,
-                        workspace_capsule: task_capsule,
-                        workspace_snapshot_digest: this.snapshot_digest(&cancel_clone).await,
-                        environment_manifest_digest: this.environment_manifest_summary(),
-                        run_id: this.run_id.clone(),
-                        workspace_generation: this.snapshot_generation(),
-                        agent_history: AgentHistory::default(),
-                    };
-                    // ADR-35 §8 trigger 1 (stage absence): implement subtasks
-                    // planned for the reserved `coordinator` role are executed
-                    // by the coordinator itself on its planning provider
-                    // through the shared executor. This happens only when no
-                    // implement-stage agent is registered (decompose_task
-                    // selects the coordinator into that role).
-                    if rl.as_str() == "coordinator" {
-                        let result = this
-                            .run_coordinator_self(
-                                &subtask,
-                                agent_ctx,
-                                &profile,
-                                cancel_clone.clone(),
-                            )
-                            .await;
-                        // Issue #5: the coordinator self-executes on the
-                        // resolved `profile`, so record that model — an empty
-                        // string would leave a self-executed task with no
-                        // assignment (the checkpoint's `model_assignments`,
-                        // and therefore a restore's reproducibility, would
-                        // silently lose which model ran it).
-                        return (tid, rl, profile.model_name().to_string(), result);
-                    }
-                    let result: Result<AgentRunResult, concerto_core::OrchestratorError> = this
-                        .runner
-                        .run(rl.clone(), &subtask, agent_ctx, &profile, cancel_clone)
-                        .await;
-                    (tid, rl, profile.model_name().to_string(), result)
+                self.model_dispatch_count = self.model_dispatch_count.saturating_add(1);
+                self.start_worker(&mut workers, ready, claim, agent_context, cancel.clone()).await;
+            }
+            if workers.is_empty() {
+                continue;
+            }
+            // On failure the ladder may transfer the assignment to a sibling.
+            // Drain those owners before attempting an inline takeover.
+            let mut settled = Vec::new();
+            let mut entries = Vec::new();
+            for _ in 0..workers.len() {
+                let (ready, model, result) = workers.settle().await?;
+                let may_take_over = !matches!(&result, Ok(result) if !matches!(result.outcome, AgentOutcome::Failed { .. }));
+                settled.push((ready.id, ready.role.clone(), model, result));
+                entries.push(ready);
+                if settled.len() == 1 && !may_take_over {
+                    break;
                 }
-            });
-
-            let batch_results: Vec<(TaskId, AgentId, String, Result<AgentRunResult, _>)> =
-                join_all(futures).await;
-
-            // ── 2d. Process results sequentially (W3e): settle the dispatched
-            // batch in ONE ordered unit ([`Self::process_batch_results`]) ─────────
+            }
             let cancelled_during_batch = self
                 .process_batch_results(
-                    batch_results,
-                    &batch,
-                    &session,
-                    &parent_task,
-                    &working_memory,
-                    &retrieved_chunks,
+                    settled,
+                    &entries,
+                    &context.session,
+                    &task,
+                    &context.working_memory,
+                    &context.retrieved_chunks,
                     &cancel,
                     &task,
                     &mut graph,
@@ -9608,22 +9606,10 @@ impl CoordinatorAgent {
             );
             self.persist_checkpoint(&mut completed_batch_checkpoint, &model_assignments).await;
 
-            if cancelled_during_batch {
-                // `Cancelled` terminal class (ADR-42 NonRecoverable): the
-                // batch's own dispatch observed the cancel after the prior
-                // checkpoint save — the checkpoint is preserved for resume.
-                return Err(OrchestratorError::Cancelled);
+            interrupted |= cancelled_during_batch;
+            if interrupted || cancel.is_cancelled() || !workers.is_empty() {
+                continue;
             }
-
-            // Audit §3.4: after the current batch is fully processed
-            // (so successful siblings had their `all_files`/`provider_metrics`
-            // updates applied), check whether a non-recoverable subtask
-            // error requested a graceful exit. If so, surface a Partial
-            // AgentOutput — same shape the empty-queue terminal-failure
-            // exit below uses for *recoverable* errors after retries are
-            // exhausted. We do NOT continue dispatching the next ready
-            // batch; that would waste budget on work we already know will
-            // be discarded.
             if let Some((failed_task_id, failed_role, error)) = non_recoverable_exit.take() {
                 // Structural terminal class (ADR-42 NonRecoverable): a
                 // subtask error the recovery/retry machinery declared
@@ -9868,24 +9854,33 @@ impl CoordinatorAgent {
         let verification = crate::agents::generic::verification::merged(
             &completed_results.values().collect::<Vec<_>>(),
         );
-        if self.strict_verification_gate
-            && matches!(
-                task.execution_mode,
-                TaskExecutionMode::ActionRequired { require_verification: true, .. }
-            )
-        {
+        let changed = self.strict_verification_gate && !all_files.is_empty();
+        if changed || independent::required(self.strict_verification_gate, &task) {
+            let refusal = if changed {
+                match checks {
+                    Some(checks) => checks.refusal(self, &context, &completed_results, &cancel).await,
+                    None => Some("Independent checks require a finished graph, a non-writing reviewer and a separate non-writing validator outside the author team.".to_owned()),
+                }
+            } else {
+                None
+            };
+            if cancel.is_cancelled() {
+                return Err(OrchestratorError::Cancelled);
+            }
             let ledger = match self.registry.verifier_service() {
                 Some(service) => service.check_ledger(&verification, &cancel).await,
                 None => crate::verify::GateLedger::default(),
             };
-            if ledger.fresh == 0 || crate::agents::generic::verification::has_failure(&verification)
+            if refusal.is_some()
+                || ledger.fresh == 0
+                || crate::agents::generic::verification::has_failure(&verification)
             {
                 completion_status = concerto_core::types::AgentCompletionStatus::Partial;
                 let note = format!(
                     "Canonical verification gate: required checks are missing, failed, incomplete or stale \
                      (records={}, fresh={}, stale={}). Continue the held task to repair or verify the \
-                     current workspace; preserve prior successful effects.",
-                    verification.len(), ledger.fresh, ledger.stale.len(),
+                     current workspace and preserve prior successful effects. {}",
+                    verification.len(), ledger.fresh, ledger.stale.len(), refusal.unwrap_or_default(),
                 );
                 // A settle-boundary refusal must remain actionable on Continue.
                 // Hold the latest checking/writing node in its dependency position.
@@ -9893,8 +9888,9 @@ impl CoordinatorAgent {
                     .iter()
                     .filter(|(id, result)| {
                         graph.get(id).is_some_and(|node| node.status == SubTaskStatus::Completed)
-                            && (!result.verification.is_empty()
-                                || !result.files_modified.is_empty())
+                            && !independent::is_check(&action_ledger, **id)
+                            && (!result.files_modified.is_empty()
+                                || (!changed && !result.verification.is_empty()))
                     })
                     .max_by_key(|(id, result)| {
                         (
@@ -10702,7 +10698,8 @@ impl CoordinatorAgent {
                                 error = %e,
                                 "non-recoverable subtask error; draining batch then surfacing partial AgentOutput",
                             );
-                            *non_recoverable_exit = Some((task_id, role, e));
+                            graph.mark_blocked(&task_id);
+                            non_recoverable_exit.get_or_insert((task_id, role, e));
                             // Skip the success-path processing for this
                             // errored task; the outer loop tail will detect
                             // `non_recoverable_exit` and return the graceful
@@ -11045,11 +11042,39 @@ impl CoordinatorAgent {
                     if stop_followups {
                         continue;
                     }
-                    // The revision subtask reuses the original
-                    // implement-stage role (custom or built-in).
-                    self.queue_revision_subtask(&mut *graph, task_id, sid, role.clone(), reason);
+                    // The strict completion guard sends objections to the writer
+                    // on Continue. A reviewer cannot repair its own verdict.
+                    if independent::is_check(action_ledger, task_id) {
+                        continue;
+                    }
+                    let author =
+                        if self.role_in_kind_stage(&role, StageKind::Review, AgentStage::is_review)
+                        {
+                            let Some(writer) = deps
+                                .iter()
+                                .filter_map(|id| graph.get(id))
+                                .find(|node| self.may_write(&node.role))
+                            else {
+                                recoverable_notes.push(format!(
+                                    "Review requires an author to address: {reason}"
+                                ));
+                                continue;
+                            };
+                            writer.role.clone()
+                        } else {
+                            role.clone()
+                        };
+                    self.queue_revision_subtask(&mut *graph, task_id, sid, author, reason);
                 }
                 AgentOutcome::Failed { error } => {
+                    // A failed independent check is evidence for the author.
+                    // Retrying a different reviewer until one agrees would lose it.
+                    if independent::is_check(action_ledger, task_id) {
+                        self.settle_release_task_ownership(&role, "independent check failed").await;
+                        completed_results.insert(task_id, result);
+                        graph.mark_done(&task_id);
+                        continue;
+                    }
                     // Issue #61: failure is a settle — release the role's
                     // leases; a retrying generation re-acquires on its
                     // first write.
@@ -12030,6 +12055,9 @@ impl CoordinatorAgent {
                 return None;
             }
             // The hold retry is a real model dispatch (ADR-52): count it.
+            if self.iteration_cap_reached() {
+                return None;
+            }
             self.model_dispatch_count = self.model_dispatch_count.saturating_add(1);
             // Retry the SAME provider/profile: no swap, no demotion. Nested
             // failures observe `planning_recovery_in_progress` and return
@@ -13058,6 +13086,8 @@ impl CoordinatorAgent {
             ledger.coordinator_tool_calls =
                 ledger.coordinator_tool_calls.saturating_add(work_calls as u32);
 
+            let mut scheduled = false;
+            let standalone = tool_calls.len() == 1;
             for tool_call in tool_calls {
                 if cancel.is_cancelled() {
                     return Err(OrchestratorError::Cancelled);
@@ -13245,6 +13275,18 @@ impl CoordinatorAgent {
                     // checkpointed, and every tool call here marks the
                     // session tool-mediated for the conversational-close
                     // gate.
+                    DECLARE_OBLIGATIONS_TOOL
+                        if dispatching
+                            && !standalone
+                            && tool_call
+                                .arguments
+                                .get("schedule")
+                                .and_then(serde_json::Value::as_bool)
+                                == Some(true) =>
+                    {
+                        serde_json::json!({"error":"schedule_requires_own_turn",
+                            "message":"Send a scheduled declaration alone to avoid competing dispatch instructions."})
+                    }
                     DECLARE_OBLIGATIONS_TOOL if dispatching => {
                         self.handle_declare_obligations(
                             graph,
@@ -13318,6 +13360,8 @@ impl CoordinatorAgent {
                         })
                     }
                 };
+                scheduled |=
+                    tool_call.name == DECLARE_OBLIGATIONS_TOOL && result["status"] == "scheduled";
                 if call_plan.is_some() {
                     advisory_plan = call_plan;
                 }
@@ -13372,7 +13416,7 @@ impl CoordinatorAgent {
             //       operator a question — the decision loop ends here. This is
             //       a deliberate stop (not the iteration bound), so the tail's
             //       structural-bound note is suppressed below.
-            if self.requested_user_input.is_some() || self.pending_approval.is_some() {
+            if scheduled || self.requested_user_input.is_some() || self.pending_approval.is_some() {
                 hit_iteration_bound = false;
                 break;
             }
@@ -14631,8 +14675,8 @@ impl CoordinatorAgent {
                 }
                 let reason = crate::agents::execution_state::display_reason(reason);
                 ledger.notes.push(format!(
-                    "Specialist {agent_id} requested revision: {reason}. The Coordinator \
-                     decides whether to re-dispatch a correction."
+                    "Specialist {agent_id} requested revision: {}.",
+                    reason.trim_end_matches('.')
                 ));
             }
             // Failed / Blocked / any other settled outcome: the node records
@@ -16961,7 +17005,7 @@ impl CoordinatorAgent {
         ledger: &mut DispatchLedger,
         arguments: &serde_json::Value,
     ) -> serde_json::Value {
-        let Some(args) = DeclareObligationsArgs::parse(arguments) else {
+        let Some(mut args) = DeclareObligationsArgs::parse(arguments) else {
             return serde_json::json!({
                 "error": "invalid_arguments",
                 "message": "declare_obligations requires an obligations array of {agent_id, task, expected_artifacts?, after?} specs",
@@ -17042,6 +17086,11 @@ impl CoordinatorAgent {
             }
             canonical_per_item.push(canonical);
         }
+        if let Err(error) =
+            self.assign_obligations(graph, &mut args.obligations, &canonical_per_item)
+        {
+            return error;
+        }
         let mut agents: Vec<&str> = Vec::new();
         for item in &args.obligations {
             if !agents.contains(&item.agent_id.as_str()) {
@@ -17074,26 +17123,20 @@ impl CoordinatorAgent {
         let mut declared: Vec<(TaskId, String, String)> =
             Vec::with_capacity(args.obligations.len());
         let mut minted: Vec<TaskId> = Vec::with_capacity(args.obligations.len());
-        for (index, (item, canonical)) in
-            args.obligations.iter().zip(canonical_per_item.iter()).enumerate()
-        {
+        for (item, canonical) in args.obligations.iter().zip(&canonical_per_item) {
             let id = TaskId::new();
-            let dep_indices: Vec<usize> = if item.after.is_empty() {
-                // Default chain: every item after the first runs after its
-                // predecessor, giving the investigate → implement → verify →
-                // explain order without naming indices.
-                index.checked_sub(1).into_iter().collect::<Vec<_>>()
-            } else {
-                item.after.clone()
-            };
-            let dep_ids: Vec<TaskId> = dep_indices.into_iter().map(|dep| minted[dep]).collect();
+            let dep_ids: Vec<TaskId> = item.after.iter().map(|dep| minted[*dep]).collect();
             let subtask = SubTask {
                 id,
                 parent_id: dep_ids.first().copied(),
                 session_id: task.session_id,
                 role: AgentId::new(&item.agent_id),
                 description: item.task.clone(),
-                status: SubTaskStatus::Declared,
+                status: if args.schedule {
+                    SubTaskStatus::Pending
+                } else {
+                    SubTaskStatus::Declared
+                },
                 dependencies: dep_ids.clone(),
                 deliverable: None,
                 created_at: time::OffsetDateTime::now_utc(),
@@ -17132,7 +17175,7 @@ impl CoordinatorAgent {
                 },
             );
             ledger.action_ledger.push(checkpoint::CheckpointAction {
-                kind: "declared".into(),
+                kind: if args.schedule { "scheduled" } else { "declared" }.into(),
                 task_id: Some(id),
                 timestamp: time::OffsetDateTime::now_utc(),
                 evidence: None,
@@ -17156,7 +17199,7 @@ impl CoordinatorAgent {
         self.persist_dispatch_checkpoint(graph, task, base_ctx, scope, ledger).await;
 
         serde_json::json!({
-            "status": "declared",
+            "status": if args.schedule { "scheduled" } else { "declared" },
             "obligations": declared
                 .iter()
                 .map(|(id, agent_id, item_task)| serde_json::json!({
@@ -17165,9 +17208,9 @@ impl CoordinatorAgent {
                     "task": item_task,
                 }))
                 .collect::<Vec<_>>(),
-            "hint": "dispatch each obligation with call_specialist passing its task_id; \
+            "hint": if args.schedule { "Work released to the graph scheduler. Do not duplicate these calls." } else { "dispatch each obligation with call_specialist passing its task_id; \
                       declared Implement/Verify work blocks completion until dispatched with \
-                      evidence — prose alone never discharges it",
+                      evidence — prose alone never discharges it" },
         })
     }
 
@@ -25164,7 +25207,8 @@ mod tests {
             bus.clone(),
             provider,
             Arc::new(NullMemoryStore),
-        );
+        )
+        .with_policy_engine(coordinator_allow_all_policy());
 
         // ── 2. Graph: completed Architect → pending Coder ───────────
         let mut graph = TaskGraph::new();
@@ -25517,6 +25561,7 @@ mod tests {
             planning_provider,
             Arc::new(NullMemoryStore),
         )
+        .with_policy_engine(coordinator_allow_all_policy())
         .with_planning_profile(Some(concerto_providers::model::ModelProfile {
             context_window: 8192,
             supports_tool_calling: true,
@@ -26616,6 +26661,110 @@ mod tests {
             events.push(event.kind.clone());
         }
         (output, events)
+    }
+
+    struct WaitingPeer {
+        id: &'static str,
+        released: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl ExpertAgent for WaitingPeer {
+        fn id(&self) -> AgentId {
+            AgentId::new(self.id)
+        }
+        fn stage(&self) -> Option<AgentStage> {
+            None
+        }
+        fn capabilities(&self) -> concerto_core::types::CapabilitySet {
+            Default::default()
+        }
+
+        async fn run(
+            &self,
+            task: &SubTask,
+            context: AgentContext,
+            _: &str,
+            cancel: CancellationToken,
+        ) -> Result<AgentRunResult, OrchestratorError> {
+            if self.id == "slow" {
+                tokio::select! {
+                    _ = self.released.notified() => (),
+                    _ = cancel.cancelled() => return Err(OrchestratorError::Cancelled),
+                }
+            } else {
+                assert_eq!(task.parent_id, task.dependencies.first().copied());
+                assert_eq!(task.deliverable.as_deref(), Some("report"));
+                assert_eq!(context.previous_results[0].summary, "found");
+                self.released.notify_one();
+            }
+            ok_result(self.id, "done")
+        }
+    }
+
+    #[tokio::test]
+    async fn collaboration_child_starts_before_unrelated_peer_finishes() {
+        let bus = EventBus::new(256);
+        let released = Arc::new(tokio::sync::Notify::new());
+        let mut registry = AgentRegistry::from_mocks(vec![MockExpertAgent::always_succeed(
+            AgentId::new("researcher"),
+            "found",
+        )]);
+        for id in ["slow", "child"] {
+            registry.register(Arc::new(WaitingPeer { id, released: released.clone() }));
+        }
+        let mut coordinator = coordinator_for_ladder_with(
+            bus.clone(),
+            Arc::new(registry),
+            Default::default(),
+            Arc::new(MockProvider::default()),
+            None,
+        );
+        let session = Ulid::new();
+        let (mut graph, parent) = single_pending_graph(session, "researcher");
+        graph.add_root(SubTask::new(session, AgentId::new("slow"), "wait for child"));
+        let mut child = SubTask::new(session, AgentId::new("child"), "assemble");
+        child.parent_id = Some(parent);
+        child.deliverable = Some("report".into());
+        child.dependencies = vec![parent];
+        graph.add_child(child, parent, crate::graph::Dependency::MustFinishBefore);
+        let (output, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_graph_for_test(&mut coordinator, bus, graph, session, HashMap::new()),
+        )
+        .await
+        .expect("a batch barrier deadlocks this graph");
+        assert_eq!(
+            output.completion_status,
+            concerto_core::types::AgentCompletionStatus::Completed
+        );
+        assert_eq!(coordinator.model_dispatch_count, 3);
+    }
+
+    #[tokio::test]
+    async fn collaboration_wide_graph_only_admits_remaining_budget() {
+        let bus = EventBus::new(256);
+        let session = Ulid::new();
+        let mut graph = TaskGraph::new();
+        let mut mocks = Vec::new();
+        for role in ["first", "second", "third"] {
+            graph.add_root(SubTask::new(session, AgentId::new(role), role));
+            mocks.push(MockExpertAgent::always_succeed(AgentId::new(role), "done"));
+        }
+        let mut coordinator = coordinator_for_ladder(
+            bus.clone(),
+            mocks,
+            Default::default(),
+            Arc::new(MockProvider::default()),
+        )
+        .with_max_total_iterations(Some(1));
+        let (output, _) =
+            run_graph_for_test(&mut coordinator, bus, graph, session, HashMap::new()).await;
+        assert_eq!(coordinator.model_dispatch_count, 1);
+        assert_eq!(output.completion_status, concerto_core::types::AgentCompletionStatus::Partial);
+        let cp = checkpoint::GraphCheckpoint::from_json(&output.checkpoint_json.unwrap()).unwrap();
+        let graph = checkpoint::restore_graph(&cp).unwrap();
+        assert_eq!(graph.ready_tasks().len(), 2);
     }
 
     #[tokio::test]

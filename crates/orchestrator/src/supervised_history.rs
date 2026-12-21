@@ -836,3 +836,42 @@ mod tests {
         assert!(name.starts_with(&"a".repeat(48)));
     }
 }
+
+/// Assignment-specific transport. Only the coordinator sets these paths.
+pub const ASSIGNMENT_ENV: &str = "CONCERTO_AGENT_ASSIGNMENT_PATH";
+pub const RESULT_ENV: &str = "CONCERTO_AGENT_RESULT_PATH";
+
+/// Child observations. Identity, accounting and verification authority stay
+/// with the parent. Exit status alone cannot establish successful work.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct AssignmentResult {
+    pub task_id: concerto_core::types::TaskId,
+    pub completed: bool,
+    /// A child may report a blocker. A passing check still requires parent evidence.
+    #[serde(default)]
+    pub verification_failed: bool,
+    pub summary: String,
+    pub files: Vec<camino::Utf8PathBuf>,
+    pub tool_calls: u32,
+}
+
+impl From<concerto_core::types::AgentOutput> for AssignmentResult {
+    fn from(output: concerto_core::types::AgentOutput) -> Self {
+        let completed =
+            output.completion_status == concerto_core::types::AgentCompletionStatus::Completed;
+        let verification_failed = !completed
+            && (output
+                .eval_result
+                .as_ref()
+                .is_some_and(|result| !result.passed || result.incomplete)
+                || crate::agents::generic::verification::has_failure(&output.verification));
+        Self {
+            task_id: output.task_id,
+            completed,
+            verification_failed,
+            summary: output.final_message,
+            files: output.files_modified,
+            tool_calls: output.tool_call_count,
+        }
+    }
+}

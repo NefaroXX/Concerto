@@ -235,7 +235,21 @@ async fn run() -> i32 {
         agent = agent.with_provider_metrics_sink(Some(metrics_sink.clone()));
     }
 
-    let task = AgentTask::new(Ulid::new(), description.clone());
+    let task = if let Some(path) = std::env::var_os(supervised_history::ASSIGNMENT_ENV) {
+        let assignment = tokio::fs::read(path)
+            .await
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<concerto_core::types::SubTask>(&bytes).ok());
+        let Some(scope) = assignment.filter(|s| s.role.as_str() == agent_id) else {
+            eprintln!("agent-process: missing or mismatched coordinator assignment");
+            return 1;
+        };
+        let mut task = AgentTask::new(scope.session_id, scope.description);
+        task.id = scope.id;
+        task
+    } else {
+        AgentTask::new(Ulid::new(), description)
+    };
     let cancel = CancellationToken::new();
     let flush_cancel = CancellationToken::new();
     let flush_handle = if history_path.is_some() || metrics_path.is_some() {
@@ -267,13 +281,25 @@ async fn run() -> i32 {
     match outcome {
         Ok(output) => {
             let metrics = provider_metrics_payload(&output.provider_metrics, &agent_id);
+            let result = supervised_history::AssignmentResult::from(output);
+            let completed = result.completed;
+            if let Some(path) = std::env::var_os(supervised_history::RESULT_ENV) {
+                let Ok(bytes) = serde_json::to_vec(&result) else { return 1 };
+                if tokio::fs::write(path, bytes).await.is_err() {
+                    return 1;
+                }
+            }
             let mut event = terminal_event(
                 &agent_id,
                 &task,
-                WhiteboardKind::SubtaskCompleted,
+                if completed {
+                    WhiteboardKind::SubtaskCompleted
+                } else {
+                    WhiteboardKind::SubtaskFailed
+                },
                 json!({
                     "task_id": task.id.to_string(),
-                    "status": "completed",
+                    "status": if completed { "completed" } else { "partial" },
                     "provider_metrics": metrics,
                 }),
             );

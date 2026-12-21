@@ -33,13 +33,20 @@ impl GenericSpecialistAgent {
             },
         );
 
-        let prompt = self.build_prompt(task, &context).await;
-        let tool_defs = self
+        let mut prompt = self.build_prompt(task, &context).await;
+        let mailbox = self.mailbox(&context, task);
+        if let Some(inbox) = &mailbox {
+            inbox.inject(&mut prompt, &cancel).await;
+        }
+        let mut tool_defs = self
             .tool_executor
             .as_ref()
             .map(|executor| executor.tool_definitions())
             .unwrap_or_default();
 
+        if let Some(inbox) = &mailbox {
+            inbox.advertise(&mut tool_defs);
+        }
         let start = std::time::Instant::now();
         // H39b: restored prior turns lead the conversation; the current task
         // prompt stays last. `recorded` starts after the seed so the restored
@@ -257,6 +264,12 @@ impl GenericSpecialistAgent {
             };
 
             for tool_call in tool_calls {
+                if let Some(inbox) = &mailbox {
+                    if let Some(reply) = inbox.handle(&tool_call, &cancel).await {
+                        messages.push(reply);
+                        continue;
+                    }
+                }
                 tool_call_count = tool_call_count.saturating_add(1);
                 let _ = self.bus.publish_for_session(
                     task.session_id,
