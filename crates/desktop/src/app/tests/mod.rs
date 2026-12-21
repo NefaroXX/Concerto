@@ -1114,13 +1114,26 @@ fn conversation_followup_is_accepted_while_working_and_cancel_preserves_draft() 
 
 #[test]
 fn text_focus_tracks_chat_input() {
+    let _guard = CONFIG_ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let (mut app, _) = App::new();
     app.config = Some(concerto_config::AppConfig::default());
+    app.active_model.clear();
+    app.active_provider_id.clear();
     assert!(!app.text_focused);
     let _ = app.update(Message::Chat(crate::views::chat::Message::InputChanged("hello".into())));
     assert!(app.text_focused);
     let _ = app.update(Message::Chat(crate::views::chat::Message::SubmitInput));
+    assert!(app.text_focused, "a missing route keeps the editor focused");
+    assert_eq!(app.chat.input().trim(), "hello");
+    assert_eq!(app.conversation.status, RunStatus::Idle);
+
+    app.settings.providers.clear();
+    push_provider(&mut app, "local", "ollama", "chat-model");
+    sync_config_providers(&mut app);
+    let _ = app.update(Message::Chat(crate::views::chat::Message::SubmitInput));
     assert!(!app.text_focused);
+    assert!(app.chat.input().trim().is_empty());
+    assert_eq!(app.conversation.status, RunStatus::Running);
     let _ = app.update(Message::Chat(crate::views::chat::Message::InputAction(
         iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Insert('x')),
     )));
@@ -1485,11 +1498,29 @@ fn anim_tick_advances_and_settles() {
 }
 
 #[test]
-fn configured_default_route_falls_back() {
-    let config = concerto_config::AppConfig::default();
-    let (provider, model) = configured_default_route(&config);
-    assert!(provider.is_empty() || !provider.is_empty());
-    assert!(model.is_empty() || !model.is_empty());
+fn configured_default_route_never_borrows_a_specialist_or_unknown_default() {
+    let mut config = concerto_config::AppConfig::default();
+    assert_eq!(configured_default_route(&config), (String::new(), String::new()));
+    config.model_settings = Some(concerto_config::ModelSettings {
+        providers: vec![ProviderConfig {
+            id: "local".into(),
+            provider: "ollama".into(),
+            model: "chat-model".into(),
+            extra_models: vec!["alternate".into()],
+            ..Default::default()
+        }],
+        agent_assignments: vec![concerto_config::AgentModelAssignment {
+            agent_role: "coder".into(),
+            provider_config_id: "local".into(),
+            model_override: Some("specialist".into()),
+        }],
+        ..Default::default()
+    });
+    assert_eq!(configured_default_route(&config), ("local".into(), "chat-model".into()));
+    config.model_settings.as_mut().unwrap().global_default_model = Some("alternate".into());
+    assert_eq!(configured_default_route(&config), ("local".into(), "alternate".into()));
+    config.model_settings.as_mut().unwrap().global_default_model = Some("missing".into());
+    assert_eq!(configured_default_route(&config), (String::new(), String::new()));
 }
 
 #[test]
@@ -1866,9 +1897,11 @@ fn dispatch_allowed_when_active_provider_ready() {
 
 #[test]
 fn dispatch_blocked_when_assignment_missing_model() {
+    let _guard = CONFIG_ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let (mut app, _) = App::new();
     app.settings.providers.clear();
-    push_provider(&mut app, "prov1", "ollama", "");
+    push_provider(&mut app, "prov1", "ollama", "primary");
+    sync_config_providers(&mut app);
     app.active_provider_id = "prov1".into();
     app.multi_agent = true;
     // Ensure assignments in config (runtime_assignments reads from config)
@@ -1878,14 +1911,12 @@ fn dispatch_blocked_when_assignment_missing_model() {
         .model_settings
         .get_or_insert_with(concerto_config::ModelSettings::default);
     ms.agent_assignments = vec![concerto_config::AgentModelAssignment {
-        agent_role: "coordinator".into(),
+        agent_role: "reviewer".into(),
         provider_config_id: "prov1".into(),
         model_override: None,
     }];
-    assert!(
-        app.dispatch_validation_error().is_some(),
-        "role assignment without a model must block dispatch"
-    );
+    let error = app.dispatch_validation_error().unwrap();
+    assert!(error.contains("reviewer"), "expected the specialist validation error: {error}");
 }
 
 #[test]

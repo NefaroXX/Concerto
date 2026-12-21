@@ -92,7 +92,7 @@ impl App {
     }
 
     /// The model/config selection group (NORM S38): the active
-    /// provider/model switch (label→id resolution, role-assignment model
+    /// provider/model switch (label→id resolution, default model
     /// re-derivation, persistence, and the tracked model-list refresh), the
     /// validated active-model switch, the per-agent model override, and the
     /// external config reload.
@@ -114,9 +114,6 @@ impl App {
                     .unwrap_or(id);
                 self.active_provider_id = resolved_id.clone();
                 if self.runtime_providers().iter().any(|provider| provider.id == resolved_id) {
-                    // Models live on role assignments (Option-1), not providers,
-                    // so derive the chat model from the assignment for this
-                    // provider instead of the now-empty `provider.model`.
                     self.sync_chat_model_options();
                     self.active_model = self.resolve_default_model();
                 }

@@ -20,7 +20,7 @@ tasks. They supply no evidence about relative quality or speed.
 | Workflow | What a user must be able to verify | Evidence so far |
 | --- | --- | --- |
 | Start and continue | Start independently, select a prior conversation by ID, recover typed history exactly once, reject the wrong project and leave unrelated sessions alone. | H40, H43, H44 and H45 |
-| Choose a model | Select a configured provider and model for one run, see what actually ran, reject an invalid selection before sending any prompt. | H47. An unknown configured default reached the first provider in the loopback test. |
+| Choose a model | Select a configured provider and model for one run, see what actually ran, reject an invalid selection before sending any prompt. | H47. Two loopback listeners verify destination, model, accounting and rejection of invalid choices. |
 | Use automation | Pipe input, bound runtime, stop a run, consume progress and get an unambiguous terminal result including spend and affected files. | H01, H05, H12, R4–R6. Exercise interruption and invalid outputs. |
 | Supply context | Attach chosen source ranges, apply trusted local instructions in scope, understand omissions and stay within a bounded context. | H08, H09, H40. Check nested workspaces and sensitive paths. |
 | Inspect and plan | Explore a codebase and review a change with an enforceable read-only boundary. Make any later writes separately reviewable. | H48. Forced single-agent mode retried an explanation 25 times. |

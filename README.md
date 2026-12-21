@@ -338,9 +338,17 @@ Use `--resume active` to require a current session. A missing session, wrong
 project or unreadable history stops the run before a provider request.
 See [session commands](docs/cli-settings.md#session-selection) for details.
 
+**Choosing a model for one turn.** Run `concerto providers list --json`
+to see configured IDs, accepted model names and the default route.
+`concerto run --provider work --model gpt-4o "Fix the failing tests"`
+requires that exact combination. Omit the provider to use the first
+configured provider offering the model. See the
+[routing rules](docs/cli-settings.md#one-turn-provider-and-model-selection)
+for specialist assignments and fallback behavior.
+
 - **`--json` contract.** Exactly one compact object on stdout, with the keys
   `mode` (`single`|`multi`), `status`, `session_id`, `run_id`,
-  `provider_error_class`, `final_message`, `files_modified`,
+  `provider_error_class`, `provider_metrics`, `recording`, `final_message`, `files_modified`,
   `tool_call_count`, `tokens_in`, `tokens_out`, `cost_usd`. `run_id` echoes
   the `--run-id` label (`null` when not supplied); `provider_error_class` is a
   machine-readable class code for provider-family terminal failures (e.g.

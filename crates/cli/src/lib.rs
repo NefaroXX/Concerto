@@ -470,12 +470,42 @@ fn run_providers_subcommand(args: &[String], project_root: &Path) -> anyhow::Res
     if args.first().is_none_or(|arg| arg != "list") {
         return settings::run_providers(args, project_root);
     }
-    if args.is_empty() || args[0] != "list" {
-        eprintln!("usage: concerto providers list");
-        std::process::exit(1);
-    }
+    use concerto_providers::factory::ProviderFactory;
+    let json = match &args[1..] {
+        [] => false,
+        [flag] if flag == "--json" => true,
+        _ => anyhow::bail!("usage: concerto providers list [--json]"),
+    };
     let config_path = concerto_config::default_config_path();
     let config = concerto_config::load_config(config_path.as_ref(), Some(project_root))?;
+    let route = ProviderFactory::select_configured_model(&config, None, None);
+    if json {
+        use serde_json::json;
+        // Only expose the fields needed to choose a configured destination.
+        // Discovery neither reads credentials nor contacts the endpoint.
+        let providers = ProviderFactory::configured_providers(&config)
+            .iter()
+            .map(|provider| {
+                json!({
+                    "id": ProviderFactory::config_id(provider),
+                    "provider": provider.provider,
+                    "model": provider.model.trim(),
+                    "models": ProviderFactory::offered_models(provider),
+                })
+            })
+            .collect::<Vec<_>>();
+        let default = route.as_ref().ok().map(|(provider, model)| {
+            json!({
+                "provider_id": ProviderFactory::config_id(provider),
+                "model": model,
+            })
+        });
+        println!(
+            "{}",
+            json!({"providers":providers, "default":default, "default_error":route.err()})
+        );
+        return Ok(());
+    }
 
     let creds = concerto_config::CredentialStore::new();
 
@@ -498,16 +528,24 @@ fn run_providers_subcommand(args: &[String], project_root: &Path) -> anyhow::Res
     // Multi-provider model_settings.
     if let Some(ref ms) = config.model_settings {
         for p in &ms.providers {
-            let marker = if ms.global_default_model.as_deref() == Some(p.model.as_str()) {
-                " (default model route)"
-            } else {
-                ""
+            let marker = match &route {
+                Ok((selected, model)) if std::ptr::eq(*selected, p) => {
+                    format!(" (default model route for {model})")
+                }
+                _ => String::new(),
             };
             let key_status = match p.api_key(&creds) {
                 Ok(_) => "✓ key present",
                 Err(_) => "✗ no key",
             };
-            println!("[{}] {} — model: {} — {}{}", p.id, p.provider, p.model, key_status, marker);
+            println!(
+                "[{}] {} — model: {} — {}{}",
+                ProviderFactory::config_id(p),
+                p.provider,
+                p.model,
+                key_status,
+                marker
+            );
         }
     }
 

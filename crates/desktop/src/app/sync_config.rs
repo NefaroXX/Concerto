@@ -1,48 +1,21 @@
-//! Config/model sync helpers for [`App`] — NORM slice S47.
-//!
-//! This module owns two adjacent helper clusters moved verbatim from
-//! `app.rs`: the config-sync seam (memory enable sync, the muted-agent
-//! seed/persist pair, and the reload/re-derive chain
-//! `reconcile_config_from_reload` → `refresh_project_orchestration_keys` /
-//! `apply_reloaded_config` → `refresh_effective_roots_from_config`) and the
-//! model/provider cluster (`resolve_default_model`,
-//! `persist_active_model_selection`, `set_agent_model`,
-//! `sync_chat_model_options`, `discover_unfetched_models`,
-//! `fetch_models_for_provider`). Every body is line-for-line with its origin
-//! at the same 4-space `impl` indent; the only structural edit is each
-//! method becoming `pub(super)`, which keeps the existing callers — the
-//! `App::new` boot batch, the sibling submodule groups, and the tests in
-//! `app.rs`'s `mod tests` — resolving through `self.*` / `app.*` unchanged
-//! (the same visibility pattern as the sibling group modules). No `Message` /
-//! `App` shape change and no behavior change.
-//!
-//! Left in `app.rs` deliberately: the spend/cap status-bar helpers
-//! (`sync_session_cap_from_config`, `reset_spend_state`,
-//! `reconcile_cap_state`) and `refresh_plugin_providers` — none of them is a
-//! config/model sync seam.
-
+//! Synchronize the desktop's model selection and project settings with the
+//! effective configuration shared by the runtime.
 use super::*;
 
 impl App {
-    /// Resolve the default chat model for the active provider.
-    ///
-    /// Under Option-1 models live on agent role assignments, not on providers,
-    /// so we prefer the model assigned to a role that targets the active
-    /// provider. Falls back to the first available model option.
+    /// Explicitly choosing an endpoint uses its own model. A specialist
+    /// assignment cannot silently redirect the chat.
     pub(super) fn resolve_default_model(&self) -> String {
-        if !self.active_provider_id.is_empty() {
-            for assignment in self.runtime_assignments() {
-                if assignment.provider_config_id == self.active_provider_id {
-                    if let Some(model) = &assignment.model_override {
-                        if !model.is_empty() {
-                            return model.clone();
-                        }
-                    }
-                }
-            }
-        }
-        // Fall back to the first available model option.
-        self.chat_model_options.first().cloned().unwrap_or_default()
+        let Some(config) = self.config.as_ref() else {
+            return String::new();
+        };
+        concerto_providers::factory::ProviderFactory::select_configured_model(
+            config,
+            Some(&self.active_provider_id),
+            None,
+        )
+        .map(|(_, model)| model.to_owned())
+        .unwrap_or_default()
     }
 
     pub(super) fn persist_active_model_selection(&mut self) {

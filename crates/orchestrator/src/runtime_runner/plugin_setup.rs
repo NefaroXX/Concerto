@@ -1,26 +1,4 @@
-//! Plugin & tool-setup cluster for `runtime_runner_impl`.
-//!
-//! This module owns the run's plugin/tool bootstrap: WASM plugin host,
-//! capability-store, and manager construction (`build_plugin_manager`), the
-//! per-candidate plugin loader plus the shared-handle wrapper
-//! (`load_discovered_plugins` / `load_and_configure_plugins`), the tool
-//! registry assembly (`build_tool_registry`), provider/model resolution
-//! (`resolve_provider_and_model` over the parent's `resolve_provider` /
-//! `resolve_model_id`), and the ADR-66 §3 tool-support predicates
-//! (`tool_support_override` / `advertised_tool_support`). The cluster moves
-//! verbatim from `runtime_runner.rs` (NORM S21c): no behavior, signature, or
-//! call-site change.
-//!
-//! Stability contract: every item is `pub(crate)` and re-exported by the
-//! parent's `pub(crate) use plugin_setup::*;`, so all call sites stay
-//! byte-identical — including `memory_bootstrap`'s
-//! `use super::{resolve_provider_and_model, ...}` and the ADR-66 precedence
-//! test `tool_support_override_reads_the_resolved_config_override` in
-//! `runtime_runner::runtime_runner_tests`. This file is loaded via the
-//! parent's explicit `#[path = "runtime_runner/plugin_setup.rs"]`, mirroring
-//! `runtime_runner/recorders.rs` and `runtime_runner/memory_bootstrap.rs`
-//! (the parent itself is loaded via `#[path]` as `runtime_runner_impl`).
-
+//! Plugin discovery, tool registration and provider capability overrides.
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -29,7 +7,6 @@ use concerto_core::event::EventBus;
 use concerto_core::traits::policy::AuditLog;
 use concerto_core::traits::provider::LlmProvider;
 use concerto_core::types::ToolRegistry;
-use concerto_core::OrchestratorError;
 
 use concerto_lsp::tools::*;
 
@@ -41,8 +18,6 @@ use concerto_providers::factory::ProviderFactory;
 use concerto_tools::filesystem::{FilesystemTool, WriteTool};
 use concerto_tools::git::GitTool;
 use concerto_tools::virtual_fs::VirtualFs;
-
-use super::{resolve_model_id, resolve_provider};
 
 /// Build a fresh WASM plugin host, capability store, and manager. Returns both
 /// the host and the manager (the per-candidate loader in
@@ -296,33 +271,6 @@ pub(crate) fn build_tool_registry(
     registry.register(Box::new(GetInlayHints));
 
     registry
-}
-
-/// Resolve both the provider and the effective model ID from configuration.
-///
-/// Delegates to the existing [`resolve_model_id`] and [`resolve_provider`]
-/// functions. Returns both values so callers need not duplicate the resolution
-/// logic.
-/// A fully-resolved run model: the built provider, the effective model name,
-/// and the offering provider-config id (`None` for plugin-backed and
-/// env-fallback providers).
-pub(crate) type ResolvedRunModel = (Arc<dyn LlmProvider>, String, Option<String>);
-
-pub(crate) fn resolve_provider_and_model(
-    config: &AppConfig,
-    selected_provider_id: Option<String>,
-    selected_model: Option<String>,
-    plugin_providers: &HashMap<String, Arc<dyn LlmProvider>>,
-) -> Result<ResolvedRunModel, OrchestratorError> {
-    let model =
-        resolve_model_id(config, selected_provider_id.as_deref(), selected_model.as_deref());
-    let (provider, provider_config_id) = resolve_provider(
-        config,
-        selected_provider_id,
-        selected_model.as_deref(),
-        plugin_providers,
-    )?;
-    Ok((provider, model, provider_config_id))
 }
 
 /// The `supports_tool_calling` explicit-config override for the resolved

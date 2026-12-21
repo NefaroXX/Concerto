@@ -95,41 +95,8 @@ pub(super) fn transcript_to_entries(entries: Vec<TranscriptEntry>) -> Vec<views:
 }
 
 pub(super) fn configured_default_route(config: &AppConfig) -> (String, String) {
-    if let Some(settings) = &config.model_settings {
-        let assignment_default = settings.agent_assignments.iter().find_map(|assignment| {
-            assignment
-                .model_override
-                .as_deref()
-                .filter(|model| !model.trim().is_empty())
-                .map(|model| (assignment.provider_config_id.as_str(), model))
-        });
-        let model = settings
-            .global_default_model
-            .as_deref()
-            .filter(|model| !model.trim().is_empty())
-            .or_else(|| {
-                settings
-                    .providers
-                    .iter()
-                    .map(|provider| provider.model.as_str())
-                    .find(|model| !model.trim().is_empty())
-            })
-            .or_else(|| assignment_default.map(|(_, model)| model))
-            .unwrap_or_default()
-            .to_string();
-        let provider = ProviderFactory::config_for_model(settings, &model, None)
-            .or_else(|| {
-                assignment_default.and_then(|(provider_id, _)| {
-                    settings.providers.iter().find(|provider| provider.id == provider_id)
-                })
-            })
-            .or_else(|| settings.providers.first());
-        return (provider.map(ProviderFactory::config_id).unwrap_or_default(), model);
-    }
-    config
-        .primary_provider_config
-        .as_ref()
-        .map(|provider| (ProviderFactory::config_id(provider), provider.model.clone()))
+    ProviderFactory::select_configured_model(config, None, None)
+        .map(|(provider, model)| (ProviderFactory::config_id(provider), model.to_owned()))
         .unwrap_or_default()
 }
 

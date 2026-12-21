@@ -3887,3 +3887,56 @@ user workflows in the [harness review](harness-review.md).
   1,078 packages. Compared all 68 duplicate-version warnings with the prior
   scan. The H28 set is unchanged. Rechecked all 871 build and test inputs.
   Local records use `target/harness-reliability/h44-h49-ci-*`.
+
+## 2026-12-21 — H47, one-turn provider and model selection
+
+- Submitted H44–H46 and H49 as [PR #386](https://github.com/NefaroXX/Concerto/pull/386)
+  at `519372d`. Continued H47 on a separate topic branch while CI ran.
+- The new CLI regression failed on an unknown default. A listener received
+  a prompt despite the invalid model. Separate inspection found that an
+  OpenAI-only environment could use a Claude request model, and that
+  coordinator profiles inherited primary-model capabilities after switching
+  to an alternate model.
+- Configured runs now select a provider and model together. The coordinator
+  reuses the connector chosen before session creation. Profile generation
+  takes the selected model. A plugin exposes its manifest model and a
+  key-only setup uses the connector's own default. The initial strict build
+  caught an unused coordinator binding. Removed the redundant lookup and
+  kept stale coordinator assignments out of the role registry.
+- Added `providers list --json`, `run --provider ID`, `run --model MODEL`
+  and `provider_metrics` in JSON output. Two independent loopback listeners
+  confirm which destination got each request. All ten focused tests passed,
+  including the original failure case, both key-only constructors and
+  opposite tool-support declarations on the same provider. The red and
+  corrected runs are in `target/harness-reliability/h47-*`.
+- Extended the two-listener fixture through a real write and verification.
+  The first assertion expected one metrics row per completion. Inspection
+  showed that a single-agent loop intentionally settles an aggregate.
+  Replaced the count assumption with exact checks of both provider replies,
+  the CLI total, the metrics row, session totals and individual message
+  usage. All eight headless integration tests passed. Updated the CLI guide.
+- The desktop test for a missing role model could satisfy its assertion
+  with an unrelated missing provider. Supplied the runtime's provider list
+  and checked for the named specialist. The shared preflight checks the
+  configured destination and uses it for new interactive session labels.
+- The first full battery stopped in `text_focus_tracks_chat_input`. The
+  empty configuration now correctly rejects dispatch, while the test
+  expected the editor to clear. Verified both behaviors in one test.
+  Rejection retains focus and the original draft. After supplying a working
+  local provider the same text is accepted and the editor clears.
+- Replaced two tautological desktop assertions with actual model selections.
+  Desktop and terminal use the shared configured-model resolver and picker
+  candidates. Neither borrows an unrelated specialist assignment for chat.
+  All 17 focused frontend and routing checks passed. Restarted the full
+  battery from scratch under `h47-ci2`.
+- [PR #386](https://github.com/NefaroXX/Concerto/pull/386) passed 12 GitHub
+  jobs and merged into `dev` as `bb156f9`. Checked the merge parents and
+  verified its tree matched `519372d`. Fast-forwarded the routing branch
+  without changing its source inputs.
+- Saved the resolver in `e79eae6`, the shared runtime and interactive
+  behavior in `58cf47f` and headless commands in `40ddfec`. The final
+  local run passed all 18 stages. Of the workspace tests, 6,280 passed,
+  none failed and 17 were ignored. Checked all 872 source inputs, the
+  65 benchmark cases, 13 Python tests and both dependency checks.
+  The H28 duplicate-version warning set matched the prior 68 entries.
+  The first eight jobs on the #386 merge passed and six were pending.

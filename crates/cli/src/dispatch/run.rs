@@ -79,6 +79,8 @@ pub(crate) struct RunOptions {
     pub(crate) prompt: String,
     pub(crate) project: PathBuf,
     pub(crate) session: SessionSelection,
+    pub(crate) provider_id: Option<String>,
+    pub(crate) model: Option<String>,
     pub(crate) multi_agent: bool,
     pub(crate) fast: bool,
     pub(crate) json: bool,
@@ -97,6 +99,8 @@ struct RunRequest {
     prompt: PromptSpec,
     project: PathBuf,
     session: SessionSelection,
+    provider_id: Option<String>,
+    model: Option<String>,
     multi_agent: bool,
     fast: bool,
     json: bool,
@@ -129,6 +133,8 @@ fn usage() -> String {
          \x20   -p, --project <DIR>      Project root (default: current project)\n\
          \x20       --new                Start a separate, persistent conversation\n\
          \x20       --resume <ID|active> Require a session in this project\n\
+         \x20       --provider <ID>      Use this configured provider for the turn\n\
+         \x20       --model <MODEL>      Choose an offered model for the turn\n\
          \x20   -m, --multi-agent        Use coordinator multi-agent orchestration\n\
          \x20   -f, --fast               Skip memory retrieval for trivial tasks\n\
          \x20       --approvals <MODE>   deny (default, fail-closed) | auto\n\
@@ -214,6 +220,8 @@ fn run_request(request: RunRequest) -> anyhow::Result<RunOutcome> {
         prompt: resolve_prompt(&request.prompt)?,
         project: request.project,
         session: request.session,
+        provider_id: request.provider_id,
+        model: request.model,
         multi_agent: request.multi_agent,
         fast: request.fast,
         json: request.json,
@@ -239,6 +247,8 @@ fn run_request(request: RunRequest) -> anyhow::Result<RunOutcome> {
 fn parse_run_args(args: &[String], default_project: Option<&Path>) -> anyhow::Result<ParsedRun> {
     let mut project = default_project.map(Path::to_path_buf);
     let mut session = SessionSelection::ProjectDefault;
+    let mut provider_id = None;
+    let mut model = None;
     let mut multi_agent = false;
     let mut fast = false;
     let mut json = false;
@@ -260,6 +270,21 @@ fn parse_run_args(args: &[String], default_project: Option<&Path>) -> anyhow::Re
             "--" => {
                 positionals.extend_from_slice(&args[index + 1..]);
                 break;
+            }
+            "--provider" | "--model" => {
+                let target = if arg == "--provider" { &mut provider_id } else { &mut model };
+                if target.is_some() {
+                    anyhow::bail!("supply {arg} only once");
+                }
+                index += 1;
+                let value = args.get(index).map(String::as_str).unwrap_or_default();
+                if value.trim().is_empty()
+                    || value.trim().starts_with('-')
+                    || value.chars().any(char::is_control)
+                {
+                    anyhow::bail!("{arg} requires a non-empty name");
+                }
+                *target = Some(value.trim().to_string());
             }
             "--new" | "--resume" => {
                 if session != SessionSelection::ProjectDefault {
@@ -371,6 +396,8 @@ fn parse_run_args(args: &[String], default_project: Option<&Path>) -> anyhow::Re
         prompt,
         project,
         session,
+        provider_id,
+        model,
         multi_agent,
         fast,
         json,
@@ -615,6 +642,7 @@ pub(crate) async fn execute_with_runner(
     let request =
         RequestBuilder::new(options.prompt.clone(), options.project.clone(), cancel.clone())
             .with_single_agent(!options.multi_agent)
+            .with_provider_model(options.provider_id.clone(), options.model.clone())
             .with_memory_enabled(memory_enabled(options.fast, config.memory.enabled))
             .build();
 
@@ -864,6 +892,7 @@ fn build_json(
         "session_id": session_id.map(|id| id.to_string()),
         "run_id": run_id,
         "provider_error_class": provider_error_class,
+        "provider_metrics": output.map(|result| result.provider_metrics.as_slice()).unwrap_or_default(),
         "recording": {
             "status": recording_status,
             "event_log": recording.map(|health| &health.event_log),
@@ -1476,6 +1505,8 @@ mod tests {
             prompt: prompt.to_string(),
             project: project.to_path_buf(),
             session: SessionSelection::ProjectDefault,
+            provider_id: None,
+            model: None,
             multi_agent: false,
             fast: false,
             json,
@@ -1770,6 +1801,30 @@ mod tests {
         assert_eq!(request.approvals, ApprovalMode::Auto);
         assert_eq!(request.timeout, Some(Duration::from_secs(30)));
         assert!(request.project.is_dir(), "project must resolve to a real directory");
+    }
+
+    #[test]
+    fn run_model_and_provider_require_one_unambiguous_value_each() {
+        let dir = TempDir::new().unwrap();
+        let parse = |args: &[&str]| {
+            let args = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            parse_run_args(&args, Some(dir.path()))
+        };
+        let ParsedRun::Options(request) =
+            parse(&["--model", " x/y ", "task", "--provider", "api"]).unwrap()
+        else {
+            panic!("expected a request")
+        };
+        assert_eq!(request.provider_id.as_deref(), Some("api"));
+        assert_eq!(request.model.as_deref(), Some("x/y"));
+        assert_eq!(request.prompt, PromptSpec::Literal("task".into()));
+        for flag in ["--provider", "--model"] {
+            for value in ["", " ", "--json", "name\ninjection", " -"] {
+                assert!(parse(&[flag, value]).is_err());
+            }
+            assert!(parse(&[flag]).is_err());
+            assert!(parse(&[flag, "one", flag, "two"]).is_err());
+        }
     }
 
     #[test]

@@ -26,7 +26,9 @@ pub fn validate_provider_setup(
         provider_readiness(&resolved, &definition, credentials.exists(&resolved.keyring_key))
             .is_ready()
     };
-    let Some(provider) = providers.iter().find(|provider| provider.id == provider_id) else {
+    let Some(provider) =
+        providers.iter().find(|provider| ProviderFactory::config_id(provider) == provider_id)
+    else {
         return Some("no active provider is selected".into());
     };
     if !ready(provider, model) {
@@ -36,9 +38,14 @@ pub fn validate_provider_setup(
         ));
     }
     for assignment in assignments {
+        // The coordinator always uses the run selection. Stale roster data
+        // for that name must not block a valid choice.
+        if assignment.agent_role.trim().eq_ignore_ascii_case("coordinator") {
+            continue;
+        }
         let valid = providers
             .iter()
-            .find(|provider| provider.id == assignment.provider_config_id)
+            .find(|provider| ProviderFactory::config_id(provider) == assignment.provider_config_id)
             .zip(assignment.model_override.as_deref().filter(|model| !model.trim().is_empty()))
             .is_some_and(|(provider, model)| ready(provider, model));
         if !valid {
@@ -51,27 +58,87 @@ pub fn validate_provider_setup(
     None
 }
 
+/// Use the same destination for new-session labels as the runtime uses for
+/// inference. Resuming a session never rewrites its original labels.
+pub(super) fn session_route(
+    config: &AppConfig,
+    options: &ConversationOptions,
+) -> Result<(String, String), String> {
+    let (provider, model) = ProviderFactory::select_configured_model(
+        config,
+        options.provider_id.as_deref(),
+        options.model.as_deref(),
+    )?;
+    Ok((ProviderFactory::config_id(provider), model.to_owned()))
+}
+
 pub(super) fn validate_options(
     config: &AppConfig,
     options: &ConversationOptions,
 ) -> Option<String> {
-    // Legacy/env/plugin routes are resolved by the execution factory. Do not
-    // prohibit those routes merely because they have no model-settings rows.
-    let settings = config.model_settings.as_ref()?;
-    if settings.providers.is_empty() {
-        return None;
+    // Interactive turns always enter through the coordinator. It needs a
+    // configured model profile for dispatch, including self-execution.
+    if config.model_settings.as_ref().is_none_or(|settings| settings.providers.is_empty()) {
+        return Some("multi-agent mode requires a provider configured in model_settings".into());
     }
-    let model = options
-        .model
-        .as_deref()
-        .filter(|model| !model.trim().is_empty())
-        .or(settings.global_default_model.as_deref())
-        .unwrap_or("");
-    let provider = options
-        .provider_id
-        .as_deref()
-        .and_then(|id| settings.providers.iter().find(|provider| provider.id == id))
-        .or_else(|| ProviderFactory::config_for_model(settings, model, None))
-        .or_else(|| settings.providers.first())?;
-    validate_provider_setup(&settings.providers, &settings.agent_assignments, &provider.id, model)
+    let (provider_id, model) = match session_route(config, options) {
+        Ok(pair) => pair,
+        Err(error) => return Some(error),
+    };
+    let assignments = config
+        .model_settings
+        .as_ref()
+        .map(|settings| settings.agent_assignments.as_slice())
+        .unwrap_or_default();
+    validate_provider_setup(
+        ProviderFactory::configured_providers(config),
+        assignments,
+        &provider_id,
+        &model,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interactive_preflight_and_session_label_follow_the_same_selection() {
+        let mut config = AppConfig {
+            model_settings: Some(concerto_config::ModelSettings {
+                providers: vec![ProviderConfig {
+                    id: "local".into(),
+                    provider: "ollama".into(),
+                    model: "primary".into(),
+                    extra_models: vec!["alternate".into()],
+                    ..Default::default()
+                }],
+                global_default_model: Some("alternate".into()),
+                agent_assignments: vec![AgentModelAssignment {
+                    agent_role: "coordinator".into(),
+                    provider_config_id: "deleted".into(),
+                    model_override: None,
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut options = ConversationOptions {
+            project_dir: ".".into(),
+            provider_id: None,
+            model: None,
+            fast: true,
+        };
+        assert_eq!(validate_options(&config, &options), None);
+        assert_eq!(session_route(&config, &options).unwrap(), ("local".into(), "alternate".into()));
+        options.provider_id = Some("local".into());
+        assert_eq!(session_route(&config, &options).unwrap(), ("local".into(), "primary".into()));
+        options.model = Some("missing".into());
+        assert!(validate_options(&config, &options).unwrap().contains("missing"));
+        options.model = None;
+        options.provider_id = Some("deleted".into());
+        assert!(validate_options(&config, &options).unwrap().contains("deleted"));
+        config.model_settings = None;
+        assert!(validate_options(&config, &options).unwrap().contains("model_settings"));
+    }
 }

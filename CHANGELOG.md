@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Choose a configured model for a single turn with `run --provider ID` and
+  `--model MODEL`. Inspect accepted names with `providers list --json` and
+  review each run's usage records in `provider_metrics`.
 - Start a separate headless conversation with `concerto run --new`, or
   continue a specific session with `--resume ID` or `--resume active`.
   Discover IDs with `concerto sessions list --json` and inspect a transcript
@@ -184,6 +187,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Reject missing or incompatible provider selections before inference.
+  Single-agent and coordinator runs use the same model selection, including
+  alternate models with different tool capabilities.
 - Starting a turn preserves staged and unstaged edits, even when the project
   is inside a larger repository. Explicit stash checkpoints capture tracked
   changes at the worktree root and restore by object ID.

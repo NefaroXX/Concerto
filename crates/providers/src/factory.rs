@@ -67,20 +67,90 @@ impl ProviderFactory {
         }
     }
 
-    /// Whether one provider configuration advertises a model.
-    ///
-    /// A provider config offers a model when the name equals its primary
-    /// `model`, appears in `extra_models` or `cached_models`, or is offered by
-    /// the static catalog paths. `extra_models` is purely additive — it can
-    /// never shadow the primary `model` (the primary always wins on exact
-    /// match). This is the single offer predicate behind
-    /// [`ProviderFactory::config_for_model`].
+    /// Configured routes in execution order. A legacy configuration is used
+    /// only when there are no modern provider rows.
+    pub fn configured_providers(config: &concerto_config::AppConfig) -> &[ProviderConfig] {
+        config
+            .model_settings
+            .as_ref()
+            .filter(|settings| !settings.providers.is_empty())
+            .map(|settings| settings.providers.as_slice())
+            .unwrap_or_else(|| config.primary_provider_config.as_slice())
+    }
+
+    /// Use the same purely local model list for discovery and the pickers.
+    pub fn offered_models(provider: &ProviderConfig) -> Vec<String> {
+        crate::provider_defs::picker_model_options(provider)
+    }
+
+    /// Whether a name is primary, explicitly configured, discovered or in
+    /// the built-in catalog for this provider.
     pub fn config_offers_model(provider: &ProviderConfig, model: &str) -> bool {
-        let definition = crate::provider_defs::provider_definition(&provider.provider);
-        let mut options = crate::provider_defs::model_options_for(provider, &definition, None);
-        options.extend(provider.cached_models.iter().cloned());
-        options.extend(provider.extra_models.iter().cloned());
-        options.iter().any(|candidate| candidate == model)
+        // Exact custom IDs can differ only in case. The human-facing
+        // picker collapses such spellings, but an explicit ID stays valid.
+        provider.extra_models.iter().chain(&provider.cached_models).any(|name| name.trim() == model)
+            || Self::offered_models(provider).iter().any(|candidate| candidate == model)
+    }
+
+    /// Resolve an execution request as one provider/model pair. An explicit
+    /// ID is a destination constraint. An invalid pair must never send the
+    /// prompt to another endpoint, even when that endpoint offers the model.
+    pub fn select_configured_model<'a>(
+        config: &'a concerto_config::AppConfig,
+        provider_id: Option<&'a str>,
+        model: Option<&'a str>,
+    ) -> Result<(&'a ProviderConfig, &'a str), String> {
+        let providers = Self::configured_providers(config);
+        let provider_id = provider_id.map(str::trim).filter(|id| !id.is_empty());
+        let selected = model.map(str::trim).filter(|name| !name.is_empty());
+        let default = config
+            .model_settings
+            .as_ref()
+            .filter(|settings| !settings.providers.is_empty())
+            .and_then(|settings| settings.global_default_model.as_deref())
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+
+        if let Some(id) = provider_id {
+            let mut matches = providers.iter().filter(|p| Self::config_id(p) == id);
+            let provider = matches.next().ok_or_else(|| {
+                format!("selected provider configuration '{id}' no longer exists")
+            })?;
+            if matches.next().is_some() {
+                return Err(format!("provider configuration '{id}' is ambiguous"));
+            }
+            // An explicit provider without a model uses its own primary.
+            let primary = provider.model.trim();
+            let model = selected
+                .or_else(|| (!primary.is_empty()).then_some(primary))
+                .or(default)
+                .ok_or_else(|| {
+                format!("provider configuration '{id}' has no selected model")
+            })?;
+            if !Self::config_offers_model(provider, model) {
+                return Err(format!(
+                    "provider configuration '{id}' does not offer model '{model}'"
+                ));
+            }
+            return Ok((provider, model));
+        }
+
+        if let Some(model) = selected.or(default) {
+            let provider = providers
+                .iter()
+                .find(|p| Self::config_offers_model(p, model))
+                .ok_or_else(|| format!("no configured provider offers model '{model}'"))?;
+            return Ok((provider, model));
+        }
+        let provider = providers.first().ok_or("no configured provider")?;
+        let model = provider.model.trim();
+        if model.is_empty() {
+            return Err(format!(
+                "provider configuration '{}' has no selected model",
+                Self::config_id(provider)
+            ));
+        }
+        Ok((provider, model))
     }
 
     /// Resolve the provider configuration that advertises a model.
@@ -94,7 +164,9 @@ impl ProviderFactory {
         preferred_provider_id: Option<&str>,
     ) -> Option<&'a ProviderConfig> {
         preferred_provider_id
-            .and_then(|id| settings.providers.iter().find(|provider| provider.id == id))
+            .and_then(|id| {
+                settings.providers.iter().find(|provider| Self::config_id(provider) == id)
+            })
             .filter(|provider| Self::config_offers_model(provider, model))
             .or_else(|| {
                 settings
@@ -599,90 +671,97 @@ impl ProviderFactory {
         settings
             .providers
             .iter()
-            .map(|config| {
-                let (cost_per_1k_tokens, avg_latency_ms) = match config.provider.as_str() {
-                    "openai" => (0.006, 800),
-                    "anthropic" => (0.009, 1200),
-                    "google" => (0.005, 600),
-                    "openrouter" => (0.003, 1000),
-                    "ollama" => (0.000, 200),
-                    "nim" => (0.001, 400),
-                    "opencode" => (0.005, 600),
-                    // DeepSeek V4 Flash: $0.14/$0.28 per MTok blended ≈
-                    // $0.0002/1k tokens — the cheapest frontier tier.
-                    "deepseek" => (0.0002, 800),
-                    // Tier-1 OpenAI-compatible providers (blended 3:1
-                    // in:out representative flagship pricing, see the docs
-                    // table in `ProviderRegistry::routing_profiles`).
-                    "groq" => (0.0006, 150),
-                    "together" => (0.001, 600),
-                    "mistral" => (0.0008, 700),
-                    "xai" => (0.003, 800),
-                    "fireworks" => (0.0009, 400),
-                    "cerebras" => (0.0009, 250),
-                    "cohere" => (0.004, 900),
-                    // Tier-2 OpenAI-compatible providers (blended 3:1 in:out
-                    // representative flagship pricing, see the docs table in
-                    // `ProviderRegistry::routing_profiles`).
-                    "deepinfra" => (0.0002, 600),
-                    "perplexity" => (0.006, 500),
-                    "sambanova" => (0.0008, 700),
-                    "dashscope" => (0.0006, 700),
-                    "moonshot" => (0.003, 700),
-                    "zhipu" => (0.001, 600),
-                    "novita" => (0.0003, 800),
-                    _ => (0.005, 500),
-                };
-                let mut profile = RoutingProfile {
-                    provider_config_id: Self::config_id(config),
-                    provider: config.provider.clone(),
-                    model: config.model.clone(),
-                    cost_per_1k_tokens,
-                    avg_latency_ms,
-                    context_window: 8192,
-                    // ADR-66 §3 / ADR-75: per-model capability resolution.
-                    // The explicit-config override (level 1) is applied below
-                    // from `model_profile_overrides`, so it is passed as
-                    // `None` here; provider-advertised metadata (level 2),
-                    // captured from the last discovery listing, is consulted
-                    // next and wins over the optimistic default (level 3).
-                    supports_tool_calling: crate::capability::resolve_tool_support(
-                        &config.provider,
-                        &config.model,
-                        None,
-                        config.advertised_tool_support_for(&config.model),
-                    ),
-                    base_url: config.api_base.clone(),
-                    description: None,
-                };
-                if let Some(override_config) =
-                    settings.model_profile_overrides.get(&Self::config_id(config))
-                {
-                    if let Some(cost) = override_config
-                        .cost_per_1k_tokens
-                        .filter(|cost| cost.is_finite() && *cost >= 0.0)
-                    {
-                        profile.cost_per_1k_tokens = cost;
-                    }
-                    if let Some(latency) = override_config.avg_latency_ms {
-                        profile.avg_latency_ms = latency;
-                    }
-                    if let Some(context_window) = override_config.context_window {
-                        profile.context_window = context_window;
-                    }
-                    if let Some(supports_tool_calling) = override_config.supports_tool_calling {
-                        profile.supports_tool_calling = supports_tool_calling;
-                    }
-                    if let Some(base) = &override_config.base_url {
-                        profile.base_url = Some(base.clone());
-                    }
-                    if let Some(description) = &override_config.description {
-                        profile.description = Some(description.clone());
-                    }
-                }
-                profile
-            })
+            .map(|config| Self::profile_for_model(settings, config, &config.model))
             .collect()
+    }
+
+    /// Construct a routing profile for the actual model on this endpoint.
+    /// Discovered tool support can differ between models on the same pipe.
+    pub fn profile_for_model(
+        settings: &ModelSettings,
+        config: &ProviderConfig,
+        model: &str,
+    ) -> RoutingProfile {
+        let (cost_per_1k_tokens, avg_latency_ms) = match config.provider.as_str() {
+            "openai" => (0.006, 800),
+            "anthropic" => (0.009, 1200),
+            "google" => (0.005, 600),
+            "openrouter" => (0.003, 1000),
+            "ollama" => (0.000, 200),
+            "nim" => (0.001, 400),
+            "opencode" => (0.005, 600),
+            // DeepSeek V4 Flash: $0.14/$0.28 per MTok blended ≈
+            // $0.0002/1k tokens — the cheapest frontier tier.
+            "deepseek" => (0.0002, 800),
+            // Tier-1 OpenAI-compatible providers (blended 3:1
+            // in:out representative flagship pricing, see the docs
+            // table in `ProviderRegistry::routing_profiles`).
+            "groq" => (0.0006, 150),
+            "together" => (0.001, 600),
+            "mistral" => (0.0008, 700),
+            "xai" => (0.003, 800),
+            "fireworks" => (0.0009, 400),
+            "cerebras" => (0.0009, 250),
+            "cohere" => (0.004, 900),
+            // Tier-2 OpenAI-compatible providers (blended 3:1 in:out
+            // representative flagship pricing, see the docs table in
+            // `ProviderRegistry::routing_profiles`).
+            "deepinfra" => (0.0002, 600),
+            "perplexity" => (0.006, 500),
+            "sambanova" => (0.0008, 700),
+            "dashscope" => (0.0006, 700),
+            "moonshot" => (0.003, 700),
+            "zhipu" => (0.001, 600),
+            "novita" => (0.0003, 800),
+            _ => (0.005, 500),
+        };
+        let mut profile = RoutingProfile {
+            provider_config_id: Self::config_id(config),
+            provider: config.provider.clone(),
+            model: model.to_owned(),
+            cost_per_1k_tokens,
+            avg_latency_ms,
+            context_window: 8192,
+            // ADR-66 §3 / ADR-75: per-model capability resolution.
+            // The explicit-config override (level 1) is applied below
+            // from `model_profile_overrides`, so it is passed as
+            // `None` here; provider-advertised metadata (level 2),
+            // captured from the last discovery listing, is consulted
+            // next and wins over the optimistic default (level 3).
+            supports_tool_calling: crate::capability::resolve_tool_support(
+                &config.provider,
+                model,
+                None,
+                config.advertised_tool_support_for(model),
+            ),
+            base_url: config.api_base.clone(),
+            description: None,
+        };
+        if let Some(override_config) =
+            settings.model_profile_overrides.get(&Self::config_id(config))
+        {
+            if let Some(cost) =
+                override_config.cost_per_1k_tokens.filter(|cost| cost.is_finite() && *cost >= 0.0)
+            {
+                profile.cost_per_1k_tokens = cost;
+            }
+            if let Some(latency) = override_config.avg_latency_ms {
+                profile.avg_latency_ms = latency;
+            }
+            if let Some(context_window) = override_config.context_window {
+                profile.context_window = context_window;
+            }
+            if let Some(supports_tool_calling) = override_config.supports_tool_calling {
+                profile.supports_tool_calling = supports_tool_calling;
+            }
+            if let Some(base) = &override_config.base_url {
+                profile.base_url = Some(base.clone());
+            }
+            if let Some(description) = &override_config.description {
+                profile.description = Some(description.clone());
+            }
+        }
+        profile
     }
 }
 
@@ -1007,6 +1086,88 @@ mod tests {
         assert_eq!(profiles.len(), 1);
         assert_eq!(profiles[0].provider, "deepseek");
         assert_eq!(profiles[0].cost_per_1k_tokens, 0.0002);
+    }
+
+    #[test]
+    fn profile_uses_selected_model_capabilities_on_the_same_provider() {
+        let config = ProviderConfig {
+            id: "mixed".into(),
+            provider: "openai".into(),
+            model: "primary".into(),
+            cached_models: vec!["alternate".into()],
+            cached_model_tool_support: HashMap::from([
+                ("primary".into(), true),
+                ("alternate".into(), false),
+            ]),
+            ..Default::default()
+        };
+        let settings = ModelSettings { providers: vec![config.clone()], ..Default::default() };
+        let primary = ProviderFactory::build_profiles(&settings);
+        assert!(primary[0].supports_tool_calling);
+        let alternate = ProviderFactory::profile_for_model(&settings, &config, "alternate");
+        assert_eq!(alternate.model, "alternate");
+        assert!(!alternate.supports_tool_calling);
+        assert_eq!(primary[0].provider_config_id, alternate.provider_config_id);
+    }
+
+    #[test]
+    fn configured_model_resolves_a_single_destination_and_checks_explicit_pairs() {
+        let first = ProviderConfig {
+            id: "one".to_string(),
+            provider: "ollama".to_string(),
+            model: "first".to_string(),
+            extra_models: vec!["shared".to_string()],
+            ..Default::default()
+        };
+        let second = ProviderConfig {
+            id: "two".to_string(),
+            model: "second".to_string(),
+            cached_models: vec!["alternate".to_string()],
+            ..first.clone()
+        };
+        let config = concerto_config::AppConfig {
+            model_settings: Some(ModelSettings {
+                providers: vec![first, second],
+                global_default_model: Some("alternate".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for (id, model, expected) in [
+            (None, None, ("two", "alternate")),
+            (Some("one"), None, ("one", "first")),
+            (Some("two"), Some("shared"), ("two", "shared")),
+            (None, Some("shared"), ("one", "shared")),
+            (Some("two"), Some(" alternate "), ("two", "alternate")),
+        ] {
+            let (p, name) = ProviderFactory::select_configured_model(&config, id, model).unwrap();
+            assert_eq!((p.id.as_str(), name), expected);
+        }
+        for (id, model) in [
+            (Some("unknown"), Some("shared")),
+            (Some("one"), Some("alternate")),
+            (None, Some("unknown")),
+        ] {
+            assert!(ProviderFactory::select_configured_model(&config, id, model).is_err());
+        }
+    }
+
+    #[test]
+    fn legacy_model_selection_honors_the_synthetic_id_and_refuses_missing_models() {
+        let mut config = concerto_config::AppConfig {
+            primary_provider_config: Some(ProviderConfig {
+                provider: "ollama".into(),
+                model: "custom".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (p, model) =
+            ProviderFactory::select_configured_model(&config, Some("prov_ollama"), None).unwrap();
+        assert_eq!(model, "custom");
+        assert_eq!(p.provider, "ollama");
+        config.primary_provider_config.as_mut().unwrap().model.clear();
+        assert!(ProviderFactory::select_configured_model(&config, None, None).is_err());
     }
 
     #[test]
