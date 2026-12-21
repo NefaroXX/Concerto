@@ -1,12 +1,11 @@
 //! Bounded, revision-checked operator file operations through the shared executor.
-use base64::Engine;
 use concerto_core::{CancellationToken, ToolError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::harness_service::{HarnessService, HarnessServiceError};
 
-pub const MAX_DOCUMENT_BYTES: usize = 1024 * 1024;
+pub const MAX_DOCUMENT_BYTES: usize = concerto_core::executor::MAX_EDIT_BYTES;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceDocument {
@@ -52,12 +51,15 @@ impl HarnessService {
             .ok_or_else(|| refused("filesystem returned no text"))?
             .to_owned();
         let revision = blake3::hash(content.as_bytes()).to_hex().to_string();
+        if content.as_bytes().contains(&0) || result.data["content_hash"] != revision {
+            return Err(refused("document is not plain UTF-8 text"));
+        }
         Ok(WorkspaceDocument { path: path.into(), content, revision })
     }
 
     /// `expected = None` means create-only. Otherwise require the displayed
-    /// revision before applying an edit. This detects stale drafts, not a
-    /// cross-process compare-and-swap: external writers still require coordination.
+    /// revision before approval and again immediately before publication.
+    /// Uncoordinated external writers can still race the final filesystem call.
     pub async fn workspace_write(
         &self,
         path: &str,
@@ -83,19 +85,12 @@ impl HarnessService {
                 }
             }
         }
-        // Human edits must retain smart quotes, CRLF and every UTF-8 byte.
-        // The model-text channel intentionally normalizes typography.
-        let encoded = base64::engine::general_purpose::STANDARD.encode(content.as_bytes());
-        Ok(self
-            .invoke_executor(
-                "filesystem",
-                json!({
-                    "operation": "write", "path": path, "content_b64": encoded,
-                }),
-                cancel,
-            )
-            .await?
-            .data)
+        let mut request = json!({"operation":"write","path":path,"content":content});
+        match expected {
+            Some(revision) => request["expected_content_hash"] = json!(revision),
+            None => request["create_only"] = json!(true),
+        }
+        Ok(self.invoke_executor("filesystem", request, cancel).await?.data)
     }
 
     pub async fn workspace_delete(
@@ -106,7 +101,11 @@ impl HarnessService {
     ) -> Result<Value, HarnessServiceError> {
         self.workspace_check_revision(path, expected, cancel.clone()).await?;
         Ok(self
-            .invoke_executor("filesystem", json!({"operation": "delete", "path": path}), cancel)
+            .invoke_executor(
+                "filesystem",
+                json!({"operation": "delete", "path": path, "expected_content_hash": expected}),
+                cancel,
+            )
             .await?
             .data)
     }
@@ -196,6 +195,71 @@ mod tests {
         )
     }
 
+    struct ConcurrentEditor(std::path::PathBuf);
+
+    #[async_trait::async_trait]
+    impl concerto_core::traits::approval::ApprovalSink for ConcurrentEditor {
+        async fn request_approval(
+            &self,
+            action: &concerto_core::types::PolicyAction<'_>,
+            _: CancellationToken,
+        ) -> concerto_core::traits::approval::ApprovalDecision {
+            if matches!(action.input["operation"].as_str(), Some("write" | "delete")) {
+                std::fs::write(&self.0, "concurrent save").unwrap();
+            }
+            concerto_core::traits::approval::ApprovalDecision::Approve
+        }
+
+        async fn approve_all_for_session(&self, _: concerto_core::ids::Ulid, _: CancellationToken) {
+        }
+        async fn request_ack(
+            &self,
+            _: concerto_core::ids::Ulid,
+            _: &str,
+            _: CancellationToken,
+        ) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_mutations_preserve_edits_made_while_approval_is_pending() {
+        for operation in ["create", "edit", "delete"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("file.txt");
+            let mut registry = ToolRegistry::default();
+            let tool = FilesystemTool::new(
+                camino::Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap(),
+            );
+            let vfs = tool.vfs().clone();
+            registry.register(Box::new(tool));
+            let rule = PolicyRule::RequireApproval(Condition::Always);
+            let policy = Arc::new(SimplePolicyEngine::new(vec![rule], Arc::new(Audit)));
+            let executor = ToolExecutor::new(Arc::new(registry), policy)
+                .with_approval_sink(Arc::new(ConcurrentEditor(path.clone())));
+            let service = HarnessService::new(
+                Arc::new(executor),
+                SessionContext::new(concerto_core::ids::Ulid::new(), dir.path().to_owned()),
+            );
+            let cancel = CancellationToken::new();
+            let result = if operation == "create" {
+                service.workspace_write("file.txt", "mine", None, cancel).await
+            } else {
+                std::fs::write(&path, "original").unwrap();
+                let read = service.workspace_read("file.txt", cancel.clone()).await.unwrap();
+                if operation == "delete" {
+                    service.workspace_delete("file.txt", &read.revision, cancel).await
+                } else {
+                    service.workspace_write("file.txt", "mine", Some(&read.revision), cancel).await
+                }
+            };
+            assert!(result.is_err(), "{operation} unexpectedly applied");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "concurrent save", "{operation}");
+            assert!(vfs.lock().unwrap().changed_paths().is_empty());
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
     #[tokio::test]
     async fn edits_preserve_bytes_reject_stale_drafts_and_do_not_bypass_policy() {
         let dir = tempfile::tempdir().unwrap();
@@ -256,6 +320,27 @@ mod tests {
             .await
             .unwrap();
         assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn workspace_guarded_edit_round_trips_and_binary_documents_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("edit.txt");
+        std::fs::write(&file, "original").unwrap();
+        let service = service(dir.path(), false);
+        let cancel = CancellationToken::new();
+        let document = service.workspace_read("edit.txt", cancel.clone()).await.unwrap();
+        let updated = "“save” 🌍\r\n";
+        service
+            .workspace_write("edit.txt", updated, Some(&document.revision), cancel.clone())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), updated.as_bytes());
+        let revision = service.workspace_read("edit.txt", cancel.clone()).await.unwrap().revision;
+        service.workspace_delete("edit.txt", &revision, cancel.clone()).await.unwrap();
+        assert!(!file.exists());
+        std::fs::write(dir.path().join("binary"), b"before\0after").unwrap();
+        assert!(service.workspace_read("binary", cancel).await.is_err());
     }
 
     #[tokio::test]

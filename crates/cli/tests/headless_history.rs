@@ -736,6 +736,58 @@ async fn refusing_linked_outputs_preserves_the_report_warning_contract() {
 }
 
 #[tokio::test]
+async fn exact_edit_routes_a_single_change_through_the_real_tool_loop() {
+    let stream = tool_stream(
+        "filesystem",
+        json!({
+            "operation":"write", "path":"notes.txt", "old_string":"blue", "new_string":"bluebird"
+        }),
+    );
+    let mut fixture = Fixture::scripted(Some(stream)).await;
+    let file = fixture.project.join("notes.txt");
+    std::fs::write(&file, "π\r\nblue\r\nkeep this line").unwrap();
+    std::fs::write(
+        fixture.project.join("Makefile"),
+        "test:\n\t@grep -q bluebird notes.txt\n\t@printf verified > marker\n",
+    )
+    .unwrap();
+    let report = fixture
+        .json(
+            &[
+                "run",
+                "--new",
+                "--json",
+                "--approvals",
+                "auto",
+                "--timeout",
+                "20",
+                "Replace blue with bluebird in notes.txt. Preserve the other lines.",
+            ],
+            0,
+        )
+        .await;
+    assert_eq!(report["status"], "done", "{report}");
+    assert_eq!(report["files_modified"], json!(["notes.txt"]));
+    assert_eq!(report["tool_call_count"], 1);
+    assert_eq!(std::fs::read(&file).unwrap(), "π\r\nbluebird\r\nkeep this line".as_bytes());
+    assert_eq!(std::fs::read(fixture.project.join("marker")).unwrap(), b"verified");
+    let first = fixture.requests.try_recv().unwrap();
+    let tool = first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["function"]["name"] == "filesystem")
+        .unwrap();
+    let fields = &tool["function"]["parameters"]["properties"];
+    assert!(fields["old_string"].is_object() && fields["new_string"].is_object());
+    let reply = fixture.requests.try_recv().unwrap();
+    let messages = reply["messages"].to_string();
+    assert!(messages.contains("content_hash"), "{messages}");
+    assert!(!messages.contains("keep this line"), "the expanded file must stay local");
+    fixture.assert_no_requests();
+}
+
+#[tokio::test]
 async fn native_verification_requires_complete_output_after_a_real_single_agent_write() {
     for (limit, exit, status) in [(1024, 0, "done"), (4, 4, "blocked")] {
         let mut fixture = Fixture::scripted(Some(bluebird_stream())).await;

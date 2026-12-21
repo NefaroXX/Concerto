@@ -4039,3 +4039,64 @@ user workflows in the [harness review](harness-review.md).
   ignored, 65 benchmark cases and 13 Python checks. Both supply-chain
   gates passed. The 68 duplicate-version warnings tracked in H28 were
   unchanged. Based this branch on the verified interruption changes.
+
+## 2026-12-21 — H52, exact edits and stale file protection
+
+- The filesystem tool required a complete file for even a one-line change.
+  Added a unique literal replacement to its write operation. The executor
+  resolves the edit through an authorized, bounded read, then presents the
+  complete proposed write to the usual policy decision. A caller can also
+  require an earlier read's content hash.
+- Gate replay runs before expansion. Refuse a conflicting read claim and
+  prohibit merging different bytes into a version-bound approval. Recheck
+  the shared overlay and disk before publication. Preserve the original for
+  review and update the overlay only after a successful disk replacement.
+  The tools crate now uses its existing `tempfile` dependency at runtime.
+- All 78 targeted checks passed, including overlap, deletion, stale claims,
+  refused reads and writes, approval-time changes, cancellation, replays,
+  native tool aliases and an end-to-end model call. The independent
+  `target/harness-reliability/h52-after.log` fixture preserved Unicode
+  and CRLF, reported a single edit and recorded an allowed read followed
+  by one approved write. An earlier fixture sent whole-file content and
+  was discarded. Started the complete `h52-ci` run.
+- Saved the implementation in `f561898`. All 18 local stages passed on
+  878 verified inputs. Counted 6,313 passing tests, zero failures and 17
+  ignored. All 65 benchmark cases, 13 Python checks and both dependency
+  gates passed. The H28 duplicate-version warning list remained at 68.
+
+## 2026-12-21 — H53, workspace saves and deletes during approval
+
+- Found a gap between the operator's revision check and the actual write or
+  delete. Approval could wait while another writer changed the document.
+  Carry the revision through policy and check again under the shared
+  filesystem lock. Publish new files without replacing another writer's
+  directory entry. Prevent an approval for one revision from being merged
+  into a different one by the write gate. Reject binary documents.
+- All 84 targeted checks passed. A test approval sink writes competing
+  content during each create, edit and delete. Every request refused to
+  clobber the competing file and left the overlay and directory clean.
+  Also covered stale gate requests before persistence, duplicate creates,
+  successful saves and byte-for-byte Unicode and CRLF round trips.
+- A separate CLI probe exercised eight workspace commands without a
+  provider. Duplicate creation and stale edit and delete requests failed,
+  and the new revision allowed deletion. Assertions on the disk bytes
+  passed. See `target/harness-reliability/h53-after.log`. Started all 18
+  local stages as `h53-ci`.
+
+### Integration through 13:18 UTC
+
+- The provider selection merge `7b61964` passed all 14 hosted jobs.
+  [#388](https://github.com/NefaroXX/Concerto/pull/388) passed 12/12 with
+  no open review comments. Merged inspection and planning as `7bb6493` and
+  verified the merge parents and the full tree. Started post-merge checks.
+- Opened [#389](https://github.com/NefaroXX/Concerto/pull/389) for H50
+  and H51 together at `0197256`. The separate implementation commits and
+  both local verification runs cover a single workflow from interruption
+  through safe publication of the terminal report.
+
+### H53 verification
+
+- Saved `e9f9554`. All 18 stages passed on 878 verified inputs. Counted
+  6,317 passing tests, zero failures and 17 ignored, with 65 benchmark cases
+  and 13 Python checks. Both supply-chain gates passed. All 68 H28 warnings
+  matched the prior run.

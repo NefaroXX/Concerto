@@ -17,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Recheck workspace edits and deletions after approval. Create-only writes
+  refuse an intervening file, and stale operations preserve the new content.
+- Replace one exact text match with the filesystem tool. Concerto checks
+  read permission, presents the full proposed write for approval and
+  refuses ambiguous matches and stale versions.
 - Preserve observed session IDs, usage, recording results and single-agent
   tool activity when `run` fails or times out. Ctrl+C and Unix SIGTERM
   now request cancellation during execution and produce terminal reports.
