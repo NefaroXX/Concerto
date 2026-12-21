@@ -229,7 +229,7 @@ async fn stage_tracker_completion_reflects_required_verification() {
             resume_checkpoint_json: None,
         };
 
-        let settlement = RunSettlement::new();
+        let settlement = RunSettlement::default();
         let output = execute_agent_loop(
             req,
             &services,
@@ -312,7 +312,7 @@ async fn stage_tracker_omits_complete_when_run_fails() {
         resume_checkpoint_json: None,
     };
 
-    let settlement = RunSettlement::new();
+    let settlement = RunSettlement::default();
     let result = execute_agent_loop(
         req,
         &services,

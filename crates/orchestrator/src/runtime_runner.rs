@@ -16,6 +16,7 @@ use crate::plan_approval::{
     rehydrate_durable_binding, ApprovedPlanContext, PlanBinding, PlanLedger,
 };
 use crate::registry::AgentRegistry;
+use crate::run_progress::RunObserver;
 use crate::session_manager::{ProjectSessionManager, SessionStart};
 use crate::{AgentRelationship, CollaborationRule};
 
@@ -537,13 +538,29 @@ async fn persist_spend_records(
 /// on the same run (e.g. an error tail reached after a success tail already
 /// settled) is a no-op, so no duplicate rows reach `provider_metrics` /
 /// `spend_records` or the session aggregates.
+#[derive(Default)]
 struct RunSettlement {
     done: AtomicBool,
+    observer: Option<RunObserver>,
 }
 
 impl RunSettlement {
-    fn new() -> Self {
-        Self { done: AtomicBool::new(false) }
+    fn start(observer: Option<RunObserver>, session_id: Ulid) -> Self {
+        if let Some(progress) = &observer {
+            progress.started(session_id);
+        }
+        Self { observer, ..Self::default() }
+    }
+
+    fn recording(
+        &self,
+        event_log: concerto_core::recording::RecorderOutcome,
+        transcript: concerto_core::recording::RecorderOutcome,
+    ) {
+        if let Some(progress) = &self.observer {
+            progress
+                .recording(concerto_core::recording::RecordingIntegrity { event_log, transcript });
+        }
     }
 
     /// Atomically claim the one settlement write for this run.
@@ -575,6 +592,9 @@ async fn settle_run_accounting(
 ) {
     if !settlement.claim() {
         return;
+    }
+    if let Some(progress) = &settlement.observer {
+        progress.usage(metrics);
     }
     persist_provider_metrics(store, session_id, metrics).await;
     persist_spend_records(store, session_id, task_id, metrics).await;
@@ -1482,6 +1502,7 @@ async fn execute_agent_loop(
     // ADR-82 single-agent manifest injection: the barrier-collected digest
     // rides the system prompt in the shared block shape (descriptive only).
     .with_environment_manifest(environment_manifest_digest);
+    agent = agent.with_run_observer(settlement.observer.clone());
     let execute_granted = verifier.is_some();
     agent = match verifier {
         Some(service) => agent.with_verifier_service(service),
@@ -1514,10 +1535,10 @@ async fn execute_agent_loop(
             // Flush any partial transcript before surfacing the failure
             // (ADR-36): still-`Running` tool calls settle as Cancelled inside
             // stop().
-            transcript_recorder
+            let transcript = transcript_recorder
                 .finish(&[TranscriptEntry::Error { content: error.to_string() }])
                 .await;
-            event_recorder.stop().await;
+            settlement.recording(event_recorder.stop().await, transcript);
             // Persist whatever the loop settled before failing (e.g. rate
             // limit): tokens consumed and cost accrued so far must not
             // vanish from the audit trail. Best-effort like the success tail.
@@ -2293,6 +2314,7 @@ pub(crate) async fn run_shared_agent(
     mut req: AgentRunRequest,
     services: SharedServices,
     start: SessionStart,
+    observer: Option<RunObserver>,
 ) -> Result<AgentOutput, OrchestratorError> {
     // W2d: P1-P3b (registry + audit sink, plugin/MCP tool loading, and
     // provider/model resolution) in one ordered call. The returned stack feeds
@@ -2368,6 +2390,7 @@ pub(crate) async fn run_shared_agent(
         )
         .await?;
     let session_id = session.id;
+    let settlement = RunSettlement::start(observer, session_id);
     let session_store = Some(session_store);
 
     if let Some(context) = plugin_context {
@@ -2954,11 +2977,6 @@ pub(crate) async fn run_shared_agent(
         );
     }
 
-    // H39a: one run-scoped settlement latch shared by the single-agent and
-    // multi-agent terminal paths, so metrics/spend are written exactly once
-    // per run even if a terminal tail is reached more than once.
-    let settlement = RunSettlement::new();
-
     // 7. Multi-agent dispatch. With full local agency the coordinator owns
     // every non-forced run; it engages specialists on need inside its decision
     // loop — never by pre-scanning the user's words. `force_single_agent` is
@@ -3293,8 +3311,8 @@ async fn run_multi_agent(
         );
         let provider_id = ProviderFactory::config_id(provider_config);
         if model.is_empty() {
-            event_recorder.stop().await;
-            transcript_recorder.stop().await;
+            let transcript = transcript_recorder.stop().await;
+            settlement.recording(event_recorder.stop().await, transcript);
             return Err(OrchestratorError::AgentLoopError(format!(
                 "provider configuration '{provider_id}' assigned to {role} has no model"
             )));
@@ -3886,6 +3904,9 @@ async fn run_multi_agent(
             // Actual provider turns already carry their own usage. Run-level
             // failures are not synthetic assistant turns in the model history.
             let settled = coordinator.settled_metrics();
+            if let Some(progress) = &settlement.observer {
+                progress.usage(settled);
+            }
             let observation = crate::provider_transcript::run_failure(task.id, &error);
             if let Err(store_error) = crate::provider_transcript::append_completed_messages(
                 session_store.as_ref(),
@@ -3897,10 +3918,10 @@ async fn run_multi_agent(
             {
                 tracing::warn!(%store_error, %session_id, "failed to persist runtime failure");
             }
-            transcript_recorder
+            let transcript = transcript_recorder
                 .finish(&[TranscriptEntry::Error { content: error.to_string() }])
                 .await;
-            event_recorder.stop().await;
+            settlement.recording(event_recorder.stop().await, transcript);
             // Persist the coordinator's settled metrics before the error
             // propagates: on a rate-limit
             // exhaustion / cancellation the run consumed real tokens without

@@ -99,6 +99,7 @@ pub mod workspace_snapshot;
 pub mod world_model;
 
 pub mod memory_explorer;
+mod run_progress;
 #[path = "runtime_runner_persistent.rs"]
 pub mod runtime_runner;
 #[path = "runtime_runner.rs"]

@@ -12,6 +12,9 @@
 //! `auto` is the explicit opt-in for trusted, non-interactive environments and
 //! still flows through `SimplePolicyEngine` and the audit log.
 
+mod control;
+mod outputs;
+
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,8 +32,8 @@ use concerto_core::types::{
 use concerto_core::{CancellationToken, OrchestratorError};
 use concerto_orchestrator::harness_service::ApproveInvocationSink;
 use concerto_orchestrator::runtime_runner::{
-    inspect_with_session, memory_enabled, run_shared_agent_with_session, AgentRunRequest,
-    InspectionMode, SharedServices,
+    memory_enabled, run_with_progress, AgentRunRequest, InspectionMode, RunEvidence, RunProgress,
+    SharedServices,
 };
 use concerto_orchestrator::services::{RequestBuilder, ServicesBuilder};
 use concerto_orchestrator::session_manager::{
@@ -152,7 +155,8 @@ fn usage() -> String {
          \n\
          EXIT CODES: {EXIT_DONE} done, {EXIT_ERROR} error, {EXIT_NEEDS_USER} needs_user, \
          {EXIT_AWAITING_APPROVAL} awaiting_approval, {EXIT_BLOCKED} blocked, \
-         {EXIT_ITERATION_CAP} iteration_cap, {EXIT_TIMEOUT} timeout\n\
+         {EXIT_ITERATION_CAP} iteration_cap, {EXIT_TIMEOUT} timeout, \
+         130 interrupted, 143 terminated (Unix)\n\
          \n\
          NOTES:\n\
          \x20   By default the active project session is reused or created. Neither\n\
@@ -172,8 +176,8 @@ fn usage() -> String {
     \x20   \"status\":...,\"exit_code\":...,\"session_id\":...}}\x20\n\
     \x20   ends the file — nothing follows; a hard kill may truncate it.\n\
          \x20   `--report-path` writes the stdout JSON object plus a `tool_calls`\n\
-         \x20   array (ordered). Multi-agent runs and error/timeout outcomes report\n\
-         \x20   `tool_calls: []`; use `--events-json` for multi-agent tool traces.\n\
+         \x20   array of observed single-agent attempts, even on errors or cancellation.\n\
+         \x20   Use `--events-json` for multi-agent tool traces.\n\
 \x20   `--run-id` is trimmed to a non-empty label of at most 128 characters\n\
 \x20   with no control characters; it is echoed as `run_id` (null if unset).\n\
 \x20   JSON/report `provider_error_class` is populated for provider-family\n\
@@ -191,7 +195,7 @@ pub(crate) fn run_run_subcommand(
 ) -> anyhow::Result<()> {
     let request = match parse_run_args(args, default_project)? {
         ParsedRun::Help => {
-            print!("{}", usage());
+            std::io::stdout().lock().write_all(usage().as_bytes())?;
             return Ok(());
         }
         ParsedRun::Options(request) => *request,
@@ -203,14 +207,23 @@ pub(crate) fn run_run_subcommand(
     let inspection = request.inspection;
     let json_mode = request.json;
     let run_id = request.run_id.clone();
-    let report_path = request.report_path.clone();
+    let collision =
+        outputs::collide(request.events_json.as_deref(), request.report_path.as_deref());
+    let report =
+        request.report_path.as_deref().filter(|_| !collision).map(outputs::Report::prepare);
 
     // Everything after a successful parse flows through `emit`, so failures
     // here (empty prompt, runtime creation, config/session/provider resolution)
     // still produce a JSON error object instead of exiting with empty stdout.
     // Pre-parse usage errors are intentionally left to propagate: stdout JSON
     // cannot be promised when the flags themselves were unparseable.
-    let mut outcome = match run_request(request) {
+    // Never overwrite the events file with a report, including an error report.
+    let result = if collision {
+        Err(anyhow::anyhow!("--events-json and --report-path require distinct output files"))
+    } else {
+        run_request(request)
+    };
+    let mut outcome = match result {
         Ok(outcome) => outcome,
         Err(error) => error_outcome(json_mode, mode, run_id.as_deref(), &error),
     };
@@ -222,7 +235,7 @@ pub(crate) fn run_run_subcommand(
         outcome.json["inspection"] = json!(kind);
         outcome.report_json["inspection"] = json!(kind);
     }
-    write_report_if_requested(report_path.as_deref(), &outcome);
+    write_report_if_requested(report.as_ref(), &outcome);
     emit(&outcome);
     std::process::exit(outcome.exit_code);
 }
@@ -374,6 +387,9 @@ fn parse_run_args(args: &[String], default_project: Option<&Path>) -> anyhow::Re
                 run_id = Some(parse_run_id(value)?);
             }
             "--events-json" => {
+                if events_json.is_some() {
+                    anyhow::bail!("--events-json may be given only once");
+                }
                 index += 1;
                 let value = args.get(index);
                 if value.is_some_and(|value| value == "-") {
@@ -388,6 +404,9 @@ fn parse_run_args(args: &[String], default_project: Option<&Path>) -> anyhow::Re
                 events_json = Some(PathBuf::from(value));
             }
             "--report-path" => {
+                if report_path.is_some() {
+                    anyhow::bail!("--report-path may be given only once");
+                }
                 index += 1;
                 // As above: a leading-dash value (bare `-` included) is
                 // pathological for a path and is rejected consistently.
@@ -498,11 +517,12 @@ fn resolve_prompt_from<R: Read>(
 /// Executes one agent run. Production delegates to the shared runtime runner;
 /// tests inject a deterministic implementation.
 pub(crate) trait AgentRunner: Send + Sync {
-    fn run(
-        &self,
+    fn run<'a>(
+        &'a self,
         request: AgentRunRequest,
         services: SharedServices,
-    ) -> BoxFuture<'_, Result<AgentOutput, OrchestratorError>>;
+        progress: &'a mut RunProgress,
+    ) -> BoxFuture<'a, Result<AgentOutput, OrchestratorError>>;
 }
 
 /// Production runner: the same entry the TUI and desktop call.
@@ -512,15 +532,13 @@ struct SharedAgentRunner {
 }
 
 impl AgentRunner for SharedAgentRunner {
-    fn run(
-        &self,
+    fn run<'a>(
+        &'a self,
         request: AgentRunRequest,
         services: SharedServices,
-    ) -> BoxFuture<'_, Result<AgentOutput, OrchestratorError>> {
-        match self.inspection {
-            Some(mode) => Box::pin(inspect_with_session(request, services, self.selection, mode)),
-            None => Box::pin(run_shared_agent_with_session(request, services, self.selection)),
-        }
+        progress: &'a mut RunProgress,
+    ) -> BoxFuture<'a, Result<AgentOutput, OrchestratorError>> {
+        Box::pin(run_with_progress(request, services, self.selection, self.inspection, progress))
     }
 }
 
@@ -541,18 +559,15 @@ pub(crate) struct RunOutcome {
     /// serialises. Composed alongside `json` so both channels cannot drift.
     pub(crate) report_json: Value,
     /// Session id when a run reached an agent loop (used for the terminal
-    /// `run_finished` events line); `None` for error/timeout outcomes.
+    /// `run_finished` events line). Absent before the session is established.
     pub(crate) session_id: Option<Ulid>,
     pub(crate) stderr: Vec<String>,
 }
 
 /// Approval sink that records the fact a gated action was refused, then denies.
 ///
-/// The single-agent loop runs under orchestrator authority, so the intent gate
-/// auto-allows ordinary local mutations; only **Consequential** actions
-/// (network egress, destructive filesystem/shell operations, secrets, install)
-/// still reach the approval sink. Recording the refusal lets the caller report
-/// a truthful `awaiting_approval` instead of a misleading success.
+/// Shell security can require approval even for an ordinary local write.
+/// Remember refusals so a completed model turn cannot hide a blocked action.
 struct DenyRecordingSink {
     denied: Arc<AtomicBool>,
     first_action: Arc<Mutex<Option<String>>>,
@@ -606,16 +621,27 @@ async fn execute(options: RunOptions) -> anyhow::Result<RunOutcome> {
     );
     let runner =
         Arc::new(SharedAgentRunner { selection: options.session, inspection: options.inspection });
-    Ok(execute_with_runner(options, runner, config, Some(session_manager)).await)
+    Ok(execute_with_signal(options, runner, config, Some(session_manager), control::signal()).await)
 }
 
 /// Testable core: build the request/services around an injected runner and map
 /// its outcome to a status and exit code. No stdout, no process exit.
-pub(crate) async fn execute_with_runner(
+#[cfg(test)]
+async fn execute_with_runner(
     options: RunOptions,
     runner: Arc<dyn AgentRunner>,
     config: AppConfig,
     session_manager: Option<Arc<ProjectSessionManager>>,
+) -> RunOutcome {
+    execute_with_signal(options, runner, config, session_manager, std::future::pending()).await
+}
+
+async fn execute_with_signal(
+    options: RunOptions,
+    runner: Arc<dyn AgentRunner>,
+    config: AppConfig,
+    session_manager: Option<Arc<ProjectSessionManager>>,
+    signal: impl std::future::Future<Output = control::Stop>,
 ) -> RunOutcome {
     let mode = if options.multi_agent { "multi" } else { "single" };
     let mut stderr = Vec::new();
@@ -693,79 +719,17 @@ pub(crate) async fn execute_with_runner(
             .with_memory_enabled(enable_memory)
             .build();
 
-    let timed_out = Arc::new(AtomicBool::new(false));
-    let timeout_task = options.timeout.map(|duration| {
-        let cancel = cancel.clone();
-        let timed_out = timed_out.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(duration).await;
-            timed_out.store(true, Ordering::SeqCst);
-            cancel.cancel();
-        })
-    });
-
-    let result = runner.run(request, services).await;
-
-    if let Some(task) = timeout_task {
-        task.abort();
-    }
-
-    let outcome = if timed_out.load(Ordering::SeqCst) {
-        outcome_from(
-            EXIT_TIMEOUT,
-            "timeout",
-            &options,
-            mode,
-            None,
-            None,
-            "run exceeded the configured --timeout",
-            diagnostics(&mut stderr, &denied, &first_action),
-        )
-    } else {
-        match result {
-            Ok(output) => {
-                let (status, exit_code) = classify(&output, denied.load(Ordering::SeqCst));
-                let message = output.summary();
-                let provider_error_class = output.provider_error_class.clone();
-                outcome_from(
-                    exit_code,
-                    status,
-                    &options,
-                    mode,
-                    Some(&output),
-                    provider_error_class,
-                    &message,
-                    diagnostics(&mut stderr, &denied, &first_action),
-                )
-            }
-            Err(error) => {
-                // Only provider failures carry a stable class code; everything
-                // else (config/session/agent-loop errors) reports `null`.
-                let is_provider = matches!(&error, OrchestratorError::Provider(_));
-                let message = match &error {
-                    OrchestratorError::ExecutionRequiredButNoTools => format!(
-                        "{error}. For a question use --read-only. For an implementation proposal use --plan."
-                    ),
-                    _ => error.to_string(),
-                };
-                let provider_error_class = if is_provider {
-                    Some(concerto_core::failures::ClassifiedFailure::from(error).code)
-                } else {
-                    None
-                };
-                outcome_from(
-                    EXIT_ERROR,
-                    "error",
-                    &options,
-                    mode,
-                    None,
-                    provider_error_class,
-                    &message,
-                    diagnostics(&mut stderr, &denied, &first_action),
-                )
-            }
-        }
-    };
+    let mut progress = RunProgress::default();
+    let exit = control::supervise(
+        runner.run(request, services, &mut progress),
+        cancel,
+        options.timeout,
+        signal,
+    )
+    .await;
+    let stderr = diagnostics(&mut stderr, &denied, &first_action);
+    let outcome =
+        describe_exit(exit, progress, &options, mode, denied.load(Ordering::SeqCst), stderr);
 
     // Terminal events line on EVERY outcome path, then join so the last line
     // is flushed before the caller returns.
@@ -775,6 +739,57 @@ pub(crate) async fn execute_with_runner(
     drop(bus_keepalive);
 
     outcome
+}
+
+fn describe_exit(
+    exit: control::Exit<Result<AgentOutput, OrchestratorError>>,
+    progress: RunProgress,
+    options: &RunOptions,
+    mode: &'static str,
+    denied: bool,
+    mut stderr: Vec<String>,
+) -> RunOutcome {
+    let (status, code, message, class, evidence) = match exit {
+        control::Exit::Finished(Ok(output)) => {
+            let (status, code) = classify(&output, denied);
+            let message = output.summary();
+            let class = output.provider_error_class.clone();
+            (status, code, message, class, RunEvidence::from(output))
+        }
+        control::Exit::Finished(Err(error)) => {
+            let message = match &error {
+                OrchestratorError::ExecutionRequiredButNoTools => format!(
+                    "{error}. For a question use --read-only. For an implementation proposal use --plan."
+                ),
+                _ => error.to_string(),
+            };
+            let class = matches!(&error, OrchestratorError::Provider(_))
+                .then(|| concerto_core::failures::ClassifiedFailure::from(error).code);
+            ("error", EXIT_ERROR, message, class, progress.into_evidence())
+        }
+        control::Exit::Stopped(stop, settled) => {
+            let (status, code, message) = stop.description();
+            let evidence = match settled {
+                Some(Ok(output)) => RunEvidence::from(output),
+                Some(Err(_)) => progress.into_evidence(),
+                None => {
+                    stderr.push(
+                        "Cleanup is unconfirmed. Check the workspace and session before retrying."
+                            .into(),
+                    );
+                    progress.into_evidence()
+                }
+            };
+            (status, code, message, None, evidence)
+        }
+    };
+    if let Some(warning) = evidence.recording_integrity.as_ref().and_then(|health| health.warning())
+    {
+        if !message.contains(&warning) {
+            stderr.push(warning);
+        }
+    }
+    outcome_from(code, status, options, mode, Some(&evidence), class, &message, stderr)
 }
 
 /// Append a diagnostic naming the first refused action; leave stderr unchanged
@@ -803,12 +818,12 @@ fn outcome_from(
     status: &'static str,
     options: &RunOptions,
     mode: &str,
-    output: Option<&AgentOutput>,
+    output: Option<&RunEvidence>,
     provider_error_class: Option<String>,
     message: &str,
     stderr: Vec<String>,
 ) -> RunOutcome {
-    let session_id = output.map(|output| output.session_id);
+    let session_id = output.and_then(|output| output.session_id);
     let json = build_json(
         mode,
         status,
@@ -836,7 +851,7 @@ fn outcome_from(
 /// changed-file summary. The `status: … (exit N)` line is rendered by [`emit`]
 /// from the outcome fields. Printed on every text-mode invocation (success
 /// included), so an orchestrator reading stderr always sees them.
-fn text_summary(session_id: Option<Ulid>, output: Option<&AgentOutput>) -> Vec<String> {
+fn text_summary(session_id: Option<Ulid>, output: Option<&RunEvidence>) -> Vec<String> {
     let mut lines = vec![format!(
         "session: {}",
         session_id.map(|id| id.to_string()).unwrap_or_else(|| "none".to_string())
@@ -905,7 +920,7 @@ fn classify(output: &AgentOutput, denied: bool) -> (&'static str, i32) {
     }
 }
 
-/// Compose the published JSON object. `output` is absent for error/timeout.
+/// Compose the published JSON object from this invocation's observed evidence.
 ///
 /// `run_id` and `provider_error_class` are always present (`null` when N/A) so
 /// the schema is stable across every outcome.
@@ -915,7 +930,7 @@ fn build_json(
     status: &str,
     session_id: Option<Ulid>,
     final_message: &str,
-    output: Option<&AgentOutput>,
+    output: Option<&RunEvidence>,
     run_id: Option<&str>,
     provider_error_class: Option<&str>,
 ) -> Value {
@@ -961,10 +976,10 @@ fn build_json(
 /// The report object: the stdout JSON plus an ordered `tool_calls` array.
 ///
 /// `tool_calls` is populated only for the live single-agent path (the only
-/// producer of `AgentOutput::tool_events`); multi-agent runs and error/timeout
-/// outcomes report `[]`. Multi-agent tool traces are available via
+/// producer of `AgentOutput::tool_events`), including observed attempts on
+/// errors. Multi-agent tool traces are available via
 /// `--events-json` instead.
-fn with_tool_calls(base: &Value, output: Option<&AgentOutput>) -> Value {
+fn with_tool_calls(base: &Value, output: Option<&RunEvidence>) -> Value {
     let mut report = base.clone();
     if let Value::Object(map) = &mut report {
         map.insert("tool_calls".to_string(), tool_calls_json(output));
@@ -974,7 +989,7 @@ fn with_tool_calls(base: &Value, output: Option<&AgentOutput>) -> Value {
 
 /// Map `AgentOutput::tool_events` to JSON. `failure` embeds the typed
 /// `ToolFailure` envelope (`serde`-friendly); `at` is RFC3339 UTC or `null`.
-fn tool_calls_json(output: Option<&AgentOutput>) -> Value {
+fn tool_calls_json(output: Option<&RunEvidence>) -> Value {
     let events = output.map(|output| output.tool_events.as_slice()).unwrap_or(&[]);
     Value::Array(
         events
@@ -1014,18 +1029,33 @@ fn fmt_rfc3339(timestamp: time::OffsetDateTime) -> Option<String> {
 /// diagnostics). `--json` mode prints only the one JSON object to stdout; even
 /// then, diagnostics stay on stderr.
 fn emit(outcome: &RunOutcome) {
-    if outcome.json_mode {
-        println!("{}", outcome.json);
-    } else {
-        println!("{}", outcome.message);
-        eprintln!("status: {} (exit {})", outcome.status, outcome.exit_code);
+    let mut stdout = std::io::stdout().lock();
+    let mut stderr = std::io::stderr().lock();
+    if let Err(error) = write_result(&mut stdout, outcome) {
+        // A downstream consumer can close the pipe after reading its result.
+        // Preserve the task's exit code and any independently saved report.
+        if error.kind() != std::io::ErrorKind::BrokenPipe {
+            let _ = writeln!(stderr, "warning: could not write run output: {error}");
+        }
+    }
+    if !outcome.json_mode {
+        let _ = writeln!(stderr, "status: {} (exit {})", outcome.status, outcome.exit_code);
         for line in &outcome.text_summary {
-            eprintln!("{line}");
+            let _ = writeln!(stderr, "{line}");
         }
     }
     for line in &outcome.stderr {
-        eprintln!("{line}");
+        let _ = writeln!(stderr, "{line}");
     }
+}
+
+fn write_result(writer: &mut impl Write, outcome: &RunOutcome) -> std::io::Result<()> {
+    if outcome.json_mode {
+        writeln!(writer, "{}", outcome.json)?;
+    } else {
+        writeln!(writer, "{}", outcome.message)?;
+    }
+    writer.flush()
 }
 
 // ── `--events-json` progress writer ─────────────────────────────────────────
@@ -1052,13 +1082,13 @@ struct EventsWriter {
 }
 
 impl EventsWriter {
-    /// Truncate-create `path` (mode 0600 on unix) and spawn the writer task.
+    /// Replace the output with a private regular file and start streaming.
     fn spawn(
         path: PathBuf,
         run_id: Option<String>,
         receiver: DurableEventReceiver,
     ) -> std::io::Result<Self> {
-        let file = open_private(&path)?;
+        let file = outputs::open_events(&path)?;
         let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(writer_loop(file, run_id, receiver, finish_rx));
         Ok(Self { finish_tx, handle })
@@ -1070,7 +1100,10 @@ impl EventsWriter {
     async fn finish(self, status: &'static str, exit_code: i32, session_id: Option<Ulid>) {
         let _ = self.finish_tx.send(EventsFinish { status, exit_code, session_id });
         if self.handle.await.is_err() {
-            eprintln!("warning: --events-json writer task ended unexpectedly");
+            let _ = writeln!(
+                std::io::stderr(),
+                "warning: --events-json writer task ended unexpectedly"
+            );
         }
     }
 }
@@ -1254,7 +1287,10 @@ fn finish_line(seq: u64, run_id: Option<&str>, finish: &EventsFinish) -> Value {
 /// capture). Returns `false` once writing fails, so the writer stops.
 fn write_line(writer: &mut impl Write, value: &Value) -> bool {
     if writeln!(writer, "{value}").is_err() || writer.flush().is_err() {
-        eprintln!("warning: could not write --events-json progress; stopping capture");
+        let _ = writeln!(
+            std::io::stderr(),
+            "warning: could not write --events-json progress. Stopping capture."
+        );
         return false;
     }
     true
@@ -1265,37 +1301,17 @@ fn write_line(writer: &mut impl Write, value: &Value) -> bool {
 /// Write the extended report at the run choke point. A write failure is a
 /// stderr warning only: the exit code is unaffected, matching the guarantee
 /// level of the stdout object.
-fn write_report_if_requested(path: Option<&Path>, outcome: &RunOutcome) {
-    let Some(path) = path else {
+fn write_report_if_requested(report: Option<&outputs::Report>, outcome: &RunOutcome) {
+    let Some(report) = report else {
         return;
     };
-    if let Err(error) = write_json_private(path, &outcome.report_json) {
-        eprintln!("warning: could not write --report-path '{}': {error}", path.display());
+    if let Err(error) = report.write(&outcome.report_json) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "warning: could not write --report-path '{}': {error}",
+            report.path().display()
+        );
     }
-}
-
-// ── Shared private-file helpers ─────────────────────────────────────────────
-
-/// Open `path` for truncate-create-write with restrictive (0600) permissions
-/// on unix. A missing parent directory surfaces as an ordinary `io::Error`.
-fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).truncate(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.open(path)
-}
-
-/// Serialize `value` as pretty JSON to `path` (truncate-create, 0600 on unix).
-fn write_json_private(path: &Path, value: &Value) -> std::io::Result<()> {
-    let mut file = open_private(path)?;
-    let text = serde_json::to_string_pretty(value).map_err(std::io::Error::other)?;
-    file.write_all(text.as_bytes())?;
-    file.write_all(b"\n")?;
-    file.flush()
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────────
@@ -1444,11 +1460,12 @@ mod tests {
     }
 
     impl AgentRunner for ScriptedRunner {
-        fn run(
-            &self,
+        fn run<'a>(
+            &'a self,
             request: AgentRunRequest,
             services: SharedServices,
-        ) -> BoxFuture<'_, Result<AgentOutput, OrchestratorError>> {
+            _progress: &'a mut RunProgress,
+        ) -> BoxFuture<'a, Result<AgentOutput, OrchestratorError>> {
             Box::pin(async move {
                 let project = request.project_dir.clone();
                 let project_utf8 = camino::Utf8PathBuf::from_path_buf(project.clone())
@@ -1508,11 +1525,12 @@ mod tests {
     struct HangingRunner;
 
     impl AgentRunner for HangingRunner {
-        fn run(
-            &self,
+        fn run<'a>(
+            &'a self,
             request: AgentRunRequest,
             _services: SharedServices,
-        ) -> BoxFuture<'_, Result<AgentOutput, OrchestratorError>> {
+            _progress: &'a mut RunProgress,
+        ) -> BoxFuture<'a, Result<AgentOutput, OrchestratorError>> {
             Box::pin(async move {
                 request.cancel_token.cancelled().await;
                 Err(OrchestratorError::AgentLoopError("cancelled".into()))
@@ -1527,11 +1545,12 @@ mod tests {
     }
 
     impl AgentRunner for StaticRunner {
-        fn run(
-            &self,
+        fn run<'a>(
+            &'a self,
             _request: AgentRunRequest,
             _services: SharedServices,
-        ) -> BoxFuture<'_, Result<AgentOutput, OrchestratorError>> {
+            _progress: &'a mut RunProgress,
+        ) -> BoxFuture<'a, Result<AgentOutput, OrchestratorError>> {
             let output = self.output.clone();
             Box::pin(async move { Ok(output) })
         }
@@ -1542,11 +1561,12 @@ mod tests {
     struct FailingRunner;
 
     impl AgentRunner for FailingRunner {
-        fn run(
-            &self,
+        fn run<'a>(
+            &'a self,
             _request: AgentRunRequest,
             _services: SharedServices,
-        ) -> BoxFuture<'_, Result<AgentOutput, OrchestratorError>> {
+            _progress: &'a mut RunProgress,
+        ) -> BoxFuture<'a, Result<AgentOutput, OrchestratorError>> {
             Box::pin(async move { Err(OrchestratorError::Provider(ProviderError::AuthFailure)) })
         }
     }
@@ -2032,6 +2052,35 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_export_paths_are_rejected_instead_of_silently_replacing_a_choice() {
+        for flag in ["--events-json", "--report-path"] {
+            let args = [flag, "first", flag, "second", "task"].map(str::to_owned);
+            let error = parse_run_args(&args, None).unwrap_err();
+            assert!(error.to_string().contains("only once"));
+        }
+    }
+
+    #[test]
+    fn result_writer_reports_a_broken_pipe_without_panicking() {
+        struct Closed;
+        impl std::io::Write for Closed {
+            fn write(&mut self, _buffer: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        for json in [true, false] {
+            let outcome = error_outcome(json, "single", None, &anyhow::anyhow!("unavailable"));
+            assert_eq!(
+                write_result(&mut Closed, &outcome).unwrap_err().kind(),
+                std::io::ErrorKind::BrokenPipe
+            );
+        }
+    }
+
+    #[test]
     fn parse_rejects_stdout_for_events_json() {
         let error = parse_run_args(&["--events-json".to_string(), "-".to_string()], None)
             .expect_err("'-' must be rejected");
@@ -2266,7 +2315,7 @@ mod tests {
         assert_eq!(outcome.report_json["provider_error_class"], expected);
         // The on-disk report file carries the same class as stdout.
         let path = dir.path().join("report.json");
-        write_report_if_requested(Some(&path), &outcome);
+        write_report_if_requested(Some(&outputs::Report::prepare(&path)), &outcome);
         let written: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("report")).expect("json");
         assert_eq!(written["status"], "blocked");
@@ -2292,7 +2341,7 @@ mod tests {
         let dir = TempDir::new().expect("tempdir");
         let outcome = error_outcome(true, "single", Some("rid"), &anyhow::anyhow!("boom"));
         let path = dir.path().join("report.json");
-        write_report_if_requested(Some(&path), &outcome);
+        write_report_if_requested(Some(&outputs::Report::prepare(&path)), &outcome);
         let written: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("report")).expect("json");
         assert_eq!(written, outcome.report_json);
@@ -2309,7 +2358,9 @@ mod tests {
         let outcome = error_outcome(true, "single", None, &anyhow::anyhow!("boom"));
         // No path is a no-op; an unwritable path only warns (must not panic).
         write_report_if_requested(None, &outcome);
-        write_report_if_requested(Some(Path::new("/no/such/dir/report.json")), &outcome);
+        let missing = TempDir::new().unwrap();
+        let report = outputs::Report::prepare(&missing.path().join("missing/report.json"));
+        assert!(report.write(&outcome.report_json).is_err());
     }
 
     fn sample_partial() -> AgentOutput {

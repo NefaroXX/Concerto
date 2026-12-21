@@ -173,6 +173,8 @@ pub struct AgentLoop {
     /// An inspection has no mutating tools or implicit project commands.
     /// The caller also installs a read-only registry and policy.
     inspection_only: bool,
+    /// Invocation-local evidence survives a failure before output construction.
+    run_observer: Option<crate::run_progress::RunObserver>,
 
     /// ADR-82 H04 run-scoped freshness clock (consulted only when
     /// [`Self::strict_verification_gate`] is armed; untouched otherwise, so
@@ -427,6 +429,7 @@ impl AgentLoop {
             degraded: AtomicBool::new(false),
             strict_verification_gate: false,
             inspection_only: false,
+            run_observer: None,
             verification_base_generation: String::new(),
             verification_epoch: 0,
             path_write_epoch: HashMap::new(),
@@ -438,6 +441,14 @@ impl AgentLoop {
     /// Supply the exact selected model id used for usage attribution.
     pub fn with_usage_model(mut self, model: impl Into<String>) -> Self {
         self.usage_model = model.into();
+        self
+    }
+
+    pub(crate) fn with_run_observer(
+        mut self,
+        observer: Option<crate::run_progress::RunObserver>,
+    ) -> Self {
+        self.run_observer = observer;
         self
     }
 
@@ -1817,6 +1828,9 @@ impl AgentLoop {
         self.usage_tokens_out = self.usage_tokens_out.saturating_add(tokens_out);
         self.usage_cost_usd += self.provider.approximate_cost(tokens_in, tokens_out);
         self.usage_latency_ms = self.usage_latency_ms.saturating_add(latency.as_millis() as u64);
+        if let Some(observer) = &self.run_observer {
+            observer.usage(&self.provider_metrics());
+        }
     }
 
     /// Phase 5: Process the provider's text response and tool calls.
@@ -1924,6 +1938,8 @@ impl AgentLoop {
     ) -> Result<(), OrchestratorError> {
         for tc in tool_calls {
             let transcript_start = messages.len();
+            let (before, event_start, file_start) =
+                (*tool_call_count, tool_events.len(), files_modified.len());
             let result = self
                 .execute_single_tool_call(
                     tc,
@@ -1938,6 +1954,13 @@ impl AgentLoop {
                     messages,
                 )
                 .await;
+            if let Some(observer) = &self.run_observer {
+                observer.tools(
+                    tool_call_count.saturating_sub(before),
+                    &tool_events[event_start..],
+                    &files_modified[file_start..],
+                );
+            }
             self.persist_provider_messages(task.session_id, &messages[transcript_start..]).await;
             result?;
             // An approval timeout pauses the run: stop the remaining calls in

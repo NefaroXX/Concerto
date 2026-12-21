@@ -203,7 +203,7 @@ async fn cancelled_run_token_still_settles_metrics_and_spend() {
         other => panic!("record_metrics must reject a cancelled token, got {other:?}"),
     }
 
-    let settlement = RunSettlement::new();
+    let settlement = RunSettlement::default();
     settle_run_accounting(Some(&store), session_id, Some(task_id), &metrics, &settlement).await;
 
     // After the successful settlement the same cancelled token is still
@@ -267,7 +267,7 @@ async fn settle_run_accounting_is_exactly_once_per_latch() {
         latency_ms: 42,
     }];
 
-    let settlement = RunSettlement::new();
+    let settlement = RunSettlement::default();
     settle_run_accounting(Some(&store), session_id, Some(task_id), &metrics, &settlement).await;
     // Same latch: the loser must not write a second metrics/spend pair.
     settle_run_accounting(Some(&store), session_id, Some(task_id), &metrics, &settlement).await;

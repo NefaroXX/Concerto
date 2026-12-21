@@ -85,7 +85,7 @@ async fn write_response(
     socket.write_all(response.as_bytes()).await.unwrap();
 }
 
-/// The normal multi-agent CLI must return the same terminal health that a
+/// The CLI must return the same terminal health that a
 /// later process can recover from its session database.
 async fn assert_recording_roundtrip(
     path: &std::path::Path,
@@ -132,7 +132,11 @@ impl Fixture {
         Self::scripted(None).await
     }
 
-    async fn scripted(mut first_stream: Option<String>) -> Self {
+    async fn scripted(first_stream: Option<String>) -> Self {
+        Self::serve(first_stream, false).await
+    }
+
+    async fn serve(mut first_stream: Option<String>, stall_after_first: bool) -> Self {
         let fixture = tempfile::tempdir().unwrap();
         let project = fixture.path().join("project");
         let config = fixture.path().join("config/concerto");
@@ -170,6 +174,12 @@ max_attempts = 1
             while let Ok((mut socket, _)) = listener.accept().await {
                 let request = read_request(&mut socket).await;
                 tx.try_send(request.clone()).expect("fixture exceeded its request bound");
+                if stall_after_first && first_stream.is_none() {
+                    let mut byte = [0; 1];
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(35), socket.read(&mut byte)).await;
+                    continue;
+                }
                 write_response(&mut socket, &request, first_stream.take().as_deref()).await;
             }
         });
@@ -221,7 +231,7 @@ max_attempts = 1
         session.id
     }
 
-    async fn command(&self, args: &[&str], exit: i32) -> std::process::Output {
+    fn cli(&self, args: &[&str]) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_concerto-cli"));
         let root = self.root.path();
         command
@@ -236,7 +246,11 @@ max_attempts = 1
             .env_remove("CONCERTO_PROJECT_ROOTS")
             .args(args)
             .kill_on_drop(true);
-        let output = tokio::time::timeout(Duration::from_secs(45), command.output())
+        command
+    }
+
+    async fn command(&self, args: &[&str], exit: i32) -> std::process::Output {
+        let output = tokio::time::timeout(Duration::from_secs(45), self.cli(args).output())
             .await
             .expect("bounded headless process")
             .unwrap();
@@ -535,6 +549,11 @@ async fn text_only_work_retries_once_without_forging_user_history_or_running_tes
         .await
         .unwrap();
     assert_eq!(sessions.len(), 1);
+    assert_eq!(report["session_id"], sessions[0].id.to_string());
+    assert_eq!(report["tokens_in"], 20);
+    assert_eq!(report["tokens_out"], 6);
+    assert_eq!(report["provider_metrics"][0]["tokens_in"], 20);
+    assert_recording_roundtrip(&fixture.db, sessions[0].id, &report).await;
     let messages = store.load_messages(sessions[0].id, CancellationToken::new()).await.unwrap();
     let user = messages
         .iter()
@@ -549,6 +568,171 @@ async fn text_only_work_retries_once_without_forging_user_history_or_running_tes
     assert_eq!(replies.len(), 2);
     assert!(replies.iter().all(|m| m.tokens_in == Some(10) && m.tokens_out == Some(3)));
     assert!(messages.iter().all(|m| !m.content.contains(reminder)));
+}
+
+async fn stop_after_write_attempt(signal: Option<&str>, code: i32, status: &str, approvals: &str) {
+    use std::process::Stdio;
+
+    let mut fixture = Fixture::serve(Some(bluebird_stream()), true).await;
+    let unrelated = fixture.seed(&[]).await;
+    let events = fixture.root.path().join("events.ndjson");
+    let report = fixture.root.path().join("result.json");
+    let seconds = if signal.is_some() { "30" } else { "4" };
+    let child = fixture
+        .cli(&[
+            "run",
+            "--new",
+            "--json",
+            "--timeout",
+            seconds,
+            "--approvals",
+            approvals,
+            "--run-id",
+            "stop-test",
+            "--report-path",
+            report.to_str().unwrap(),
+            "--events-json",
+            events.to_str().unwrap(),
+            "Create bluebird.txt with the requested status.",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The second request proves the first response was paid for and its
+    // tool result was delivered. Never race startup with an arbitrary sleep.
+    for _ in 0..2 {
+        tokio::time::timeout(Duration::from_secs(12), fixture.requests.recv())
+            .await
+            .expect("provider request deadline")
+            .expect("fixture stopped");
+    }
+    let written = approvals == "auto";
+    let file = fixture.project.join("bluebird.txt");
+    if written {
+        assert_eq!(std::fs::read(file).unwrap(), b"Status reviewed.");
+    } else {
+        assert!(!file.exists());
+    }
+    if let Some(signal) = signal {
+        let pid = child.id().unwrap().to_string();
+        assert!(tokio::process::Command::new("kill")
+            .args([signal, &pid])
+            .status()
+            .await
+            .unwrap()
+            .success());
+    }
+    let output = tokio::time::timeout(Duration::from_secs(18), child.wait_with_output())
+        .await
+        .expect("bounded cancellation")
+        .unwrap();
+    assert_eq!(output.status.code(), Some(code), "{output:?}");
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["status"], status, "{result}");
+    assert_eq!(result["run_id"], "stop-test");
+    let id = result["session_id"].as_str().unwrap().parse().unwrap();
+    assert_ne!(id, unrelated);
+    assert_eq!(result["tokens_in"], 10, "{result}");
+    assert_eq!(result["tokens_out"], 3);
+    assert_eq!(result["provider_metrics"].as_array().unwrap().len(), 1);
+    assert_eq!(result["files_modified"], if written { json!(["bluebird.txt"]) } else { json!([]) });
+    assert_eq!(result["tool_call_count"], 1);
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+    let tools = saved.as_object_mut().unwrap().remove("tool_calls").unwrap();
+    assert_eq!(tools.as_array().unwrap().len(), 1);
+    assert_eq!(tools[0]["success"], written);
+    assert_eq!(tools[0]["path"], "bluebird.txt");
+    assert_eq!(saved, result);
+    assert_finished_event(&events, &result, code);
+    assert_recording_roundtrip(&fixture.db, id, &result).await;
+    let store = fixture.store().await;
+    let session = store.load_session(id, CancellationToken::new()).await.unwrap().unwrap();
+    assert_eq!(session.total_tokens_in, 10);
+    assert_eq!(session.total_tokens_out, 3);
+    fixture.assert_no_requests();
+}
+
+fn assert_finished_event(path: &std::path::Path, result: &Value, code: i32) {
+    let entries = std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    let finish = entries.last().unwrap();
+    assert_eq!(finish["event"], "run_finished");
+    assert_eq!(entries.iter().filter(|e| e["event"] == "run_finished").count(), 1);
+    assert_eq!(finish["status"], result["status"]);
+    assert_eq!(finish["session_id"], result["session_id"]);
+    assert_eq!(finish["run_id"], result["run_id"]);
+    assert_eq!(finish["exit_code"], code);
+}
+
+#[tokio::test]
+async fn interrupted_run_reports_its_session_usage_and_completed_edits() {
+    stop_after_write_attempt(Some("-INT"), 130, "cancelled", "auto").await;
+    stop_after_write_attempt(Some("-TERM"), 143, "cancelled", "deny").await;
+}
+
+#[tokio::test]
+async fn timed_out_run_reports_its_session_usage_and_completed_edits() {
+    stop_after_write_attempt(None, 6, "timeout", "auto").await;
+}
+
+#[tokio::test]
+async fn conflicting_exports_leave_existing_files_untouched_before_dispatch() {
+    let mut fixture = Fixture::new().await;
+    let dir = fixture.root.path();
+    let output = dir.join("shared.ndjson");
+    std::fs::write(&output, "keep").unwrap();
+    let alias = fixture.project.join("../shared.ndjson");
+    let link = dir.join("alias");
+    std::os::unix::fs::symlink(dir, &link).unwrap();
+    for path in [&output, &alias, &link.join("shared.ndjson")] {
+        let rejected = fixture
+            .json(
+                &[
+                    "run",
+                    "--read-only",
+                    "--json",
+                    "--events-json",
+                    output.to_str().unwrap(),
+                    "--report-path",
+                    path.to_str().unwrap(),
+                    "Do not dispatch.",
+                ],
+                1,
+            )
+            .await;
+        assert_eq!(rejected["status"], "error");
+        assert!(rejected["final_message"].as_str().unwrap().contains("distinct output files"));
+        assert!(rejected["session_id"].is_null());
+        assert_eq!(std::fs::read(&output).unwrap(), b"keep");
+        fixture.assert_no_requests();
+    }
+}
+
+#[tokio::test]
+async fn refusing_linked_outputs_preserves_the_report_warning_contract() {
+    let mut fixture = Fixture::new().await;
+    let original = fixture.root.path().join("original");
+    std::fs::write(&original, "keep").unwrap();
+    let link = fixture.root.path().join("out");
+    std::os::unix::fs::symlink(&original, &link).unwrap();
+    let path = link.to_str().unwrap();
+    let rejected = fixture
+        .json(&["run", "--new", "--read-only", "--json", "--events-json", path, "Explain."], 1)
+        .await;
+    assert_eq!(rejected["status"], "error");
+    fixture.assert_no_requests();
+    let completed = fixture
+        .command(&["run", "--new", "--read-only", "--json", "--report-path", path, "Explain."], 0)
+        .await;
+    assert!(String::from_utf8_lossy(&completed.stderr).contains("could not write --report-path"));
+    let result: Value = serde_json::from_slice(&completed.stdout).unwrap();
+    assert_eq!(result["status"], "done");
+    assert_eq!(std::fs::read(original).unwrap(), b"keep");
+    assert!(link.is_symlink());
 }
 
 #[tokio::test]

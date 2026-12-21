@@ -44,6 +44,7 @@ pub(crate) async fn run_inspection(
     services: SharedServices,
     start: SessionStart,
     mode: InspectionMode,
+    observer: Option<RunObserver>,
 ) -> Result<AgentOutput, OrchestratorError> {
     let (provider, model, id) = resolve_provider_and_model(
         &services.config,
@@ -86,6 +87,7 @@ pub(crate) async fn run_inspection(
         req.cancel_token.clone(),
     )
     .await?;
+    let settlement = RunSettlement::start(observer, session.id);
     spend.record(session.total_cost_usd);
     transcript.record_user_message(req.input.clone()).await;
     let task = AgentTask::new_with_execution_mode(
@@ -114,7 +116,7 @@ pub(crate) async fn run_inspection(
         None,
         context,
         None,
-        &RunSettlement::new(),
+        &settlement,
     )
     .await
 }
