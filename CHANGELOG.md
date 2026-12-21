@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Search project text or paths recursively under the user's file policy.
+  The CLI also supports provider-free recursive search and line selection.
+  Results report skipped files and incomplete searches.
 - Read selected lines in the normal and inspection modes. Pages preserve
   complete lines and report the file revision and continuation position.
   Whole reads are capped at 1 MiB and paged sources at 8 MiB.

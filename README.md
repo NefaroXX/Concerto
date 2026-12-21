@@ -345,11 +345,18 @@ project or unreadable history stops the run before a provider request.
 See [session commands](docs/cli-settings.md#session-selection) for details.
 
 **Inspecting a project.** Use `run --read-only` for questions or `run --plan`
-for an advisory proposal. Both allow file reads, directory listings and
-existence checks. They disable shell commands, edits, extensions and test
-execution. Concerto still contacts the selected provider and records the
-conversation. A later edit requires a separate work request. See
+for an advisory proposal. Both allow recursive text and path searches,
+file reads, directory listings and existence checks. They disable shell
+commands, edits, extensions and test execution. Concerto still contacts
+the selected provider and records the conversation. A later edit requires
+a separate work request. See
 [inspection rules](docs/cli-settings.md#inspection-and-planning).
+
+To inspect files locally without choosing a provider, run
+`concerto workspace search "AgentLoop" crates --recursive --json` or
+`concerto workspace read Cargo.toml --lines 1-25 --json`. Check `complete`
+before relying on an empty search. See the
+[search limits](docs/cli-settings.md#workspace-files-and-context).
 
 **Choosing a model for one turn.** Run `concerto providers list --json`
 to see configured IDs, accepted model names and the default route.

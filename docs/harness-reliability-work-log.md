@@ -4132,3 +4132,39 @@ user workflows in the [harness review](harness-review.md).
   6,320 passing tests, zero failures and 17 ignored, with 65 benchmark cases
   and 13 Python checks. Both supply-chain gates passed. Compared all 68
   duplicate-version warnings with H53 and found no changes.
+
+### Integration through #389
+
+- #388 passed all 14 post-merge jobs on `7bb6493`. Reviewed and merged
+  #389 at `635c1cc` after all 12 PR jobs passed. Verified both parents and
+  the exact reviewed tree. Started post-merge monitoring and opened #390
+  for H52–H53 at `c100be7`.
+
+## 2026-12-21 — H55, recursive search through the filesystem policy
+
+- Added recursive literal and path search to the agent, inspection and
+  provider-free CLI. A search uses the registered filesystem tool. Every
+  listing and file read, including each scoped ignore file, passes through
+  the executor with fresh authorization and an audit record. A refusal,
+  approval timeout or cancellation stops the search.
+- Reused the workspace `ignore` crate for nested rules, including parent
+  rules for narrow searches. Bounded traversal, per-file bytes, aggregate
+  content, output and directory listings. Do not scan incomplete listings
+  because they can hide ignore rules. Expose incomplete results for
+  non-text, oversized or unaddressable files and skipped links. Added
+  provider-free `workspace read --lines` using H54.
+- Initial focused run passed 148 tests. Added coverage for approval timeout,
+  lossy file names and an oversized directory. The expanded run passed
+  151. A loopback CLI request returned one matching line at line 2,
+  column 3. Neither ignored nor out-of-scope markers reached the request.
+  The SQLite audit contained both records for all seven authorizations
+  (search, three listings and three reads). See `h55-after.log` and
+  `h55-focused2.log` under `target/harness-reliability/`.
+
+### H55 verification
+
+- Saved `1bd0c01`. All 18 stages passed on 883 verified inputs. Counted
+  6,331 passing tests, zero failures and 17 ignored, plus 65 benchmark
+  cases and 13 Python checks. Both supply-chain gates passed. The direct
+  core use of `ignore` changed no resolved versions. All 68 H28 warnings
+  matched the H54 run.

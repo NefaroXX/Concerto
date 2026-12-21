@@ -315,8 +315,8 @@ JSON and reports retain `mode=single` and add `inspection` with value
 `read_only` or `plan`. A direct answer can finish in one request without
 tools. An empty answer returns `blocked`.
 
-The only available tool is `filesystem`, restricted to `read`, `list`
-and `exists` under the project's normal policy. Inspection skips Git
+The only available tool is `filesystem`, restricted to `search`, `read`,
+`list` and `exists` under the project's normal policy. Inspection skips Git
 initialization, environment command probes, project tests, extensions,
 memory indexing, delegation and checkpoint execution. A resumed session
 contributes its conversation history. An outstanding execution checkpoint
@@ -585,7 +585,10 @@ before `workspace`; its operands, including `--`, belong to the command.
 concerto --project DIR workspace list [SUBDIRECTORY] --json
 concerto workspace read src/main.rs --json
 concerto workspace read src/main.rs --raw > edited.rs
+concerto workspace read src/main.rs --lines 40-62 --json
 concerto workspace search "TODO" src/main.rs src/lib.rs --json
+concerto workspace search "AgentLoop" crates --recursive --json
+concerto workspace search "Cargo.toml" . --recursive --paths --json
 concerto workspace context src/main.rs src/lib.rs --json
 concerto workspace write new.rs --stdin --create --yes < edited.rs
 concerto workspace write src/main.rs --stdin --expect REVISION --yes < edited.rs
@@ -615,12 +618,39 @@ Reload after a conflict. Coordinate other writers during the final operating
 system call. A completed mutation has no automatic undo. Agent-staged
 changes still use the existing TUI Review changes screen.
 
-Reads fail instead of truncating editable text above 1 MiB or accepting non-UTF-8
-files. Context accepts 1–32 explicit paths and at most 4 MiB total; search is
-literal and case-sensitive over selected files, with one-based human line/column
-locations and an explicit truncation flag at 1,000 matching lines. Directory
-listings retain the filesystem service's 500-entry limit/truncation flag.
-Use `--` before filenames or queries that start with a dash.
+Editable reads require UTF-8 text up to 1 MiB. For a larger document,
+`--lines FIRST-LAST` selects up to 400 whole lines (64 KiB) from a source
+up to 8 MiB. Positions start at 1 and include both endpoints. Follow
+`next_start_line` to continue. Use a complete read to obtain an editable
+revision. Raw export requires a complete document.
+
+Context accepts 1–32 explicit paths and at most 4 MiB total. A search over
+explicit files returns up to 1,000 matching lines. Use `--` before filenames
+or queries that start with a dash. Searches match case-sensitive literals
+and report the first match on each line. Line and character numbers start at 1.
+
+Use `--recursive` to search one directory. Add `--paths` to match relative
+file paths. Only ignore files are opened in path mode. Agents can use
+`filesystem` with `operation="search"`, a directory `path`, a single-line
+`query` up to 256 bytes and optional `search_in="paths"`. Both interfaces
+use the same search. Every list and read receives a separate policy check.
+A denial, approval timeout or cancellation stops the request.
+
+- Search follows project and nested `.gitignore` patterns, including
+  ancestors of the requested directory. It excludes dotfiles, hidden
+  directories, `target`, `node_modules` and `__pycache__`. Symbolic links
+  are skipped. Ignore patterns guide discovery. They do not prevent a
+  separate, authorized request to read a known path.
+- Recursive search returns up to 40 hits by default. Agents can set
+  `max_results` from 1 to 100. Results cap the combined hits at 32 KiB.
+  Long matching lines include a marked excerpt.
+- Traversal visits up to 128 directories and 6,000 entries to depth 24.
+  A listing above 500 entries stops the search because an incomplete list
+  can hide ignore rules. File contents have limits of 1,000 attempts,
+  512 KiB each and 32 MiB total. A skipped read can consume its allowance.
+- Check `complete`, `skipped` and `truncated`. A partial or empty result
+  with `complete=false` leaves some paths unexamined. Narrow the directory
+  or read a known file directly.
 
 Language queries currently support Rust, matching the shared backend's
 `rust-analyzer` integration. Install that executable on PATH. Navigation accepts
