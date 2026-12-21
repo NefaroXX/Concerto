@@ -1360,9 +1360,13 @@ impl AgentLoop {
             self.state = AgentState::Evaluating;
             self.run_evaluation(&files_modified, cancel.clone()).await
         };
-        merge_verification(&mut verification, &eval_verification);
-        if let Some(observer) = &self.run_observer {
-            observer.verification(&verification);
+        // Publish the first completed project check before a potentially
+        // long sweep. Keep any earlier round intact until the next ledger
+        // is assembled in the established order (file checks, then eval).
+        if verification.is_empty() && !eval_verification.is_empty() {
+            if let Some(observer) = &self.run_observer {
+                observer.verification(&eval_verification);
+            }
         }
         if cancel.is_cancelled() {
             self.state = AgentState::Cancelled;
@@ -1390,9 +1394,10 @@ impl AgentLoop {
             )
             .await;
             merge_verification(&mut verification, &sweep_verification);
-            if let Some(observer) = &self.run_observer {
-                observer.verification(&verification);
-            }
+        }
+        merge_verification(&mut verification, &eval_verification);
+        if let Some(observer) = &self.run_observer {
+            observer.verification(&verification);
         }
         if cancel.is_cancelled() {
             self.state = AgentState::Cancelled;
