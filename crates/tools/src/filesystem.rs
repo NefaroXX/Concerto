@@ -224,13 +224,20 @@ fn non_empty_string_alias(
 pub struct FilesystemTool {
     root: camino::Utf8PathBuf,
     vfs: Arc<Mutex<VirtualFs>>,
+    read_only: bool,
 }
 
 impl FilesystemTool {
     /// Creates a new `FilesystemTool` rooted at the session's project directory.
     /// The `VirtualFs` is initialised lazily on first execute.
     pub fn new(root: camino::Utf8PathBuf) -> Self {
-        Self { root, vfs: Arc::new(Mutex::new(VirtualFs::new())) }
+        Self { root, vfs: Arc::new(Mutex::new(VirtualFs::new())), read_only: false }
+    }
+
+    /// A capability-restricted instance for inspection. Its registry entry
+    /// exposes only the operations that it can actually perform.
+    pub fn read_only(root: camino::Utf8PathBuf) -> Self {
+        Self { read_only: true, ..Self::new(root) }
     }
 
     /// Creates a new `FilesystemTool` that shares an existing `VirtualFs` instance.
@@ -239,7 +246,7 @@ impl FilesystemTool {
     /// decisions (accept/reject) against the same `VirtualFs` that the agent
     /// wrote to during execution.
     pub fn new_shared(root: camino::Utf8PathBuf, vfs: Arc<Mutex<VirtualFs>>) -> Self {
-        Self { root, vfs }
+        Self { root, vfs, read_only: false }
     }
 
     /// Returns a reference to the shared VirtualFs.
@@ -367,10 +374,27 @@ impl concerto_core::traits::tool::Tool for FilesystemTool {
     }
 
     fn description(&self) -> &str {
+        if self.read_only {
+            return "Read a project file, list a directory, or check whether a path exists.";
+        }
         "Read, write, delete, list, and check files within the project workspace. Use list, not read, for directories."
     }
 
     fn input_schema(&self) -> serde_json::Value {
+        if self.read_only {
+            // Describe permitted operations while leaving the operation a string.
+            // A mutation attempt must reach the read-only policy for an audited
+            // denial. An enum would reject it in the argument guard first.
+            return serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "operation": {"type": "string", "description": "Allowed operations are read, list and exists."},
+                    "path": {"type": "string", "description": "Project-relative path. Use . for the root."}
+                },
+                "required": ["operation", "path"],
+                "additionalProperties": false
+            });
+        }
         // Derive the schema from the Rust type so the advertised contract can
         // never drift from the deserialization target.  `operation` and `path`
         // (no default) are required; `content` (`Option`) is optional.
@@ -433,6 +457,9 @@ impl concerto_core::traits::tool::Tool for FilesystemTool {
         check_cancel(&cancel)?;
 
         let operation = &fs_input.operation;
+        if self.read_only && !matches!(operation.as_str(), "read" | "list" | "exists") {
+            return Err(ToolError::PolicyDenied { rule: "read-only filesystem".into() });
+        }
         let path_str = &fs_input.path;
         check_cancel(&cancel)?;
         let path = crate::common::resolve_path(root, Utf8Path::new(path_str))?;
@@ -911,6 +938,40 @@ mod tests {
 
     fn test_policy() -> AllowAllPolicy {
         AllowAllPolicy
+    }
+
+    #[tokio::test]
+    async fn read_only_filesystem_rejects_mutations_even_under_a_permissive_policy() {
+        let dir = TempDir::new().unwrap();
+        let tool = FilesystemTool::read_only(
+            camino::Utf8PathBuf::from_path_buf(dir.path().into()).unwrap(),
+        );
+        let session = session_for(dir.path());
+        let path = dir.path().join("original");
+        std::fs::write(&path, "preserved").unwrap();
+        let schema = tool.input_schema();
+        assert_eq!(
+            schema["properties"]["operation"]["description"],
+            "Allowed operations are read, list and exists."
+        );
+        assert!(schema["properties"].get("content").is_none());
+        for operation in ["write", "delete", "copy", "move", "unknown"] {
+            let input = serde_json::json!({
+                "operation":operation, "path":"original", "content":"overwrite", "destination":"copy"
+            });
+            let result =
+                tool.execute(input, &test_policy(), &session, CancellationToken::new()).await;
+            assert!(
+                matches!(result, Err(ToolError::PolicyDenied { .. })),
+                "{operation}: {result:?}"
+            );
+        }
+        assert_eq!(std::fs::read(path).unwrap(), b"preserved");
+        assert!(!dir.path().join("copy").exists());
+        for (operation, path) in [("read", "original"), ("list", "."), ("exists", "original")] {
+            let input = serde_json::json!({"operation":operation,"path":path});
+            tool.execute(input, &test_policy(), &session, CancellationToken::new()).await.unwrap();
+        }
     }
 
     #[tokio::test]

@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Ask questions with `run --read-only` or request an advisory implementation
+  plan with `run --plan`. Both modes limit tools to filesystem reads and
+  skip project commands. Ordinary work now stops after one correction for
+  consecutive text-only replies with no edit evidence.
 - Choose a configured model for a single turn with `run --provider ID` and
   `--model MODEL`. Inspect accepted names with `providers list --json` and
   review each run's usage records in `provider_metrics`.

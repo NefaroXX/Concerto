@@ -170,6 +170,9 @@ pub struct AgentLoop {
     /// `[agent] strict_verification_gate` via `run_shared_agent`
     /// (`runtime_runner.rs`); the multi-agent Coordinator path never sets it.
     strict_verification_gate: bool,
+    /// An inspection has no mutating tools or implicit project commands.
+    /// The caller also installs a read-only registry and policy.
+    inspection_only: bool,
 
     /// ADR-82 H04 run-scoped freshness clock (consulted only when
     /// [`Self::strict_verification_gate`] is armed; untouched otherwise, so
@@ -423,6 +426,7 @@ impl AgentLoop {
             pending_approval: None,
             degraded: AtomicBool::new(false),
             strict_verification_gate: false,
+            inspection_only: false,
             verification_base_generation: String::new(),
             verification_epoch: 0,
             path_write_epoch: HashMap::new(),
@@ -434,6 +438,11 @@ impl AgentLoop {
     /// Supply the exact selected model id used for usage attribution.
     pub fn with_usage_model(mut self, model: impl Into<String>) -> Self {
         self.usage_model = model.into();
+        self
+    }
+
+    pub(crate) fn for_inspection(mut self) -> Self {
+        self.inspection_only = true;
         self
     }
 
@@ -617,7 +626,7 @@ impl AgentLoop {
         self.verification_epoch = 0;
         self.path_write_epoch.clear();
         self.run_write_evidence.clear();
-        if self.strict_verification_gate {
+        if self.strict_verification_gate && !self.inspection_only {
             self.arm_verification_clock(cancel.clone()).await;
         }
         self.persist_run_start(&task, cancel.clone()).await;
@@ -950,7 +959,9 @@ impl AgentLoop {
 
         // A turn must see the user's current files and index, including
         // changes made earlier in the same run or by another specialist.
-        self.acknowledge_git_history(task.session_id, correlation_id, cancel.clone()).await?;
+        if !self.inspection_only {
+            self.acknowledge_git_history(task.session_id, correlation_id, cancel.clone()).await?;
+        }
 
         let session = SessionContext::new(task.session_id, self.project_root.clone());
 
@@ -972,6 +983,7 @@ impl AgentLoop {
         let mut final_message = String::new();
         let mut completed = false;
         let mut messages: Vec<Message> = seed_messages;
+        let mut prompted_for_action = false;
 
         while iteration < self.max_iterations {
             iteration += 1;
@@ -1166,7 +1178,7 @@ impl AgentLoop {
 
             // Phase 5: Process provider response
             let transcript_start = messages.len();
-            let action = self.process_provider_response(
+            let action = Self::process_provider_response(
                 CompletedTurn {
                     text: text.clone(),
                     reasoning,
@@ -1176,9 +1188,6 @@ impl AgentLoop {
                 },
                 &task.execution_mode,
                 prior_file_changes.saturating_add(file_changing_tool_count),
-                iteration,
-                correlation_id,
-                task.session_id,
                 &mut messages,
                 &mut final_message,
                 &mut completed,
@@ -1195,8 +1204,40 @@ impl AgentLoop {
                     continue;
                 }
                 ProviderResponseAction::Break => break,
-                ProviderResponseAction::ContinueIteration => continue,
-                ProviderResponseAction::Proceed => {}
+                ProviderResponseAction::ContinueIteration => {
+                    // One correction between tool turns is enough. Stop on
+                    // repeated prose and let decide_exit enforce the evidence
+                    // requirement without spending the entire iteration budget.
+                    if prompted_for_action || iteration >= self.max_iterations {
+                        break;
+                    }
+                    prompted_for_action = true;
+                    let _ = self.bus.publish_for_session(
+                        task.session_id,
+                        correlation_id,
+                        EventKind::AgentThought {
+                            agent_id: "single-agent".to_owned(),
+                            content: format!(
+                                "Iteration {iteration}: no file action returned, retrying"
+                            ),
+                            kind: ThinkingKind::Detail,
+                        },
+                    );
+                    // This reminder exists only in the live request. It must
+                    // never enter the user's durable conversation.
+                    messages.push(Message {
+                        role: Role::User,
+                        content: "This work mode requires evidence of the requested edit. Use tools only for actions the user authorized. If the request needs no edit or is blocked, explain why and stop.".into(),
+                        gemini_replay: None,
+                        tool_calls: None,
+                        tool_results: None,
+                        reasoning_content: None,
+                        tokens_in: None,
+                        tokens_out: None,
+                    });
+                    continue;
+                }
+                ProviderResponseAction::Proceed => prompted_for_action = false,
             }
 
             // Phase 6: Execute tool calls
@@ -1265,10 +1306,17 @@ impl AgentLoop {
             }
         }
 
-        // Phase 8: Run evaluation
-        self.state = AgentState::Evaluating;
-        let (eval_result, eval_verification) =
-            self.run_evaluation(&files_modified, cancel.clone()).await;
+        // Project verification can run arbitrary project commands. Even a
+        // turn that touched no files must skip it during inspection.
+        let no_work_attempted = prior_tool_calls == 0
+            && tool_call_count == 0
+            && matches!(task.execution_mode, TaskExecutionMode::ActionRequired { .. });
+        let (eval_result, eval_verification) = if self.inspection_only || no_work_attempted {
+            (None, Vec::new())
+        } else {
+            self.state = AgentState::Evaluating;
+            self.run_evaluation(&files_modified, cancel.clone()).await
+        };
         if cancel.is_cancelled() {
             self.state = AgentState::Cancelled;
             return Err(OrchestratorError::Cancelled);
@@ -1280,20 +1328,22 @@ impl AgentLoop {
         // governed engine when one is installed (the same engine the harness
         // uses), so a `cargo check` spawned here faces the exact policy
         // decision the equivalent `shell` tool call would face.
-        let sweep_spawner = crate::verify::SystemSpawner::new();
-        sweep_spawner.set_governed_eval(self.eval.clone());
-        let mut sweep_coalesce = HashMap::new();
-        let sweep_verification = crate::verify::verify_file_changes_with(
-            &files_modified,
-            &self.project_root,
-            &self.verification_stamp(),
-            &sweep_spawner,
-            crate::verify::VERIFY_SPAWN_TIMEOUT,
-            &mut sweep_coalesce,
-            &cancel,
-        )
-        .await;
-        merge_verification(&mut verification, &sweep_verification);
+        if !self.inspection_only && !files_modified.is_empty() {
+            let sweep_spawner = crate::verify::SystemSpawner::new();
+            sweep_spawner.set_governed_eval(self.eval.clone());
+            let mut sweep_coalesce = HashMap::new();
+            let sweep_verification = crate::verify::verify_file_changes_with(
+                &files_modified,
+                &self.project_root,
+                &self.verification_stamp(),
+                &sweep_spawner,
+                crate::verify::VERIFY_SPAWN_TIMEOUT,
+                &mut sweep_coalesce,
+                &cancel,
+            )
+            .await;
+            merge_verification(&mut verification, &sweep_verification);
+        }
         merge_verification(&mut verification, &eval_verification);
         if cancel.is_cancelled() {
             self.state = AgentState::Cancelled;
@@ -1777,15 +1827,10 @@ impl AgentLoop {
     /// then evaluates whether the loop should break (task done), continue to
     /// the next iteration without executing tools (re-prompt needed), or
     /// proceed with tool execution.
-    #[allow(clippy::too_many_arguments)]
     fn process_provider_response(
-        &self,
         turn: CompletedTurn,
         task_execution_mode: &TaskExecutionMode,
         file_changing_tool_count: u32,
-        iteration: u32,
-        correlation_id: Ulid,
-        session_id: Ulid,
         messages: &mut Vec<Message>,
         final_message: &mut String,
         completed: &mut bool,
@@ -1843,31 +1888,6 @@ impl AgentLoop {
                         *completed = true;
                         return ProviderResponseAction::Break;
                     }
-
-                    let _ = self.bus.publish_for_session(
-                        session_id,
-                        correlation_id,
-                        EventKind::AgentThought {
-                            agent_id: "single-agent".to_string(),
-                            content: format!(
-                                "Iteration {}: no file action returned, retrying",
-                                iteration,
-                            ),
-                            kind: ThinkingKind::Detail,
-                        },
-                    );
-
-                    messages.push(Message {
-
-                        gemini_replay: None,
-                        role: Role::User,
-                        content: "This task requires concrete repository changes. Do not describe the result. Call the filesystem tool with operation \"write\" or \"delete\" and a concrete relative path. A text-only response is not valid completion.".to_string(),
-                        tool_calls: None,
-                        tool_results: None,
-                        reasoning_content: None,
-                    tokens_in: None,
-                    tokens_out: None,
-                    });
 
                     return ProviderResponseAction::ContinueIteration;
                 }
@@ -2024,6 +2044,13 @@ impl AgentLoop {
     ) -> Result<Option<AgentRunExit>, OrchestratorError> {
         // Carry the full conversation forward for any auto-continuation round.
         self.initial_messages = messages;
+
+        if self.inspection_only && completed && output.final_message.trim().is_empty() {
+            return Ok(Some(AgentRunExit::Blocked {
+                reason: "The provider returned no answer to the inspection request.".into(),
+                partial: output.clone(),
+            }));
+        }
 
         // Action-required completion checks run for EVERY exit (natural
         // completion OR iteration cap): a task that required file changes but
@@ -9097,23 +9124,16 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // process_provider_response — integration-level tests (needs AgentLoop)
+    // Response classification and assistant history.
     // -----------------------------------------------------------------------
-
-    fn make_minimal_loop() -> AgentLoop {
-        let provider = Arc::new(ScriptedProvider::new(vec![]));
-        let approval = Arc::new(ApprovalTestHarness::always_approve());
-        make_loop(provider, approval, 10)
-    }
 
     #[test]
     fn process_provider_response_sets_final_message_when_non_empty_and_not_action_required() {
-        let loop_ = make_minimal_loop();
         let mut messages = vec![];
         let mut final_message = String::new();
         let mut completed = false;
 
-        let action = loop_.process_provider_response(
+        let action = AgentLoop::process_provider_response(
             CompletedTurn {
                 text: "".into(),
                 reasoning: None,
@@ -9123,9 +9143,6 @@ mod tests {
             },
             &TaskExecutionMode::AnswerOnly,
             0,
-            1,
-            Ulid::new(),
-            Ulid::new(),
             &mut messages,
             &mut final_message,
             &mut completed,
@@ -9138,12 +9155,11 @@ mod tests {
 
     #[test]
     fn replay_regression_process_response_preserves_native_prose() {
-        let loop_ = make_minimal_loop();
         let mut messages = vec![];
         let mut final_message = String::new();
         let mut completed = false;
 
-        let action = loop_.process_provider_response(
+        let action = AgentLoop::process_provider_response(
             CompletedTurn {
                 text: "direct coordinator answer".into(),
                 reasoning: None,
@@ -9153,9 +9169,6 @@ mod tests {
             },
             &TaskExecutionMode::CoordinatorDecides,
             0,
-            1,
-            Ulid::new(),
-            Ulid::new(),
             &mut messages,
             &mut final_message,
             &mut completed,
@@ -9173,12 +9186,11 @@ mod tests {
 
     #[test]
     fn process_provider_response_action_required_non_empty_text_no_file_changes_retries() {
-        let loop_ = make_minimal_loop();
         let mut messages = vec![];
         let mut final_message = String::new();
         let mut completed = false;
 
-        let action = loop_.process_provider_response(
+        let action = AgentLoop::process_provider_response(
             CompletedTurn {
                 text: "some analysis text".into(),
                 reasoning: None,
@@ -9188,9 +9200,6 @@ mod tests {
             },
             &TaskExecutionMode::ActionRequired { min_tool_calls: 1, require_verification: false },
             0, // file_changing_tool_count = 0
-            1,
-            Ulid::new(),
-            Ulid::new(),
             &mut messages,
             &mut final_message,
             &mut completed,
@@ -9202,7 +9211,6 @@ mod tests {
 
     #[test]
     fn process_provider_response_proceeds_with_tool_calls() {
-        let loop_ = make_minimal_loop();
         let mut messages = vec![Message {
             gemini_replay: None,
             role: Role::User,
@@ -9216,7 +9224,7 @@ mod tests {
         let mut final_message = String::new();
         let mut completed = false;
 
-        let action = loop_.process_provider_response(
+        let action = AgentLoop::process_provider_response(
             CompletedTurn {
                 text: "need to execute".into(),
                 reasoning: None,
@@ -9237,9 +9245,6 @@ mod tests {
             },
             &TaskExecutionMode::ActionRequired { min_tool_calls: 1, require_verification: false },
             0,
-            1,
-            Ulid::new(),
-            Ulid::new(),
             &mut messages,
             &mut final_message,
             &mut completed,
@@ -9257,12 +9262,11 @@ mod tests {
 
     #[test]
     fn process_provider_response_does_not_set_final_message_when_action_required() {
-        let loop_ = make_minimal_loop();
         let mut messages = vec![];
         let mut final_message = String::new();
         let mut completed = false;
 
-        let action = loop_.process_provider_response(
+        let action = AgentLoop::process_provider_response(
             CompletedTurn {
                 text: "non-empty text".into(),
                 reasoning: None,
@@ -9279,9 +9283,6 @@ mod tests {
             },
             &TaskExecutionMode::ActionRequired { min_tool_calls: 1, require_verification: false },
             0,
-            1,
-            Ulid::new(),
-            Ulid::new(),
             &mut messages,
             &mut final_message,
             &mut completed,

@@ -8,7 +8,7 @@
 //! results, never as graph nodes, never touching ownership/completion state.
 //!
 //! The read-only boundary binds at the execution seam
-//! ([`ConsultReadOnlyPolicy`]): every tool call the consultant makes is
+//! ([`FilesystemReadPolicy`]): every tool call the consultant makes is
 //! evaluated by this wrapper BEFORE the run's own policy — only explicit
 //! filesystem read operations pass through to the run's rules, everything
 //! else (filesystem writes, shell, git, MCP, unknown tools, and calls with a
@@ -154,7 +154,7 @@ pub(crate) fn consult_task_description(question: &str, notes: Option<&str>) -> S
 /// explicit filesystem READ operations pass; everything else — filesystem
 /// write/delete/move/copy, a missing or malformed operation, shell, git,
 /// MCP tools, unknown tools — is a consultation write attempt.
-pub(crate) fn is_consultation_read(action: &PolicyAction<'_>) -> bool {
+pub(crate) fn is_filesystem_read(action: &PolicyAction<'_>) -> bool {
     if action.tool_name != "filesystem" {
         return false;
     }
@@ -178,15 +178,20 @@ pub(crate) fn is_consultation_read(action: &PolicyAction<'_>) -> bool {
 /// The gate also enforces the consultation effort cap: the allowed-read
 /// budget is consumed per executed call; once exhausted, further reads are
 /// denied with [`RULE_CONSULT_EFFORT_CAPPED`].
-pub(crate) struct ConsultReadOnlyPolicy {
+pub(crate) struct FilesystemReadPolicy {
     inner: Arc<dyn PolicyEngine>,
-    /// Remaining allowed tool executions for THIS consultation.
-    remaining: AtomicU32,
+    /// Consultations have a separate effort cap. User-initiated inspection
+    /// uses the agent loop's normal iteration and spend limits.
+    remaining: Option<AtomicU32>,
 }
 
-impl ConsultReadOnlyPolicy {
+impl FilesystemReadPolicy {
     pub(crate) fn new(inner: Arc<dyn PolicyEngine>, max_tool_calls: u32) -> Self {
-        Self { inner, remaining: AtomicU32::new(max_tool_calls.max(1)) }
+        Self { inner, remaining: Some(AtomicU32::new(max_tool_calls.max(1))) }
+    }
+
+    pub(crate) fn inspection(inner: Arc<dyn PolicyEngine>) -> Self {
+        Self { inner, remaining: None }
     }
 
     /// Record one denial through the run's audit log (fail-soft — an audit
@@ -205,10 +210,11 @@ impl ConsultReadOnlyPolicy {
             session_id: action.session_id,
             correlation_id: action.correlation_id,
             timestamp: time::OffsetDateTime::now_utc(),
-            user_response: Some(format!(
-                "consultation denied ({rule}): the consult runs under a read-only \
-                 boundary and this action is not a filesystem read"
-            )),
+            user_response: Some(if rule == RULE_CONSULT_EFFORT_CAPPED {
+                "consultation read limit reached".into()
+            } else {
+                "only explicit filesystem reads are permitted in this run".into()
+            }),
             rule_matched: Some(rule.to_owned()),
             profile_id: None,
             resolved_executable: None,
@@ -222,7 +228,7 @@ impl ConsultReadOnlyPolicy {
             toolchain_version: None,
             plan_id: None,
             source_revision: None,
-            path_facts: None,
+            path_facts: action.path_facts.clone(),
             result_facts: None,
             canonical_tool: None,
             canonical_operation: None,
@@ -231,33 +237,36 @@ impl ConsultReadOnlyPolicy {
             tracing::warn!(
                 %error,
                 rule,
-                "issue #59: consultation denial audit row failed to record (fail-soft)"
+                "failed to record read-only policy denial"
             );
         }
     }
 }
 
 #[async_trait::async_trait]
-impl PolicyEngine for ConsultReadOnlyPolicy {
+impl PolicyEngine for FilesystemReadPolicy {
     async fn evaluate(
         &self,
         action: &PolicyAction<'_>,
         cancel: CancellationToken,
     ) -> Result<PolicyVerdict, PolicyError> {
-        if !is_consultation_read(action) {
-            self.record_denial(action, RULE_CONSULT_READ_ONLY, cancel.clone()).await;
+        if !is_filesystem_read(action) {
+            let rule = if self.remaining.is_some() {
+                RULE_CONSULT_READ_ONLY
+            } else {
+                "inspection_read_only"
+            };
+            self.record_denial(action, rule, cancel).await;
             return Ok(PolicyVerdict::Deny);
         }
-        // The effort cap is consumed per granted execution. `fetch_update`
-        // fails exactly when the budget is already zero — the denial then
-        // consumes nothing further.
-        let granted = self
-            .remaining
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok();
-        if !granted {
-            self.record_denial(action, RULE_CONSULT_EFFORT_CAPPED, cancel.clone()).await;
-            return Ok(PolicyVerdict::Deny);
+        if let Some(remaining) = &self.remaining {
+            let granted = remaining
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok();
+            if !granted {
+                self.record_denial(action, RULE_CONSULT_EFFORT_CAPPED, cancel).await;
+                return Ok(PolicyVerdict::Deny);
+            }
         }
         // Allowed reads still evaluate under the run's own policy — the
         // strict-subset contract (never a widening).
@@ -271,7 +280,7 @@ impl PolicyEngine for ConsultReadOnlyPolicy {
 
 /// Build the consultation's read-only executor (issue #59): a minimal
 /// toolset (the filesystem tool only) over a fresh registry, with every call
-/// evaluated under [`ConsultReadOnlyPolicy`]. The consultant never shares
+/// evaluated under [`FilesystemReadPolicy`]. The consultant never shares
 /// the run executor's write-capable grant — this facade IS the read-only
 /// grant boundary, enforced at the execution seam (every tool call the
 /// consultant makes evaluates here first; the run's policy engine decides
@@ -286,10 +295,10 @@ pub(crate) fn consult_read_only_executor(
 ) -> ToolExecutor {
     let mut registry = ToolRegistry::default();
     let root = camino::Utf8PathBuf::from_path_buf(project_dir.to_path_buf()).unwrap_or_default();
-    registry.register(Box::new(concerto_tools::filesystem::FilesystemTool::new(root)));
+    registry.register(Box::new(concerto_tools::filesystem::FilesystemTool::read_only(root)));
     ToolExecutor::new(
         Arc::new(registry),
-        Arc::new(ConsultReadOnlyPolicy::new(inner, max_tool_calls)),
+        Arc::new(FilesystemReadPolicy::new(inner, max_tool_calls)),
     )
 }
 
@@ -404,9 +413,9 @@ mod tests {
         let read = serde_json::json!({ "operation": "read", "path": "a" });
         let list = serde_json::json!({ "operation": "list", "path": "." });
         let exists = serde_json::json!({ "operation": "exists", "path": "a" });
-        assert!(is_consultation_read(&action("filesystem", &read)));
-        assert!(is_consultation_read(&action("filesystem", &list)));
-        assert!(is_consultation_read(&action("filesystem", &exists)));
+        assert!(is_filesystem_read(&action("filesystem", &read)));
+        assert!(is_filesystem_read(&action("filesystem", &list)));
+        assert!(is_filesystem_read(&action("filesystem", &exists)));
 
         let write = serde_json::json!({ "operation": "write", "path": "a" });
         let delete = serde_json::json!({ "operation": "delete", "path": "a" });
@@ -426,14 +435,14 @@ mod tests {
             ("git", &git),
             ("mcp:server:tool", &mcp),
         ] {
-            assert!(!is_consultation_read(&action(tool, input)), "{tool} must fail closed");
+            assert!(!is_filesystem_read(&action(tool, input)), "{tool} must fail closed");
         }
     }
 
     #[tokio::test]
     async fn write_attempt_is_denied_and_recorded() {
         let (inner, audit) = allow_all();
-        let gate = ConsultReadOnlyPolicy::new(inner, DEFAULT_CONSULT_MAX_TOOL_CALLS);
+        let gate = FilesystemReadPolicy::new(inner, DEFAULT_CONSULT_MAX_TOOL_CALLS);
         let input = serde_json::json!({ "operation": "write", "path": "x.rs", "content": "!" });
         let verdict = gate.evaluate(&action("filesystem", &input), CancellationToken::new()).await;
         assert!(matches!(verdict, Ok(PolicyVerdict::Deny)), "writes deny even under allow-all");
@@ -445,9 +454,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inspection_denies_mutations_and_audits_them_even_when_inner_policy_allows() {
+        let (inner, audit) = allow_all();
+        let gate = FilesystemReadPolicy::inspection(inner);
+        for (tool, operation) in
+            [("filesystem", "write"), ("filesystem", "move"), ("shell", "read"), ("git", "list")]
+        {
+            let input = serde_json::json!({"operation":operation, "path":"private"});
+            let verdict = gate.evaluate(&action(tool, &input), CancellationToken::new()).await;
+            assert!(matches!(verdict, Ok(PolicyVerdict::Deny)));
+        }
+        let rows = audit.rows();
+        assert_eq!(rows.len(), 4);
+        assert!(rows.iter().all(|row| row.rule_matched.as_deref() == Some("inspection_read_only")));
+    }
+
+    #[tokio::test]
     async fn allowed_reads_delegate_to_the_run_policy() {
         let (inner, audit) = allow_all();
-        let gate = ConsultReadOnlyPolicy::new(inner, DEFAULT_CONSULT_MAX_TOOL_CALLS);
+        let gate = FilesystemReadPolicy::new(inner, DEFAULT_CONSULT_MAX_TOOL_CALLS);
         let input = serde_json::json!({ "operation": "read", "path": "a.rs" });
         let verdict = gate.evaluate(&action("filesystem", &input), CancellationToken::new()).await;
         assert!(matches!(verdict, Ok(PolicyVerdict::Allow)), "reads follow the run's rules");
@@ -465,7 +490,7 @@ mod tests {
     #[tokio::test]
     async fn effort_cap_denies_beyond_the_bound_and_records() {
         let (inner, audit) = allow_all();
-        let gate = ConsultReadOnlyPolicy::new(inner, 2);
+        let gate = FilesystemReadPolicy::new(inner, 2);
         let input = serde_json::json!({ "operation": "read", "path": "a.rs" });
         for _ in 0..2 {
             let verdict =

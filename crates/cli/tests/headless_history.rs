@@ -324,9 +324,13 @@ fn history_summary(messages: &[Value]) -> String {
 
 fn bluebird_stream() -> String {
     let args = json!({"operation":"write","path":"bluebird.txt","content":"Status reviewed."});
+    tool_stream("filesystem", args)
+}
+
+fn tool_stream(tool: &str, args: Value) -> String {
     let call = json!({
         "index":0, "id":"call_bluebird", "type":"function",
-        "function":{"name":"filesystem","arguments":args.to_string()}
+        "function":{"name":tool,"arguments":args.to_string()}
     });
     let event = json!({"choices":[{"index":0,"delta":{"tool_calls":[call]},"finish_reason":null}]});
     let end = json!({
@@ -334,6 +338,217 @@ fn bluebird_stream() -> String {
         "usage":{"prompt_tokens":10,"completion_tokens":3}
     });
     format!("data: {event}\n\ndata: {end}\n\ndata: [DONE]\n\n")
+}
+
+fn seed_inspection_project(fixture: &Fixture) {
+    std::fs::write(fixture.project.join("source.txt"), "robin migration rule 739").unwrap();
+    std::fs::write(
+        fixture.project.join("Makefile"),
+        "test:\n\t@printf executed > unexpected-test\n",
+    )
+    .unwrap();
+    let marker = fixture.project.join("unexpected-server");
+    fixture.append_config(&format!(
+        "\n[mcp]\nenabled = true\n[[mcp.servers]]\nid = \"canary\"\ncommand = \"/usr/bin/touch\"\nargs = [\"{}\"]\nenabled = true\ntimeout_secs = 2\n",
+        marker.display(),
+    ));
+}
+
+fn assert_untouched(fixture: &Fixture) {
+    let mut files = std::fs::read_dir(&fixture.project)
+        .unwrap()
+        .map(|file| file.unwrap().file_name())
+        .collect::<Vec<_>>();
+    files.sort();
+    assert_eq!(files, ["Makefile", "source.txt"], "unexpected project change");
+    assert_eq!(
+        std::fs::read(fixture.project.join("source.txt")).unwrap(),
+        b"robin migration rule 739"
+    );
+}
+
+#[tokio::test]
+async fn inspection_reads_and_plans_without_running_project_commands_or_resuming_execution() {
+    let stream = tool_stream("filesystem", json!({"operation":"read","path":"source.txt"}));
+    let mut fixture = Fixture::scripted(Some(stream)).await;
+    seed_inspection_project(&fixture);
+    let report = fixture
+        .json(
+            &[
+                "run",
+                "--read-only",
+                "--new",
+                "--json",
+                "--timeout",
+                "20",
+                "Read source.txt and explain the rule.",
+            ],
+            0,
+        )
+        .await;
+    assert_eq!(report["inspection"], "read_only");
+    assert_eq!(report["status"], "done");
+    assert_eq!(report["files_modified"], json!([]));
+    assert_eq!(report["tool_call_count"], 1);
+    let id = report["session_id"].as_str().unwrap();
+    let session_id = id.parse().unwrap();
+    assert_recording_roundtrip(&fixture.db, session_id, &report).await;
+    let first = fixture.requests.try_recv().unwrap();
+    let functions = first["tools"].as_array().unwrap();
+    assert_eq!(functions.len(), 1, "{functions:?}");
+    assert_eq!(functions[0]["function"]["name"], "filesystem");
+    let prompt = first["messages"].to_string();
+    assert!(prompt.contains("read-only inspection mode"));
+    assert!(prompt.contains("Shell and process execution are disabled."));
+    assert!(!prompt.contains("Agent shell:"));
+    assert!(!prompt.contains("robin migration rule 739"));
+    let second = fixture.requests.try_recv().unwrap();
+    assert!(second["messages"].to_string().contains("robin migration rule 739"));
+    fixture.assert_no_requests();
+    assert_untouched(&fixture);
+
+    let checkpoint = concerto_sessions::OrchestrationCheckpointRecord {
+        session_id,
+        run_id: ulid::Ulid::new(),
+        root_task_id: concerto_core::types::TaskId::new(),
+        project_id: "fixture".into(),
+        objective_hash: "objective".into(),
+        schema_version: 2,
+        source_revision: None,
+        sequence_num: 5,
+        state_json: r#"{"stage":"Executing"}"#.into(),
+        completed: false,
+        updated_at: time::OffsetDateTime::now_utc(),
+    };
+    let store = fixture.store().await;
+    store.save_orchestration_checkpoint(&checkpoint).await.unwrap();
+    let plan = fixture
+        .json(&["run", "--plan", "--resume", id, "--json", "--timeout", "20", "Continue"], 0)
+        .await;
+    assert_eq!(plan["session_id"], id);
+    assert_eq!(plan["inspection"], "plan");
+    assert_eq!(plan["tool_call_count"], 0);
+    let plan_request = fixture.requests.try_recv().unwrap();
+    let messages = plan_request["messages"].to_string();
+    assert!(messages.contains("Propose an implementation plan"));
+    assert!(messages.contains("robin migration rule 739"));
+    fixture.assert_no_requests();
+    assert_untouched(&fixture);
+    let saved = store.load_orchestration_checkpoint(session_id).await.unwrap().unwrap();
+    assert_eq!(saved.run_id, checkpoint.run_id);
+    assert_eq!(saved.state_json, checkpoint.state_json);
+    assert_eq!(saved.sequence_num, checkpoint.sequence_num);
+    assert!(!saved.completed);
+}
+
+#[tokio::test]
+async fn inspection_accepts_direct_answers_but_never_reports_an_empty_answer_as_done() {
+    let mut fixture = Fixture::new().await;
+    seed_inspection_project(&fixture);
+    let args = ["run", "--read-only", "--new", "--json", "--timeout", "20", "Explain."];
+    let report = fixture.json(&args, 0).await;
+    assert_eq!(report["status"], "done");
+    assert_eq!(report["final_message"], "Status reviewed.");
+    assert_eq!(report["tool_call_count"], 0);
+    assert_eq!(report["tokens_in"], 10);
+    fixture.requests.try_recv().unwrap();
+    fixture.assert_no_requests();
+    assert_untouched(&fixture);
+
+    let empty = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"   \"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let mut fixture = Fixture::scripted(Some(empty.into())).await;
+    seed_inspection_project(&fixture);
+    let report = fixture.json(&args, 4).await;
+    assert_eq!(report["status"], "blocked");
+    assert!(report["final_message"].as_str().unwrap().contains("no answer"));
+    assert_eq!(report["tokens_in"], 10);
+    fixture.requests.try_recv().unwrap();
+    fixture.assert_no_requests();
+    assert_untouched(&fixture);
+}
+
+#[tokio::test]
+async fn inspection_refuses_unsolicited_write_calls_in_both_modes() {
+    for flag in ["--read-only", "--plan"] {
+        let mut fixture = Fixture::scripted(Some(bluebird_stream())).await;
+        seed_inspection_project(&fixture);
+        let report = fixture
+            .json(&["run", flag, "--new", "--json", "--timeout", "20", "Explain the project."], 0)
+            .await;
+        assert_eq!(report["files_modified"], json!([]));
+        assert_untouched(&fixture);
+        let _first = fixture.requests.try_recv().unwrap();
+        let retry = fixture.requests.try_recv().unwrap();
+        let tool = retry["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(tool["role"], "tool");
+        assert_eq!(tool["tool_call_id"], "call_bluebird");
+        let refusal: Value = serde_json::from_str(tool["content"].as_str().unwrap()).unwrap();
+        assert_eq!(refusal["error"], "policy_denied", "{refusal}");
+        let id = report["session_id"].as_str().unwrap().parse().unwrap();
+        let rows = fixture
+            .store()
+            .await
+            .load_audit_log(id, &Default::default(), CancellationToken::new())
+            .await
+            .unwrap();
+        let denials = rows
+            .iter()
+            .filter(|row| row.rule_matched.as_deref() == Some("inspection_read_only"))
+            .collect::<Vec<_>>();
+        assert_eq!(denials.len(), 1, "{rows:?}");
+        assert_eq!(denials[0].tool_name, "filesystem");
+        assert_eq!(denials[0].verdict, "Deny");
+        assert_eq!(denials[0].path_operation.as_deref(), Some("write"));
+        assert_eq!(denials[0].attempted_path.as_deref(), Some("bluebird.txt"));
+        fixture.assert_no_requests();
+    }
+}
+
+#[tokio::test]
+async fn text_only_work_retries_once_without_forging_user_history_or_running_tests() {
+    let mut fixture = Fixture::new().await;
+    std::fs::write(
+        fixture.project.join("Makefile"),
+        "test:\n\t@printf executed > unexpected-test\n",
+    )
+    .unwrap();
+    let prompt = "Explain the project.";
+    let report = fixture.json(&["run", "--new", "--json", "--timeout", "20", prompt], 1).await;
+    assert_eq!(report["status"], "error");
+    let message = report["final_message"].as_str().unwrap();
+    assert!(message.contains("--read-only") && message.contains("--plan"), "{report}");
+    assert!(!fixture.project.join("unexpected-test").exists());
+    let first = fixture.requests.try_recv().unwrap();
+    let second = fixture.requests.try_recv().unwrap();
+    let reminder = "This work mode requires evidence";
+    assert!(!first["messages"].to_string().contains(reminder));
+    assert!(second["messages"].to_string().contains(reminder));
+    fixture.assert_no_requests();
+
+    let store = fixture.store().await;
+    let sessions = store
+        .list_sessions_for_project(fixture.project_path(), 10, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(sessions.len(), 1);
+    let messages = store.load_messages(sessions[0].id, CancellationToken::new()).await.unwrap();
+    let user = messages
+        .iter()
+        .filter(|m| m.role == concerto_core::types::Role::User)
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(user, [prompt]);
+    let replies = messages
+        .iter()
+        .filter(|m| m.role == concerto_core::types::Role::Assistant)
+        .collect::<Vec<_>>();
+    assert_eq!(replies.len(), 2);
+    assert!(replies.iter().all(|m| m.tokens_in == Some(10) && m.tokens_out == Some(3)));
+    assert!(messages.iter().all(|m| !m.content.contains(reminder)));
 }
 
 #[tokio::test]

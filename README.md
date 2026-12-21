@@ -329,14 +329,21 @@ independent task. Capture its `session_id` from the result and pass it to
 Conversations in the same project still share its files and project memory.
 
 ```sh
-concerto run --new --multi-agent --json "Explain the failing tests" > analysis.json
-concerto run --multi-agent --resume "$(jq -er .session_id analysis.json)" "Explain the smallest fix"
+concerto run --new --read-only --json "Explain how the parser handles errors" > analysis.json
+concerto run --plan --resume "$(jq -er .session_id analysis.json)" "Plan a fix for missing line numbers"
 concerto sessions list --json
 ```
 
 Use `--resume active` to require a current session. A missing session, wrong
 project or unreadable history stops the run before a provider request.
 See [session commands](docs/cli-settings.md#session-selection) for details.
+
+**Inspecting a project.** Use `run --read-only` for questions or `run --plan`
+for an advisory proposal. Both allow file reads, directory listings and
+existence checks. They disable shell commands, edits, extensions and test
+execution. Concerto still contacts the selected provider and records the
+conversation. A later edit requires a separate work request. See
+[inspection rules](docs/cli-settings.md#inspection-and-planning).
 
 **Choosing a model for one turn.** Run `concerto providers list --json`
 to see configured IDs, accepted model names and the default route.
@@ -349,7 +356,8 @@ for specialist assignments and fallback behavior.
 - **`--json` contract.** Exactly one compact object on stdout, with the keys
   `mode` (`single`|`multi`), `status`, `session_id`, `run_id`,
   `provider_error_class`, `provider_metrics`, `recording`, `final_message`, `files_modified`,
-  `tool_call_count`, `tokens_in`, `tokens_out`, `cost_usd`. `run_id` echoes
+  `tool_call_count`, `tokens_in`, `tokens_out`, `cost_usd`. Inspection adds
+  `inspection` (`read_only` or `plan`). `run_id` echoes
   the `--run-id` label (`null` when not supplied); `provider_error_class` is a
   machine-readable class code for provider-family terminal failures (e.g.
   `PROVIDER_RETRIES_EXHAUSTED` when provider retries are exhausted) and is
