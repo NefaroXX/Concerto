@@ -235,6 +235,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Show agents how to pass a native command and its arguments separately
+  when an executable lookup fails on a full command line. Literal paths
+  containing spaces remain valid.
+
 - Continue a blocked team task without counting previous requests again
   in provider metrics or spend. Preserve the author through repeated
   reviews and list each changed file once.

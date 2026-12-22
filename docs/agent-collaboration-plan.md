@@ -62,5 +62,7 @@ The comparison checks that the held writer remains the same, the corrected
 source passes independent Cargo tests and the completed run clears the
 checkpoint. It compares token totals from the loopback endpoint with the
 CLI report and both SQLite accounting tables. It also checks that retained
-checkpoint usage is cumulative across repeated pauses. The 14 cases use
-23 CLI processes.
+checkpoint usage is cumulative across repeated pauses. A separate solo case
+sends a full command line as an executable name. It retries only when the
+tool result supplies the correct argument format and checks the actual
+Cargo output. The 15 cases use 24 CLI processes.

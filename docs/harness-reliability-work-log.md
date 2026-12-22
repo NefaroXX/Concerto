@@ -4843,3 +4843,17 @@ files and missed the discrepancy.
   each exited cleanly on eight repeat runs after the change.
 - Workspace tests passed with 6,460 passed and 17 ignored. Formatting and
   warnings-denied Clippy passed.
+
+### H83 native command repair
+
+- A live NIM run submitted `cargo test --offline` as one executable.
+  The agent retried different spellings. Added a concrete example to the
+  tool definition and its failed lookup response. Literal paths resolve
+  first, and no command line is parsed or run on the model's behalf.
+- In the disposable live workspace, the compiler linker and a disk-backed
+  temporary directory also needed to be available for Cargo and rustdoc.
+  Reproduced both setup errors offline and corrected the fixture. No
+  production shell environment permissions changed.
+- The offline CLI test received the correction, submitted a new tool call
+  and saw the project's named test pass. The next live attempt ran Cargo
+  successfully, then timed out waiting for a separate verification call.
