@@ -4786,3 +4786,18 @@ files and missed the discrepancy.
 - An isolated Cargo fixture confirmed that adding a session migration
   rebuilt sessions and orchestrator, adding a memory migration rebuilt
   memory, and unchanged rebuilds compiled no libraries.
+
+### H79 provider write identity across restarts
+
+- Reproduced a supervised repair that failed because the provider issued
+  `call_3` for two different edits on opposite sides of a restart. The
+  second write received a replay marker, which the tool adapter then
+  tried to interpret as a fresh tool result.
+- Runtime gates now bind provider calls to the session, actor, tool and
+  normalized arguments. An exact retry still executes at most once.
+  Legacy decisions remain protected. Both adapters report ambiguous
+  outcomes explicitly so the next agent can inspect the workspace.
+- The orchestrator library passed 2,022 tests with one ignored. New cases
+  cover restart, corrected arguments, distinct actors and sessions,
+  mismatched sessions and a pre-upgrade decision. The supervised
+  continuation passed the overflow test with the reused provider ID.

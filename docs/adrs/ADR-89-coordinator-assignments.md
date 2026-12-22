@@ -51,3 +51,21 @@ process overhead. Independent checks consume dispatches and can leave work
 partial when the roster or budget is insufficient. Identity separation
 does not guarantee different models. The [comparison](../agent-collaboration-plan.md)
 exercises recovery and measures additional requests with a scripted provider.
+
+## Continuation and write identity (2026-12-22)
+
+A provider may reuse a short tool call ID after restart. For production
+single-agent and supervised gates, derive the durable event ID from the
+bound session, agent, provider call ID, canonical tool, registered alias and
+sorted JSON input. Exclude observed file versions because they can change
+after an edit. The original provider call ID stays in model history.
+Direct gate callers that supply durable request IDs keep their existing
+contract under [ADR-60](ADR-60-concurrent-agent-runtime.md).
+
+A different operation still undergoes normal authorization and version
+checks. A replay cannot prove that a tool finished after its journal entry
+was committed. Hold the write and tell the agent to inspect current state.
+If an older build recorded the same bare ID in this session without enough
+information to distinguish the operations, preserve that decision and
+require a new call ID. Records without session attribution are also
+treated conservatively.

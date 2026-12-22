@@ -3080,14 +3080,17 @@ pub(crate) async fn run_shared_agent(
     // executor (specialists are already policy-gated per-agent).
     let single_agent_executor: SharedExecutionBackend = match gate_log_pool {
         Some(log_pool) => {
-            let gate = Arc::new(WriteGate::new(
-                intent_policy,
-                executor.clone(),
-                log_pool,
-                Arc::new(FilePreImageReader::new(&req.project_dir)),
-                req.project_dir.clone(),
-                1,
-            ));
+            let gate = Arc::new(
+                WriteGate::new(
+                    intent_policy,
+                    executor.clone(),
+                    log_pool,
+                    Arc::new(FilePreImageReader::new(&req.project_dir)),
+                    req.project_dir.clone(),
+                    1,
+                )
+                .with_provider_session(session_id),
+            );
             Arc::new(InProcessGateBackend::new(gate, executor.clone(), "single-agent"))
         }
         None => {
@@ -4135,14 +4138,17 @@ fn prepare_supervised_run(
         return None;
     };
 
-    let gate = Arc::new(WriteGate::new(
-        policy,
-        executor.clone(),
-        log_pool.clone(),
-        Arc::new(FilePreImageReader::new(project_dir)),
-        project_dir.to_path_buf(),
-        1,
-    ));
+    let gate = Arc::new(
+        WriteGate::new(
+            policy,
+            executor.clone(),
+            log_pool.clone(),
+            Arc::new(FilePreImageReader::new(project_dir)),
+            project_dir.to_path_buf(),
+            1,
+        )
+        .with_provider_session(session_id),
+    );
     let services = SupervisorServices {
         gate,
         whiteboard_pool: log_pool.clone(),
