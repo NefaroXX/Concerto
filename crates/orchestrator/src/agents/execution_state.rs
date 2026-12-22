@@ -58,6 +58,19 @@ pub(crate) struct ExecutionState {
     rejected_arguments: BTreeMap<String, OutstandingCall>,
 }
 
+/// Keep the same task's artifacts through read-only correction turns. The
+/// coordinator still needs their author if another review rejects the work.
+/// Never inherit a dependency's files, usage or verification evidence.
+pub(crate) fn continued_files(task: &SubTask, context: &AgentContext) -> Vec<camino::Utf8PathBuf> {
+    context
+        .previous_results
+        .iter()
+        .rev()
+        .find(|result| result.task_id == task.id)
+        .map(|result| result.files_modified.clone())
+        .unwrap_or_default()
+}
+
 impl ExecutionState {
     /// Restore only this task's latest runtime settlement. A new dispatch
     /// gets a fresh turn budget, but unresolved operations do not disappear

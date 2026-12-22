@@ -2188,6 +2188,9 @@ pub struct CoordinatorAgent {
     /// failed run so callers can persist what was actually consumed before
     /// the error (rate-limit exhaustion, cancellation, …).
     settled_metrics: Vec<ProviderMetrics>,
+    /// Historical usage is only for rebuilding cumulative checkpoints.
+    /// It must never enter this invocation's settlement or error mirror.
+    prior_provider_metrics: Vec<ProviderMetrics>,
     /// ADR-35 §8: the shared executor backing coordinator self-execution. When
     /// present the coordinator can carry an unstaffed implement stage itself;
     /// when `None` self-execution is unavailable and a pipeline without an
@@ -3943,6 +3946,7 @@ impl CoordinatorAgent {
             run_shape_decision_label: None,
             last_plan_id: None,
             settled_metrics: Vec::new(),
+            prior_provider_metrics: Vec::new(),
             tool_executor: None,
             policy: None,
             supplemental_prompt: String::new(),
@@ -5476,6 +5480,9 @@ impl CoordinatorAgent {
         checkpoint: &mut checkpoint::GraphCheckpoint,
         model_assignments: &HashMap<TaskId, String>,
     ) {
+        // Each snapshot is built from this invocation's ledger. Restore the
+        // prior prefix only on the snapshot, including for in-memory resumes.
+        checkpoint.provider_metrics.splice(0..0, self.prior_provider_metrics.iter().cloned());
         self.last_checkpoint_sequence = Some((checkpoint.run_id, checkpoint.sequence_num));
         // ADR-65 §7: stamp the whiteboard cursor at PERSIST time — the log
         // head is the consistent cut this checkpoint is consistent with, so
@@ -7617,7 +7624,6 @@ impl CoordinatorAgent {
         let total_cost = cp.total_cost;
         let total_tool_calls = cp.total_tool_calls;
         let all_files = cp.all_files;
-        let provider_metrics = cp.provider_metrics;
         let mut subtask_attempts = cp.subtask_attempts;
         let retry_feedback = cp.retry_feedback;
         let model_assignments = cp.model_assignments;
@@ -7868,13 +7874,16 @@ impl CoordinatorAgent {
         // never a reason to refuse the resume (fail-soft).
         let objective = cp.objective.clone();
         let objective_hash = cp.objective_hash.clone();
+        // Only an accepted restore inherits historical metrics. A replan
+        // starts its own accounting even if some files survived the old plan.
+        self.prior_provider_metrics = cp.provider_metrics;
         Ok(Some(DecomposeResult {
             graph,
             completed_results,
             total_cost,
             total_tool_calls,
             all_files,
-            provider_metrics,
+            provider_metrics: Vec::new(),
             subtask_attempts,
             retry_feedback,
             model_assignments,
@@ -10153,6 +10162,7 @@ impl CoordinatorAgent {
         self.conversation_reply = None;
         // Fresh run: forget settlements from any prior run on this instance.
         self.settled_metrics.clear();
+        self.prior_provider_metrics.clear();
         // Fresh run: no pending human-input request carries across runs.
         self.requested_user_input = None;
         // Fresh run: no pending approval pause carries across runs.
@@ -14572,7 +14582,11 @@ impl CoordinatorAgent {
         }
         ledger.total_cost += result.cost_usd;
         ledger.total_tool_calls = ledger.total_tool_calls.saturating_add(result.tool_call_count);
-        ledger.all_files.extend(files.iter().cloned());
+        for file in &files {
+            if !ledger.all_files.contains(file) {
+                ledger.all_files.push(file.clone());
+            }
+        }
 
         // Issue #54: a failed/blocked settled outcome is diagnosed at this
         // surface (specialist result handling) — the diagnosis rides the

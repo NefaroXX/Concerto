@@ -70,13 +70,7 @@ impl GenericSpecialistAgent {
         // tool before the exhausted message tells the model to move on.
         let mut tool_guard_rejects: HashMap<String, u32> = HashMap::new();
         let mut tool_call_count = 0_u32;
-        let mut files_modified = context
-            .previous_results
-            .iter()
-            .rev()
-            .find(|result| result.task_id == task.id)
-            .map(|result| result.files_modified.clone())
-            .unwrap_or_default();
+        let mut files_modified = crate::agents::execution_state::continued_files(task, &context);
         let mut verification = verification::restored(task, &context);
         let mut summary = String::new();
         let mut progress = ExecutionState::for_task(task, &context);

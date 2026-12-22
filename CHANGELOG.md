@@ -235,6 +235,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Continue a blocked team task without counting previous requests again
+  in provider metrics or spend. Preserve the author through repeated
+  reviews and list each changed file once.
+- Allow a corrected edit when a provider reuses a tool call ID. Keep
+  exact retries from repeating the original write.
 - Reject truncated, refused and malformed model turns before using their
   tool calls. Preserve reported usage and avoid retries of explicit failures.
 - Keep earlier edits visible when a later step blocks. Count unsuccessful

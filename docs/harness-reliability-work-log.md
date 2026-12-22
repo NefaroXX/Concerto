@@ -4801,3 +4801,20 @@ files and missed the discrepancy.
   cover restart, corrected arguments, distinct actors and sessions,
   mismatched sessions and a pre-upgrade decision. The supervised
   continuation passed the overflow test with the reused provider ID.
+
+### H80 continuation accounting and author retention
+
+- A blocked direct team used 80 input tokens before restart and 60 after
+  it. The resumed report showed 140 and each session accounting table
+  recorded 220 in total. Keep historical metrics in checkpoint snapshots
+  and start a new settlement ledger on each invocation. The same scenario
+  now reports 60 new tokens and 140 total in each table. Existing stored
+  records are untouched.
+- Preserve the original writer's files when a supervised assignment
+  continues with read-only inspection. Repeating a rejected review
+  previously left the supervised graph without a writer to resume.
+  Shared specialist logic restores only that task's files. The final
+  report keeps each artifact once in first-observed order.
+- The orchestrator library passed 2,022 tests with one ignored. Workspace
+  Clippy passed with warnings denied. Focused checks covered the error
+  settlement mirror, cumulative progress and duplicate artifact spellings.

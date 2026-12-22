@@ -114,13 +114,19 @@ impl Assignment<'_> {
         } else {
             progress.interrupted();
         }
+        let mut files_modified = crate::agents::execution_state::continued_files(task, context);
+        for file in result.files {
+            if !files_modified.contains(&file) {
+                files_modified.push(file);
+            }
+        }
         let usage = context.agent_history.usage();
         Ok(AgentRunResult {
             task_id: task.id,
             role: self.role.clone(),
             outcome: progress.outcome(task, &result.summary),
             summary: result.summary,
-            files_modified: result.files,
+            files_modified,
             tool_call_count: result.tool_calls,
             verification: Vec::new(),
             latency_ms: 0,
