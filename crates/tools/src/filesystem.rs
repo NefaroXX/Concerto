@@ -428,6 +428,10 @@ impl concerto_core::traits::tool::Tool for FilesystemTool {
         "filesystem"
     }
 
+    fn read_only_view(&self) -> Option<Box<dyn concerto_core::traits::tool::Tool>> {
+        Some(Box::new(Self { root: self.root.clone(), vfs: self.vfs.clone(), read_only: true }))
+    }
+
     fn supports_workspace_search(&self) -> bool {
         true
     }

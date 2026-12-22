@@ -387,6 +387,25 @@ impl ToolExecutor {
         self
     }
 
+    /// Restrict a specialist to the existing filesystem's inspection view.
+    /// Preserve the run's approval and event channels. No fallback to the
+    /// writable tool or to a different project root is permitted.
+    pub fn filesystem_inspector(
+        &self,
+        restrict: impl FnOnce(Arc<dyn PolicyEngine>) -> Arc<dyn PolicyEngine>,
+    ) -> Option<Self> {
+        let filesystem = self.registry.get("filesystem")?.read_only_view()?;
+        let mut registry = ToolRegistry::default();
+        registry.register(filesystem);
+        Some(Self {
+            registry: Arc::new(registry),
+            policy: restrict(self.policy.clone()),
+            approval_sink: self.approval_sink.clone(),
+            event_bus: self.event_bus.clone(),
+            mutation_sink: None,
+        })
+    }
+
     /// Return tool definitions for all registered tools, for passing to an LLM.
     pub fn tool_definitions(&self) -> Vec<ToolDefinition> {
         self.registry.all_tool_definitions()

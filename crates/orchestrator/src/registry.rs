@@ -122,8 +122,8 @@ fn merge_custom_over_seed(user: &CustomAgentConfig, seed: &CustomAgentConfig) ->
 /// (`facade.effective_capabilities_for` — seed `effective()` overlaid with
 /// the staffing stage's write mask) instead of the raw config flags. On the
 /// default `standard` blueprint this reproduces exactly the shape the parity
-/// test pins (tests/parity.rs:204-221): coder → `{f,t,t,f,f,t}`, the other
-/// four seeds → `{f,f,f,f,f,t}`. Facade-less builds (tests, manually
+/// test pins: only the coder gets write and shell capabilities, and the
+/// reviewer gets filesystem inspection. Facade-less builds (tests, manually
 /// constructed registries) keep the pre-resolution raw-config path.
 #[allow(clippy::too_many_arguments)]
 fn register_seeded_agents(
@@ -206,7 +206,11 @@ fn register_seeded_agents(
         let peer_ids = peers.clone();
         let skills = skills_section.to_string();
         let environment_card = environment_card.to_string();
-        let executor_owned = executor.clone();
+        let executor_owned = if output_mode == OutputMode::ReviewReport && !is_verify_stage {
+            review_executor(&executor, &capabilities)
+        } else {
+            Some(executor.clone())
+        };
         let bus_owned = bus.clone();
         let retry_policy_owned = retry_policy.clone();
         let eval_root_owned = eval_root.to_path_buf();
@@ -253,7 +257,7 @@ fn register_seeded_agents(
                         name.clone(),
                         stage.clone(),
                         provider,
-                        Some(executor_owned.clone()),
+                        executor_owned.clone(),
                         bus_owned.clone(),
                         retry_policy_owned.clone(),
                         prompt_sections.clone(),
@@ -273,7 +277,7 @@ fn register_seeded_agents(
                     name.clone(),
                     stage.clone(),
                     provider,
-                    Some(executor_owned.clone()),
+                    executor_owned.clone(),
                     bus_owned.clone(),
                     retry_policy_owned.clone(),
                     prompt_sections.clone(),
@@ -289,6 +293,27 @@ fn register_seeded_agents(
         };
         registry.register_with_factory(factory_id, build(get_provider(id)), Arc::new(build));
     }
+}
+
+/// A filesystem-only reviewer must never inherit the parent writer's
+/// executor. An explicit opt-out also blocks unadvertised calls. Preserve
+/// custom roles that request additional tool families.
+fn review_executor(
+    executor: &Arc<ToolExecutor>,
+    capabilities: &AgentCapabilities,
+) -> Option<Arc<ToolExecutor>> {
+    let caps = capabilities.effective();
+    if caps.fs_write || caps.shell || caps.git || caps.lsp {
+        return Some(executor.clone());
+    }
+    if !caps.fs_read {
+        return None;
+    }
+    executor
+        .filesystem_inspector(|policy| {
+            Arc::new(crate::consultation::FilesystemReadPolicy::inspection(policy))
+        })
+        .map(Arc::new)
 }
 
 /// Rebuilds an agent role bound to a different provider (ADR-45 tier 1b).
@@ -764,6 +789,59 @@ mod tests {
         ) -> Result<(), concerto_core::error::PolicyError> {
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn reviewer_can_inspect_but_cannot_inherit_parent_writes() {
+        use concerto_core::types::{Condition, PolicyRule, SessionContext, ToolRegistry};
+        use concerto_tools::filesystem::{FilesystemTool, WriteTool};
+
+        let dir = tempfile::tempdir().expect("workspace");
+        let root = camino::Utf8Path::from_path(dir.path()).expect("utf8 workspace");
+        let path = root.join("file.txt");
+        std::fs::write(&path, "original").expect("seed file");
+        let session = SessionContext::new(concerto_core::ids::Ulid::new(), dir.path().to_owned());
+        let mut registry = ToolRegistry::default();
+        registry.register(Box::new(FilesystemTool::new(root.to_owned())));
+        registry.register(Box::new(WriteTool::new(root.to_owned())));
+        let parent = Arc::new(ToolExecutor::new(
+            Arc::new(registry),
+            Arc::new(concerto_core::policy::SimplePolicyEngine::new(
+                vec![PolicyRule::AutoApprove(Condition::Always)],
+                Arc::new(TestAudit),
+            )),
+        ));
+        let seeds = merged_agent_configs(&HashMap::new(), true);
+        let caps = &seeds[&AgentId::new("reviewer")].capabilities;
+        let reviewer = review_executor(&parent, caps).expect("inspector");
+        let definitions = reviewer.tool_definitions();
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0].name, "filesystem");
+        assert!(definitions[0].parameters["properties"].get("content").is_none());
+        let read = serde_json::json!({"operation":"read","path":"file.txt"});
+        let result = reviewer
+            .execute("filesystem", read, &session, CancellationToken::new())
+            .await
+            .expect("allowed inspection");
+        assert!(result.data.to_string().contains("original"));
+        let write = serde_json::json!({"operation":"write","path":"file.txt","content":"changed"});
+        for tool in ["filesystem", "write", "edit"] {
+            assert!(
+                reviewer
+                    .execute(tool, write.clone(), &session, CancellationToken::new())
+                    .await
+                    .is_err(),
+                "{tool}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&path).expect("unchanged file"), "original");
+        parent
+            .execute("filesystem", write, &session, CancellationToken::new())
+            .await
+            .expect("parent retains write access");
+        assert_eq!(std::fs::read_to_string(path).expect("parent edit"), "changed");
+        let disabled = AgentCapabilities { fs_read: Some(false), ..Default::default() };
+        assert!(review_executor(&parent, &disabled).is_none());
     }
 
     /// A minimal agent used for registry tests.

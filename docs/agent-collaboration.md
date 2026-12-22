@@ -240,6 +240,14 @@ worker binaries or providers that cannot be rebuilt use the local runner.
 The coordinator owns assignment scope, permissions, usage and recovery.
 A child crash does not automatically replay its writes.
 
+The default reviewer can search, list, read and check paths through the
+same filesystem and policy as the writer. Its executor excludes shell, git,
+write aliases and extensions. Read access still depends on project policy.
+A reviewer with only filesystem inspection configured gets the same
+restriction. Explicitly setting `fs_read = false` on an otherwise tool-free
+reviewer removes that access. Custom reviewers configured with additional
+tool families retain the existing shared executor and policy.
+
 ## Continue a blocked team run
 
 Keep the session ID from the headless report. From the same project, use

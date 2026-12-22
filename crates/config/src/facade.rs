@@ -478,7 +478,7 @@ mod tests {
             assert_eq!(
                 resolved,
                 ResolvedCapabilities {
-                    fs_read: false,
+                    fs_read: seed.id == "reviewer",
                     fs_write,
                     shell,
                     git: false,

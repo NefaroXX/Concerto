@@ -273,6 +273,21 @@ impl PolicyEngine for FilesystemReadPolicy {
         self.inner.evaluate(action, cancel).await
     }
 
+    // The read cache probes before deciding whether real execution is
+    // necessary. A probe must neither consume a call nor append an audit row.
+    async fn evaluate_advisory(
+        &self,
+        action: &PolicyAction<'_>,
+        cancel: CancellationToken,
+    ) -> Result<PolicyVerdict, PolicyError> {
+        if !is_filesystem_read(action)
+            || self.remaining.as_ref().is_some_and(|n| n.load(Ordering::SeqCst) == 0)
+        {
+            return Ok(PolicyVerdict::Deny);
+        }
+        self.inner.evaluate_advisory(action, cancel).await
+    }
+
     fn audit_log(&self) -> &dyn AuditLog {
         self.inner.audit_log()
     }
@@ -485,6 +500,29 @@ mod tests {
             !rows.iter().any(|row| row.rule_matched.as_deref() == Some(RULE_CONSULT_READ_ONLY)),
             "an allowed read is not a consultation denial: {rows:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn read_cache_probes_do_not_audit_or_spend_the_last_call() {
+        let (inner, audit) = allow_all();
+        let gate = FilesystemReadPolicy::new(inner, 1);
+        let cancel = CancellationToken::new();
+        let read = serde_json::json!({"operation": "read", "path": "a.rs"});
+        let read = action("filesystem", &read);
+        let write = serde_json::json!({"operation": "write", "path": "a.rs"});
+        let write = action("filesystem", &write);
+        assert!(matches!(
+            gate.evaluate_advisory(&write, cancel.clone()).await,
+            Ok(PolicyVerdict::Deny)
+        ));
+        assert!(matches!(
+            gate.evaluate_advisory(&read, cancel.clone()).await,
+            Ok(PolicyVerdict::Allow)
+        ));
+        assert!(audit.rows().is_empty());
+        assert!(matches!(gate.evaluate(&read, cancel.clone()).await, Ok(PolicyVerdict::Allow)));
+        assert!(matches!(gate.evaluate_advisory(&read, cancel).await, Ok(PolicyVerdict::Deny)));
+        assert_eq!(audit.rows().len(), 1);
     }
 
     #[tokio::test]

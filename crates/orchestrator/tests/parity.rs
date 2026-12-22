@@ -201,8 +201,7 @@ fn default_blueprint_resolves_to_runtime_tables() {
     // An agent's resolved shape is its seed capabilities (`effective()`) with
     // the fs_write/shell flags overlaid by the staffing stage's write mask.
     // The coder therefore resolves to {fs_read:false, fs_write:true, shell:
-    // true, git:false, lsp:false, eval:true}; the four non-write specialists
-    // keep the seed defaults ({f,f,f,f,f,t}).
+    // true, git:false, lsp:false, eval:true}. The reviewer can inspect files.
     let seed = |id: &str| -> &CustomAgentConfig {
         seeds.iter().find(|seed| seed.id == id).unwrap_or_else(|| panic!("no builtin seed {id:?}"))
     };
@@ -221,7 +220,8 @@ fn default_blueprint_resolves_to_runtime_tables() {
     // coder: seed {false,false,false,false,false,true} overlaid with the
     // Execution mask {fs_write:true, shell:true}.
     assert_eq!(resolved_caps("coder"), (false, true, true, false, false, true));
-    for agent in ["architect", "researcher", "reviewer", "validator"] {
+    assert_eq!(resolved_caps("reviewer"), (true, false, false, false, false, true));
+    for agent in ["architect", "researcher", "validator"] {
         assert_eq!(resolved_caps(agent), (false, false, false, false, false, true), "{agent}");
     }
 

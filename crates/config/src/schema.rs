@@ -2469,7 +2469,7 @@ pub fn builtin_agent_seeds() -> Vec<CustomAgentConfig> {
                 system_instructions: "You are the Reviewer agent. Your role is to review code and produce a review report for the following task. Use the submit_review_report tool to submit your review.".into(),
                 ..Default::default()
             },
-            capabilities: AgentCapabilities::default(),
+            capabilities: AgentCapabilities { fs_read: Some(true), ..Default::default() },
             output_mode: OutputMode::ReviewReport,
             ..Default::default()
         },

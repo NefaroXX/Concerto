@@ -27,6 +27,12 @@ pub trait Tool: Send + Sync {
         Ok(())
     }
 
+    /// A restricted view sharing the same workspace. Tools must opt in so
+    /// inspection never substitutes a new backend for a missing one.
+    fn read_only_view(&self) -> Option<Box<dyn Tool>> {
+        None
+    }
+
     /// The native filesystem opts in to a composite search. The executor
     /// authorizes and audits every underlying list and read independently.
     fn supports_workspace_search(&self) -> bool {
