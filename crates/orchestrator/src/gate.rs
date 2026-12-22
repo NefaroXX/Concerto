@@ -303,6 +303,21 @@ pub struct GateOutcome {
     pub result: serde_json::Value,
 }
 
+impl GateOutcome {
+    /// A durable decision is recorded before execution. A replay proves
+    /// neither that execution finished nor that any result is still current.
+    pub(crate) fn into_tool_output(self) -> Result<concerto_core::types::ToolOutput, ToolError> {
+        if self.replayed {
+            return Err(ToolError::ExecutionFailed {
+                message: "Write already recorded. No action was repeated. Inspect the current state before deciding whether to make another change.".into(),
+            });
+        }
+        serde_json::from_value(self.result).map_err(|error| ToolError::ExecutionFailed {
+            message: format!("gate outcome did not carry a ToolOutput: {error}"),
+        })
+    }
+}
+
 /// Errors from the write gate.
 #[derive(Debug, Clone, Error)]
 #[non_exhaustive]
@@ -584,6 +599,7 @@ pub struct WriteGate {
     /// populated and the per-run gate gives an exact local run boundary; the
     /// only residual edge is two runs starting within the same millisecond.
     run_started_at_ms: i64,
+    provider_session: Option<Ulid>,
 }
 
 /// ADR-60 D5: the relative paths a request mutates, in a canonical order, or
@@ -737,7 +753,62 @@ impl WriteGate {
             read_versions: Mutex::new(read_versions::ReadVersions::default()),
             checkpoint_store: None,
             run_started_at_ms: now_millis(),
+            provider_session: None,
         }
+    }
+
+    /// Provider call IDs can restart at the first model turn after Continue.
+    /// Only runtime gates opt in. Direct gate callers supply durable IDs.
+    pub(crate) fn with_provider_session(mut self, session: Ulid) -> Self {
+        self.provider_session = Some(session);
+        self
+    }
+
+    /// Bind a provider ID to one logical mutation across process restarts.
+    /// Exclude arrival-time version stamps, which can change after a write.
+    /// Sort a copy to leave the actual tool arguments untouched.
+    async fn scope_provider_write(
+        &self,
+        req: &mut GateRequest,
+        cancel: &CancellationToken,
+    ) -> Result<(), GateError> {
+        // Older builds journaled bare provider IDs. A previous decision in
+        // this session must not turn into a fresh write during an upgrade.
+        let legacy = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM whiteboard_events
+             WHERE event_id = ? AND (session_id IS NULL OR session_id = ?)
+               AND (kind = ? OR (kind = ? AND created_at >= ?)))",
+        )
+        .bind(&req.call_id)
+        .bind(&req.session_id)
+        .bind(WhiteboardKind::WriteApplied.as_str())
+        .bind(WhiteboardKind::WriteRejected.as_str())
+        .bind(self.run_started_at_ms)
+        .fetch_one(&self.log_pool);
+        let recorded = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(GateError::Cancelled),
+            result = legacy => result.map_err(SessionError::from)?,
+        };
+        if recorded {
+            return Err(GateError::Conflict {
+                event_id: req.call_id.clone(),
+                reason: "A legacy write decision already uses this call ID. Inspect the workspace before issuing a new call.".into(),
+            });
+        }
+        let mut input = req.input.clone();
+        input.sort_all_objects();
+        let identity = serde_json::to_vec(&(
+            &req.session_id,
+            &req.agent_id,
+            &req.call_id,
+            &req.tool,
+            &req.registered_as,
+            input,
+        ))
+        .map_err(|e| GateError::InvalidRequest(e.to_string()))?;
+        req.call_id = format!("provider-v1-{}", blake3::hash(&identity).to_hex());
+        Ok(())
     }
 
     /// Attach the ADR-82 slice 5 (a) checkpoint sidecar: gated writes bank
@@ -1094,11 +1165,17 @@ impl WriteGate {
     /// approval consult, so a parked approval holds no permit).
     pub async fn submit(
         &self,
-        req: GateRequest,
+        mut req: GateRequest,
         cancel: CancellationToken,
     ) -> Result<GateOutcome, GateError> {
         if cancel.is_cancelled() {
             return Err(GateError::Cancelled);
+        }
+        if let Some(session) = self.provider_session {
+            if req.session_id.is_none() || self.session_ulid(&req.session_id)? != session {
+                return Err(GateError::InvalidRequest("provider session mismatch".into()));
+            }
+            req.session_id = Some(session.to_string());
         }
         // Read-only operations bypass the write gate entirely (see
         // [`Self::run_read_only`]): classify by operation BEFORE any gating so
@@ -1106,6 +1183,9 @@ impl WriteGate {
         // durably `write-rejected` (which would replay for the same `call_id`).
         if is_read_only_request(&req) {
             return self.run_read_only(req, cancel).await;
+        }
+        if self.provider_session.is_some() {
+            self.scope_provider_write(&mut req, &cancel).await?;
         }
         self.submit_dedup(req, cancel).await
     }
@@ -2440,6 +2520,66 @@ mod tests {
             .into_iter()
             .find(|event| event.event_id == event_id)
             .unwrap_or_else(|| panic!("whiteboard event {event_id} missing"))
+    }
+
+    #[tokio::test]
+    async fn provider_write_ids_survive_restart_without_confusing_new_edits(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, pool) = test_pool(1).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let make_gate = |session| {
+            let mut gate = gate(allow_engine(), calls.clone(), pool.clone(), dir.path().into());
+            Arc::get_mut(&mut gate).ok_or("shared test gate")?.provider_session = Some(session);
+            Ok::<_, &'static str>(gate)
+        };
+        let session = Ulid::new();
+        let cancel = CancellationToken::new();
+        let mut req = request("call_3");
+        req.session_id = Some(session.to_string());
+        req.input = json!({"path":"src/lib.rs","edit":{"from":"n","to":"n+1"}});
+        let original = make_gate(session)?.submit(req.clone(), cancel.clone()).await?;
+        assert!(!original.replayed);
+        let resumed = make_gate(session)?;
+        req.input = json!({"edit":{"to":"n+1","from":"n"},"path":"src/lib.rs"});
+        let replay = resumed.submit(req.clone(), cancel.clone()).await?;
+        assert_eq!(replay.event_id, original.event_id);
+        assert!(replay.replayed);
+        assert!(matches!(replay.into_tool_output(), Err(ToolError::ExecutionFailed { message })
+            if message.contains("No action was repeated")));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        req.input["edit"] = json!({"from":"n+1","to":"n.saturating_add(1)"});
+        let corrected = resumed.submit(req.clone(), cancel.clone()).await?;
+        assert_ne!(corrected.event_id, original.event_id);
+        assert!(!corrected.replayed);
+        req.agent_id = "other".into();
+        assert!(!resumed.submit(req.clone(), cancel.clone()).await?.replayed);
+        let other = Ulid::new();
+        req.session_id = Some(other.to_string());
+        assert!(matches!(
+            resumed.submit(req.clone(), cancel.clone()).await,
+            Err(GateError::InvalidRequest(_))
+        ));
+        assert!(!make_gate(other)?.submit(req, cancel).await?.replayed);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_provider_decision_cannot_be_reexecuted_after_upgrade(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, pool) = test_pool(1).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let session = Ulid::new();
+        let mut gate = gate(allow_engine(), calls.clone(), pool, dir.path().into());
+        let mut req = request("call_1");
+        req.session_id = Some(session.to_string());
+        gate.submit(req.clone(), CancellationToken::new()).await?;
+        Arc::get_mut(&mut gate).ok_or("shared test gate")?.provider_session = Some(session);
+        let blocked = gate.submit(req, CancellationToken::new()).await;
+        assert!(matches!(blocked, Err(GateError::Conflict { .. })));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        Ok(())
     }
 
     #[tokio::test]

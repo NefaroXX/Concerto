@@ -275,11 +275,7 @@ impl InProcessGateBackend {
         if cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
-        serde_json::from_value::<ToolOutput>(outcome.result).map_err(|error| {
-            ToolError::ExecutionFailed {
-                message: format!("gate outcome did not carry a ToolOutput: {error}"),
-            }
-        })
+        outcome.into_tool_output()
     }
 }
 

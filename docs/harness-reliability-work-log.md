@@ -4786,3 +4786,60 @@ files and missed the discrepancy.
 - An isolated Cargo fixture confirmed that adding a session migration
   rebuilt sessions and orchestrator, adding a memory migration rebuilt
   memory, and unchanged rebuilds compiled no libraries.
+
+### H79 provider write identity across restarts
+
+- Reproduced a supervised repair that failed because the provider issued
+  `call_3` for two different edits on opposite sides of a restart. The
+  second write received a replay marker, which the tool adapter then
+  tried to interpret as a fresh tool result.
+- Runtime gates now bind provider calls to the session, actor, tool and
+  normalized arguments. An exact retry still executes at most once.
+  Legacy decisions remain protected. Both adapters report ambiguous
+  outcomes explicitly so the next agent can inspect the workspace.
+- The orchestrator library passed 2,022 tests with one ignored. New cases
+  cover restart, corrected arguments, distinct actors and sessions,
+  mismatched sessions and a pre-upgrade decision. The supervised
+  continuation passed the overflow test with the reused provider ID.
+
+### H80 continuation accounting and author retention
+
+- A blocked direct team used 80 input tokens before restart and 60 after
+  it. The resumed report showed 140 and each session accounting table
+  recorded 220 in total. Keep historical metrics in checkpoint snapshots
+  and start a new settlement ledger on each invocation. The same scenario
+  now reports 60 new tokens and 140 total in each table. Existing stored
+  records are untouched.
+- Preserve the original writer's files when a supervised assignment
+  continues with read-only inspection. Repeating a rejected review
+  previously left the supervised graph without a writer to resume.
+  Shared specialist logic restores only that task's files. The final
+  report keeps each artifact once in first-observed order.
+- The orchestrator library passed 2,022 tests with one ignored. Workspace
+  Clippy passed with warnings denied. Focused checks covered the error
+  settlement mirror, cumulative progress and duplicate artifact spellings.
+
+### H81 cross-process recovery comparison
+
+- Extended the offline Linux comparison to 23 CLI launches across 14
+  cases. All eight ordinary and stale edits passed. In all three team
+  modes a rejected review survived a second rejection before completion.
+  A separate test failure required a real correction for integer overflow.
+- Each new process received the same session ID and `Continue`. The provider
+  fixture learned the task ID from the coordinator prompt. The test checked
+  the persisted task and run IDs, checkpoint sequence, per-invocation and
+  cumulative tokens, costs, reviewer reads, final source and independent
+  Cargo results. All six continuations cleared their checkpoints on success.
+- Two consecutive local comparison runs passed. Ruff checks passed.
+  These are scripted model responses with real tools and processes.
+
+### H82 supervised process test shutdown
+
+- One local workspace run aborted in the allocator after all five supervised
+  process tests reported success. The original binary exited cleanly on
+  eight repeats. The cause remains unconfirmed.
+- Explicitly close each whiteboard pool while the test runtime and database
+  directory are still available. The package and workspace test binaries
+  each exited cleanly on eight repeat runs after the change.
+- Workspace tests passed with 6,460 passed and 17 ignored. Formatting and
+  warnings-denied Clippy passed.

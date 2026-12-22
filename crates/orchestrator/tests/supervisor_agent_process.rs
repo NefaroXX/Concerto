@@ -188,7 +188,8 @@ impl MemoryStore for CountingMemoryStore {
     }
 }
 
-/// A sqlite pool over the whiteboard schema in a temp dir.
+/// A SQLite pool over the whiteboard schema in a temporary directory.
+/// Each test closes the pool before dropping the directory and its Tokio runtime.
 async fn whiteboard_pool(max_connections: u32) -> (TempDir, sqlx::SqlitePool) {
     let dir = tempfile::tempdir().expect("tempdir created");
     let path = dir.path().join("supervisor_agent_process.db");
@@ -280,7 +281,7 @@ async fn real_agent_process_gated_write_completes_end_to_end() {
             root_dir.path().to_path_buf(),
         ),
         whiteboard_pool: pool.clone(),
-        subscriptions: SubscriptionManager::new(pool.clone().clone()),
+        subscriptions: SubscriptionManager::new(pool.clone()),
         consolidation: None,
         // ADR-60 S5: fail-closed default (no approval sink, no audit bus) for this test.
         approval_sink: None,
@@ -368,6 +369,7 @@ async fn real_agent_process_gated_write_completes_end_to_end() {
         memory.retrieval_count() >= 1,
         "the child's `retrieve-memory` requests must reach the supervisor spine"
     );
+    pool.close().await;
 }
 
 #[tokio::test]
@@ -383,7 +385,7 @@ async fn denied_write_fails_the_tool_call_but_the_agent_completes() {
             root_dir.path().to_path_buf(),
         ),
         whiteboard_pool: pool.clone(),
-        subscriptions: SubscriptionManager::new(pool.clone().clone()),
+        subscriptions: SubscriptionManager::new(pool.clone()),
         consolidation: None,
         // ADR-60 S5: fail-closed default (no approval sink, no audit bus) for this test.
         approval_sink: None,
@@ -435,6 +437,7 @@ async fn denied_write_fails_the_tool_call_but_the_agent_completes() {
     assert_eq!(events[1].agent_id, "agent-a");
     assert_eq!(events[1].gate_seq, 2);
     assert_eq!(events[1].agent_seq, 2);
+    pool.close().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -555,6 +558,7 @@ async fn approval_round_trip_over_ipc_approves_the_repeated_call() {
         1,
         "the child's approval request must reach the supervisor's sink exactly once"
     );
+    pool.close().await;
 }
 
 /// With no supervisor sink configured, the bridge denies: the child's repeated
@@ -594,6 +598,7 @@ async fn approval_without_a_supervisor_sink_denies_fail_closed() {
         agent.is_none_or(|meta| meta.state != AgentState::Completed),
         "a denied approval must never complete the task"
     );
+    pool.close().await;
 }
 
 /// The real agent-process binary plus the H39b step-3 parent-owned files.
@@ -757,4 +762,5 @@ async fn supervised_child_restores_and_appends_history_and_reports_metrics() {
     assert_eq!(payload_metrics.len(), 1);
     assert_eq!(payload_metrics[0]["agent_id"], json!("agent-a"));
     assert_eq!(payload_metrics[0]["provider"], json!("mock"));
+    pool.close().await;
 }

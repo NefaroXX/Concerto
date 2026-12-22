@@ -240,6 +240,27 @@ worker binaries or providers that cannot be rebuilt use the local runner.
 The coordinator owns assignment scope, permissions, usage and recovery.
 A child crash does not automatically replay its writes.
 
+## Continue a blocked team run
+
+Keep the session ID from the headless report. From the same project, use
+the standalone CLI to continue after inspecting the reported issue.
+
+```bash
+concerto-cli run --resume "$session_id" --json Continue
+```
+
+A valid unfinished team checkpoint restores the coordinator even when the
+new process defaults to single-agent execution. The coordinator receives
+the held task ID and prior work. It can inspect or correct the task and
+request fresh review and tests. A repeated rejection keeps the author
+available for another correction.
+
+The report's provider metrics, token counts and estimated cost cover the
+new invocation. The checkpoint keeps cumulative usage for the objective.
+The tool count tracks cumulative progress and the changed-file list keeps
+the first spelling of each reported artifact. This accounting change does
+not rewrite older spend records.
+
 ## The failure ladder
 
 Subtask failures are classified as `Recoverable` (retry the same agent),

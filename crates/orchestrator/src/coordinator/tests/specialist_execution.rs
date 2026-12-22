@@ -368,7 +368,21 @@ async fn closing_prose_cannot_complete_a_run_with_unfinished_specialist_executio
         )
         .await
         .unwrap();
-    assert_eq!(resumed.tool_call_count, 2, "resume adds one dispatch to retained metrics");
+    assert_eq!(resumed.tool_call_count, 2, "resume adds one dispatch to retained progress");
+    let coder_usage = |metrics: &[ProviderMetrics]| {
+        metrics
+            .iter()
+            .filter(|m| m.agent_id.as_deref() == Some("coder"))
+            .map(|m| m.tokens_in)
+            .sum::<u64>()
+    };
+    assert_eq!(coder_usage(&saved.provider_metrics), 10, "checkpoint lost first attempt");
+    assert_eq!(coder_usage(&resumed.provider_metrics), 10, "only bill the new attempt");
+    assert_eq!(
+        coder_usage(coordinator.settled_metrics()),
+        10,
+        "error mirror also excludes prior usage"
+    );
     let dispatches = agent.dispatches.lock().unwrap();
     assert_eq!(dispatches.len(), 2, "Continue returns to the Coordinator's decision loop");
     assert_eq!(dispatches[1].0.id, held.id, "resume continues the same task");

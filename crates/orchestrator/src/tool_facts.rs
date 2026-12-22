@@ -699,14 +699,16 @@ pub(crate) fn sanitize_files_modified(
     project_root: &std::path::Path,
     files: &[camino::Utf8PathBuf],
 ) -> Vec<camino::Utf8PathBuf> {
+    // Keep the first observed spelling when a continuation carries the
+    // same artifact forward or a later step reports it by absolute path.
+    let mut seen = std::collections::HashSet::new();
     files
         .iter()
         .filter(|raw| {
+            let path = resolve_path(project_root, raw.as_str());
             canonical_project_path(project_root, raw.as_str()).is_some()
-                && resolve_path(project_root, raw.as_str())
-                    .metadata()
-                    .map(|meta| meta.is_file())
-                    .unwrap_or(false)
+                && path.is_file()
+                && seen.insert(path)
         })
         .cloned()
         .collect()
@@ -807,6 +809,19 @@ mod tests {
             sanitize_files_modified(dir.path(), &files).is_empty(),
             "absolute out-of-root spellings are never run artifacts"
         );
+    }
+
+    #[test]
+    fn repeated_artifacts_keep_the_first_spelling_and_order(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        for name in ["b.rs", "a.rs"] {
+            std::fs::write(dir.path().join(name), "ok")?;
+        }
+        let absolute = camino::Utf8PathBuf::try_from(dir.path().join("b.rs"))?;
+        let files = vec!["b.rs".into(), "a.rs".into(), absolute, "./a.rs".into(), "b.rs".into()];
+        assert_eq!(sanitize_files_modified(dir.path(), &files), files[..2]);
+        Ok(())
     }
 
     #[test]

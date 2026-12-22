@@ -8,12 +8,15 @@ No user project, credentials or external model service are needed.
 
 import argparse
 import json
+import math
 import os
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import threading
 import time
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -21,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PROMPT = "Fix increment to add one, preserve unrelated code and test it."
 SOURCE = "pub fn increment(n: i32) -> i32 { n }\n// keep this\n"
 TARGET = SOURCE.replace("{ n }", "{ n + 1 }")
+FIXED = TARGET.replace("n + 1", "n.saturating_add(1)")
 
 
 class Script:
@@ -61,6 +65,45 @@ class Script:
         self.rejected = False
         self.reviewed = False
         self.requested_read = False
+        self.resume_fault = None
+        self.resumed_id = None
+
+    @classmethod
+    def continuation(cls, fault):
+        script = cls(False, False, False)
+        script.resume_fault = fault
+        script.sent = True
+        if fault == "tests":
+            script.steps[1][1].update(
+                old_string="{ n + 1 }", new_string="{ n.saturating_add(1) }"
+            )
+        else:
+            # A rejected review gets a new inspection without replaying the write.
+            script.steps.pop()
+        return script
+
+    def delegation(self, request):
+        if self.resume_fault:
+            # Use only the task advertised to the model. The database serves
+            # as an independent oracle after the second process exits.
+            system = request["messages"][0]["content"]
+            packet = system.partition("<specialist_continuations>")[2].lstrip()
+            if not packet:
+                return None
+            held = json.loads(packet.splitlines()[0])["tasks"][0]
+            self.resumed_id = held["task_id"]
+            return "call_specialist", {
+                key: held[key] for key in ("agent_id", "task", "task_id")
+            }
+
+        item = {
+            "agent_id": "coder",
+            "task": PROMPT,
+            "expected_artifacts": ["src/lib.rs"],
+        }
+        if self.scheduled:
+            return "declare_obligations", {"obligations": [item], "schedule": True}
+        return "call_specialist", item
 
     def respond(self, request):
         history = json.dumps(request["messages"])
@@ -77,18 +120,7 @@ class Script:
             role = "coordinator"
             if not self.delegated:
                 self.delegated = True
-                item = {
-                    "agent_id": "coder",
-                    "task": PROMPT,
-                    "expected_artifacts": ["src/lib.rs"],
-                }
-                if self.scheduled:
-                    action = (
-                        "declare_obligations",
-                        {"obligations": [item], "schedule": True},
-                    )
-                else:
-                    action = ("call_specialist", item)
+                action = self.delegation(request)
         elif "submit_review_report" in names:
             role = "reviewer"
             self.received |= (
@@ -98,8 +130,11 @@ class Script:
                 self.requested_read = True
                 action = ("filesystem", {"path": "src/lib.rs", "operation": "read"})
             else:
+                expected = (
+                    "n.saturating_add(1)" if self.resume_fault == "tests" else "n + 1"
+                )
                 self.reviewed = any(
-                    msg.get("role") == "tool" and "n + 1" in str(msg.get("content"))
+                    msg.get("role") == "tool" and expected in str(msg.get("content"))
                     for msg in request["messages"]
                 )
                 action = (
@@ -215,6 +250,158 @@ supervisor_enabled = {str(mode == "supervised").lower()}
     return project
 
 
+def invoke(binary, project, env, mode, server, session=None):
+    cmd = [str(binary), "run", "--json", "--approvals", "auto", "--timeout", "60"]
+    if session:
+        # A new client with its default single-agent setting must restore
+        # the team graph when explicitly continuing the saved session.
+        cmd.extend(["--resume", session, "Continue"])
+    else:
+        cmd.append("--new")
+        if mode != "solo":
+            cmd.append("--multi-agent")
+        cmd.append(PROMPT)
+    thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+    thread.start()
+    try:
+        start = time.monotonic()
+        proc = subprocess.run(
+            cmd, check=False, cwd=project, env=env, capture_output=True, timeout=80
+        )
+        elapsed = round((time.monotonic() - start) * 1000)
+    finally:
+        server.shutdown()
+        thread.join()
+    if not proc.stdout:
+        raise RuntimeError(
+            f"{mode} CLI failed with exit {proc.returncode} and no report"
+        )
+    return proc.returncode, json.loads(proc.stdout), elapsed
+
+
+def project_tests(project, env):
+    return subprocess.run(
+        ["cargo", "test", "--offline", "--quiet"],
+        check=False,
+        cwd=project,
+        env=env,
+        capture_output=True,
+        timeout=60,
+    ).returncode
+
+
+def checkpoint(db, session):
+    row = db.execute(
+        "SELECT state_json FROM orchestration_checkpoints WHERE session_id=?",
+        (session,),
+    ).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def accounting_matches(db, session, requests, cost):
+    for table in ("provider_metrics", "spend_records"):
+        actual = db.execute(
+            f"SELECT SUM(tokens_in),SUM(tokens_out),SUM(cost_usd) FROM {table} WHERE session_id=?",
+            (session,),
+        ).fetchone()
+        if actual[:2] != (requests * 10, requests * 3) or not math.isclose(
+            actual[2], cost
+        ):
+            return False
+    return True
+
+
+def held_writers(saved):
+    return [
+        node["id"]
+        for node in saved["subtasks"]
+        if node["role"] == "coder" and node["status"] == "NeedsRevision"
+    ]
+
+
+def still_held(uri, session, previous, requests, cost):
+    """A second rejected review must preserve cumulative work without rebilling it."""
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        saved = checkpoint(db, session)
+        if not saved or not accounting_matches(db, session, requests, cost):
+            return False
+    return (
+        saved["run_id"] == previous["run_id"]
+        and saved["sequence_num"] > previous["sequence_num"]
+        and held_writers(saved) == held_writers(previous)
+        and sum(row["tokens_in"] for row in saved["provider_metrics"]) == requests * 10
+        and sum(row["tokens_out"] for row in saved["provider_metrics"]) == requests * 3
+    )
+
+
+def recover(binary, project, env, mode, server, first, fault):
+    session = first["session_id"]
+    path = project.parent / "data/concerto/sessions.db"
+    uri = path.as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        saved = checkpoint(db, session)
+    if not saved:
+        return {"recovered": False, "diagnostic": "Blocked run lost its checkpoint"}
+    held = held_writers(saved)
+    original_requests = len(server.script.requests)
+    cost = first["cost_usd"]
+    if fault == "review":
+        server.script = Script.continuation(fault)
+        server.script.reject_review = True
+        _, paused, _ = invoke(binary, project, env, mode, server, session)
+        original_requests += len(server.script.requests)
+        cost += paused["cost_usd"]
+        if not (
+            paused["status"] == "blocked"
+            and server.script.reviewed
+            and held == [server.script.resumed_id]
+            and still_held(uri, session, saved, original_requests, cost)
+        ):
+            return {
+                "recovered": False,
+                "diagnostic": "Second rejection lost progress or duplicated usage",
+            }
+    server.script = Script.continuation(fault)
+    code, data, _ = invoke(binary, project, env, mode, server, session)
+    script = server.script
+    attempts = len(script.requests)
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        cleared = checkpoint(db, session) is None
+        accounted = accounting_matches(
+            db,
+            session,
+            original_requests + attempts,
+            cost + data["cost_usd"],
+        )
+    expected = FIXED if fault == "tests" else TARGET
+    checks = [(row["verifier"], row["outcome"]) for row in data["verification"] or []]
+    recovered = (
+        code == 0
+        and data["status"] == "done"
+        and data["session_id"] == session
+        and held == [script.resumed_id]
+        and script.reviewed
+        and not script.rejected
+        and script.child == (mode == "supervised")
+        and data["files_modified"] == ["src/lib.rs"]
+        and data["tokens_in"] == attempts * 10
+        and data["tokens_out"] == attempts * 3
+        and data["recording"]["status"] == "complete"
+        and ("concerto-eval-harness", "passed") in checks
+        and (project / "src/lib.rs").read_text() == expected
+        and project_tests(project, env) == 0
+        and cleared
+        and accounted
+    )
+    return {
+        "recovered": recovered,
+        "checkpoint_cleared": cleared,
+        "accounting_matches": accounted,
+        "resumed_requests": attempts,
+        "diagnostic": None if recovered else data["final_message"][:1600],
+    }
+
+
 def run(binary, mode, repair, *, fault=None):
     scratch = ROOT / "target/collaboration"
     scratch.mkdir(parents=True, exist_ok=True)
@@ -227,7 +414,7 @@ def run(binary, mode, repair, *, fault=None):
         project = workspace(root, server.server_port, mode)
         if fault == "tests":
             (project / "tests/failing.rs").write_text(
-                '#[test] fn failing_control() { panic!("deliberate failure"); }\n'
+                "#[test] fn at_limit() { assert_eq!(paired::increment(i32::MAX), i32::MAX); }\n"
             )
         env = {
             "HOME": str(root),
@@ -253,53 +440,14 @@ def run(binary, mode, repair, *, fault=None):
             timeout=15,
             capture_output=True,
         )
-        cmd = [
-            str(binary),
-            "run",
-            "--new",
-            "--json",
-            "--approvals",
-            "auto",
-            "--timeout",
-            "60",
-        ]
-        if mode != "solo":
-            cmd.append("--multi-agent")
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            start = time.monotonic()
-            proc = subprocess.run(
-                cmd + [PROMPT],
-                check=False,
-                cwd=project,
-                env=env,
-                capture_output=True,
-                timeout=80,
-            )
-            elapsed = round((time.monotonic() - start) * 1000)
-        finally:
-            server.shutdown()
-            thread.join()
-        if not proc.stdout:
-            raise RuntimeError(
-                f"{mode} CLI failed with exit {proc.returncode} and no report"
-            )
-        data = json.loads(proc.stdout)
-        oracle = subprocess.run(
-            ["cargo", "test", "--offline", "--quiet"],
-            check=False,
-            cwd=project,
-            env=env,
-            capture_output=True,
-            timeout=60,
-        )
+        code, data, elapsed = invoke(binary, project, env, mode, server)
+        oracle = project_tests(project, env)
         trace = server.script.requests
         exact = (project / "src/lib.rs").read_text() == TARGET
         checks = [(c["verifier"], c["outcome"]) for c in data["verification"] or []]
         verified = (
-            proc.returncode == 0
-            and oracle.returncode == 0
+            code == 0
+            and oracle == 0
             and exact
             and ("concerto-eval-harness", "passed") in checks
             and data["recording"]["status"] == "complete"
@@ -316,9 +464,13 @@ def run(binary, mode, repair, *, fault=None):
         verified &= server.script.rejected == repair
         verified &= server.script.child == (mode == "supervised")
         if fault:
-            return check_blocker(
-                mode, fault, data, server.script, checks, exact, oracle.returncode
+            control = check_blocker(
+                mode, fault, data, server.script, checks, exact, oracle
             )
+            control["recovered"] = False
+            if control["blocked_as_expected"]:
+                control.update(recover(binary, project, env, mode, server, data, fault))
+            return control
         return {
             "mode": mode,
             "child": server.script.child,
@@ -331,7 +483,7 @@ def run(binary, mode, repair, *, fault=None):
             "elapsed_ms": elapsed,
             "requests": trace,
             "status": data["status"],
-            "oracle_passed": oracle.returncode == 0,
+            "oracle_passed": oracle == 0,
             "exact_edit": exact,
             "tools": data["tool_call_count"],
             "tokens": data["tokens_in"] + data["tokens_out"],
@@ -409,7 +561,12 @@ def main():
         )
     )
     success = all(item["verified"] for item in results)
-    return int(not success or not all(item["blocked_as_expected"] for item in controls))
+    return int(
+        not success
+        or not all(
+            item["blocked_as_expected"] and item["recovered"] for item in controls
+        )
+    )
 
 
 if __name__ == "__main__":
