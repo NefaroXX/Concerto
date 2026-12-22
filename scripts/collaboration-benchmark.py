@@ -199,6 +199,7 @@ class CommandRepair(Script):
         super().__init__(False, False, False)
         self.steps.append(("shell", {"command": "cargo test --offline"}))
         self.retried = False
+        self.tested = False
         self.passed = False
 
     def respond(self, request):
@@ -210,13 +211,29 @@ class CommandRepair(Script):
             if not self.retried and example in result.get("message", ""):
                 self.steps.append(("shell", corrected))
                 self.retried = True
+            elif self.tested:
+                # Inspect the tool result itself. A later automatic sweep can
+                # pass even if the explicitly requested verifier timed out.
+                records = result.get("data", {}).get("records", [])
+                self.passed = any(
+                    record.get("verifier") == "concerto-eval-harness"
+                    and record.get("passed") is True
+                    for record in records
+                )
             elif self.retried:
                 data = result.get("data", {})
-                self.passed = (
+                self.tested = (
                     data.get("exit_code") == 0
                     and data.get("complete") is True
                     and "test increments ... ok" in data.get("stdout", "")
                 )
+                if self.tested:
+                    self.steps.append(
+                        (
+                            "verify_run",
+                            {"verifier": "project-tests", "timeout_ms": 15000},
+                        )
+                    )
         return super().respond(request)
 
 

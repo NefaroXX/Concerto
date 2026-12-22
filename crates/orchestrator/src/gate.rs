@@ -549,6 +549,25 @@ impl PreImageTextCache {
     }
 }
 
+/// The built-in verification service waits for governed shell calls through
+/// this same gate. Holding the only execution permit while waiting for those
+/// calls would deadlock. Keep verification requests bounded independently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum PermitKind {
+    Execution,
+    Verification,
+}
+
+impl PermitKind {
+    fn for_request(req: &GateRequest) -> Self {
+        if req.tool == crate::verify::VERIFY_RUN_TOOL_NAME && req.registered_as.is_none() {
+            Self::Verification
+        } else {
+            Self::Execution
+        }
+    }
+}
+
 /// Policy-gated, whiteboard-logged tool execution (ADR-60 D4).
 pub struct WriteGate {
     policy: Arc<dyn PolicyEngine>,
@@ -559,9 +578,9 @@ pub struct WriteGate {
     project_root: PathBuf,
     /// Concurrent write cap per agent (ADR-60 D4 limiter); default 1.
     max_in_flight_per_agent: usize,
-    /// Per-agent FIFO semaphores, created on first use and left in place
-    /// (bounded by roster size).
-    limits: Mutex<HashMap<String, Arc<Semaphore>>>,
+    /// At most two FIFO semaphores per agent. All actual commands and
+    /// mutations still share one execution limit, including verifier spawns.
+    limits: Mutex<HashMap<(String, PermitKind), Arc<Semaphore>>>,
     /// In-process replay-race claim set: `call_id` → claim lock.
     in_flight: Arc<Mutex<ClaimSet>>,
     /// Exclusive-write reservations for hot shared files (ADR-60 D5 lock
@@ -1470,7 +1489,7 @@ impl WriteGate {
         // the approval consultation so a parked approval holds no permit, and
         // after the claim (in `submit_dedup`) so the claim set — not the
         // semaphore — serializes same-`call_id` retries. tokio's semaphore
-        // grants permits in FIFO waiter order; each agent has its own semaphore
+        // grants permits in FIFO waiter order. Each agent has its own limits
         // created on first use (left in place, bounded by roster size), so
         // agents never block one another. The permit is held for the whole
         // gated op and released on drop.
@@ -1479,7 +1498,7 @@ impl WriteGate {
                 GateError::Policy(format!("write-gate limiter poisoned: {error}"))
             })?;
             limits
-                .entry(req.agent_id.clone())
+                .entry((req.agent_id.clone(), PermitKind::for_request(&req)))
                 .or_insert_with(|| Arc::new(Semaphore::new(self.max_in_flight_per_agent)))
                 .clone()
         };
@@ -2471,6 +2490,21 @@ mod tests {
             causation: None,
             base_versions: BTreeMap::new(),
             orchestrator_authority: false,
+        }
+    }
+
+    #[test]
+    fn only_the_builtin_verifier_uses_the_verification_permit() {
+        let mut req = request("nested");
+        req.tool = crate::verify::VERIFY_RUN_TOOL_NAME.into();
+        assert_eq!(PermitKind::for_request(&req), PermitKind::Verification);
+        req.registered_as = Some("other".into());
+        assert_eq!(PermitKind::for_request(&req), PermitKind::Execution);
+        req.registered_as = None;
+        req.orchestrator_authority = true;
+        for tool in ["shell", "filesystem", "verify_run_extra"] {
+            req.tool = tool.into();
+            assert_eq!(PermitKind::for_request(&req), PermitKind::Execution);
         }
     }
 

@@ -4857,3 +4857,17 @@ files and missed the discrepancy.
 - The offline CLI test received the correction, submitted a new tool call
   and saw the project's named test pass. The next live attempt ran Cargo
   successfully, then timed out waiting for a separate verification call.
+
+### H84 nested project verification
+
+- A live solo run completed its edit and Cargo command, then stalled in
+  `verify_run`. An offline replay returned a timeout record at 1,800 ms
+  while the final automatic sweep passed. The service was waiting for
+  its own per-agent execution permit.
+- Bound verification requests separately while keeping nested native
+  commands under the existing execution limit. The same local probe
+  returned a passing Cargo record in 245 ms. The offline comparison
+  requires that record in the actual tool response.
+- A subsequent live solo run completed in 28 seconds with a passing
+  runtime check and independent test run. Live model choices vary. The
+  deterministic replay specifically exercises the nested call.

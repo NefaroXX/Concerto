@@ -235,6 +235,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Prevent a single-agent `verify_run` call from waiting on its own execution
+  slot when it needs to run project tests. Test commands still pass through
+  normal approvals, logging and command limits.
+
 - Show agents how to pass a native command and its arguments separately
   when an executable lookup fails on a full command line. Literal paths
   containing spaces remain valid.

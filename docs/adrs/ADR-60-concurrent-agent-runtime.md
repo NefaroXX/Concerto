@@ -514,3 +514,15 @@ This does not make filesystem compare-and-write atomic, recover the bytes of
 legacy observations, protect plain-executor fallbacks or create provenance for
 context acquired outside the gate. Explicit claims retain precedence. Write
 policy/approval and write-ahead decision ordering are unchanged.
+
+### D4 clarification for nested verification (2026-12-22)
+
+A built-in `verify_run` request can wait for a native test command
+submitted to the same gate under the same agent identity. With one permit,
+the outer request previously held the permit until its own command timed
+out. Give each agent a separate FIFO semaphore for the verification
+service, using the same configured cap. Only the canonical built-in
+request without an alias uses this semaphore. All child commands compete
+for the existing execution permits alongside ordinary mutations. Both
+requests retain their policy check, approval handling, cancellation,
+write-ahead logging and replay protection.

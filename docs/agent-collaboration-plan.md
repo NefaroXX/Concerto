@@ -65,4 +65,7 @@ CLI report and both SQLite accounting tables. It also checks that retained
 checkpoint usage is cumulative across repeated pauses. A separate solo case
 sends a full command line as an executable name. It retries only when the
 tool result supplies the correct argument format and checks the actual
-Cargo output. The 15 cases use 24 CLI processes.
+Cargo output. It then requests project tests through `verify_run` and
+checks the evidence returned directly to the caller. The final automatic
+sweep can pass even when that explicit request timed out. The 15 cases
+use 24 CLI processes.
