@@ -235,6 +235,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Prevent a Linux desktop crash when starting a team conversation. The
+  shared runner keeps large execution state off the worker stack, including
+  the path to the first provider request and specialist dispatch.
+
 - Give the default team reviewer read-only project inspection. It can
   search and read changes under the run's policy without inheriting the
   writer's tools. Checking the read cache no longer consumes a consultation

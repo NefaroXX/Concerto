@@ -4932,3 +4932,31 @@ files and missed the discrepancy.
   The scripted provider supplies the patch. A live trial can use the
   [same preparation and grading steps](agent-collaboration-plan.md#live-comparison)
   without giving the model a reference patch.
+
+### H89 interactive conversation stack usage
+
+- Two desktop sessions ended after the coordinator chose execution. Neither
+  session contained a completed provider turn or a terminal recording event.
+  The headless CLI ran the same prompt successfully. A debug build of the
+  interactive controller on a 2 MiB Tokio worker aborted with a stack
+  overflow before the loopback endpoint received a request.
+- Box the inspection and execution futures at the persistent session boundary,
+  and the team runner and coordinator at their call sites. The enclosing
+  conversation future in the local debug probe shrank from 72,752 to 21,056
+  bytes. These are future sizes, not measurements of total stack use. The
+  original task still polls the futures and owns their cancellation.
+- The new Linux test runs the real controller in an isolated child process
+  with a 2 MiB worker. It uses a loopback OpenCode adapter, an empty project,
+  memory enabled and a scripted specialist assignment. It requires a
+  provider request, delegation, a return to the coordinator, a complete
+  recording and conversation settlement.
+- A virtual X11 display exercised the rebuilt desktop window with an empty
+  project, a short prompt and a follow-up in the same session. Both responses
+  rendered and both recorder completion events persisted for each turn.
+  This exercises local application behavior without a live provider.
+- Repeated the UI probe with the original Linux dev artifact at `a42a378`.
+  It aborted on a Tokio worker before contacting the provider. The same
+  artifact completed both turns with `RUST_MIN_STACK=8388608`. The rebuilt
+  desktop used the default stack. The downloaded artifact required a newer
+  glibc than the test host, so the probe launched it with a private loader
+  and library directory. No system libraries were replaced.
