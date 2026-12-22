@@ -146,13 +146,21 @@ async fn run_with_session(
         return Err(OrchestratorError::Cancelled);
     }
     services.session_manager = Some(manager);
+    // Keep the runner's large state machine out of every enclosing session
+    // and conversation future. Both branches contribute to its size even
+    // though only one runs. Poll inline to preserve cancellation on drop.
     match inspection {
         Some(mode) => {
-            crate::runtime_runner_impl::run_inspection(request, services, start, mode, observer)
-                .await
+            Box::pin(crate::runtime_runner_impl::run_inspection(
+                request, services, start, mode, observer,
+            ))
+            .await
         }
         None => {
-            crate::runtime_runner_impl::run_shared_agent(request, services, start, observer).await
+            Box::pin(crate::runtime_runner_impl::run_shared_agent(
+                request, services, start, observer,
+            ))
+            .await
         }
     }
 }

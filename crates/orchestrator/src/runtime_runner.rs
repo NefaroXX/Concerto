@@ -3010,7 +3010,8 @@ pub(crate) async fn run_shared_agent(
             req.conversation_history,
             attachment,
         );
-        return run_multi_agent(
+        // Bound the debug-build stack on interactive executor workers.
+        return Box::pin(run_multi_agent(
             &req,
             &services,
             (provider, model, provider_config_id),
@@ -3034,7 +3035,7 @@ pub(crate) async fn run_shared_agent(
             &describe_state,
             verify_service.clone(),
             &settlement,
-        )
+        ))
         .await;
     }
 
@@ -3885,9 +3886,13 @@ async fn run_multi_agent(
             coordinator = coordinator.with_environment_manifest(manifest);
         }
     }
-    let mut output = match coordinator
-        .run(multi_task, context, req.cancel_token.clone(), req.resume_checkpoint_json.clone())
-        .await
+    let mut output = match Box::pin(coordinator.run(
+        multi_task,
+        context,
+        req.cancel_token.clone(),
+        req.resume_checkpoint_json.clone(),
+    ))
+    .await
     {
         Ok(output) => output,
         Err(error) => {

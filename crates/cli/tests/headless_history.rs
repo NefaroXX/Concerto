@@ -300,6 +300,92 @@ max_attempts = 1
     }
 }
 
+/// Desktop drives a normal conversation turn on an executor worker. Running
+/// the same request on the CLI main thread masks debug-build stack overflow.
+/// Use a child so a regression reports its abort without killing this suite.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interactive_team_turn_fits_a_two_mib_worker() {
+    const CHILD: &str = "CONCERTO_TEST_WORKER_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return exercise_interactive_team_turn().await;
+    }
+    let assignment = "Inspect the empty project without editing it.";
+    let mut fixture = Fixture::scripted(Some(tool_stream(
+        "call_specialist",
+        json!({"agent_id":"coder", "task":assignment}),
+    )))
+    .await;
+    let exe = std::env::current_exe().unwrap();
+    let name = "interactive_team_turn_fits_a_two_mib_worker";
+    let output = tokio::time::timeout(
+        Duration::from_secs(45),
+        fixture
+            .isolated(&exe, &["--exact", name, "--nocapture"])
+            .env(CHILD, "1")
+            .env("RUST_MIN_STACK", "2097152")
+            .env("HF_ENDPOINT", "http://127.0.0.1:1")
+            .env_remove("OPENCODE_API_KEY")
+            .output(),
+    )
+    .await
+    .expect("interactive worker timed out")
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let request = fixture.requests.try_recv().expect("coordinator request");
+    assert!(request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["function"]["name"] == "call_specialist"));
+    let writer = fixture.requests.try_recv().expect("delegated worker request");
+    assert!(writer["messages"].to_string().contains(assignment));
+    assert!(fixture.requests.try_recv().is_ok(), "coordinator must resume after dispatch");
+}
+
+async fn exercise_interactive_team_turn() {
+    use concerto_core::event::EventBus;
+    use concerto_orchestrator::conversation::{
+        ConversationController, ConversationOptions, Submission,
+    };
+    use concerto_orchestrator::harness_service::DenyApprovalSink;
+    use concerto_orchestrator::services::ServicesBuilder;
+    use std::sync::Arc;
+
+    let project_dir = std::env::current_dir().unwrap();
+    let mut config = concerto_config::load_config(None, Some(&project_dir)).unwrap();
+    let settings = config.model_settings.as_mut().unwrap();
+    assert!(settings.providers[0].api_base.as_deref().unwrap().starts_with("http://127.0.0.1:"));
+    // Use the anonymous adapter and the local endpoint exclusively.
+    let model = "glm-5.3-flash-free";
+    settings.providers[0].provider = "opencode".into();
+    settings.providers[0].model = model.into();
+    config.memory.enabled = true;
+    let options = ConversationOptions {
+        project_dir,
+        provider_id: Some("history-local".into()),
+        model: Some(model.into()),
+        fast: false,
+    };
+    let mut state = ConversationController::default();
+    let Submission::Start(turn) =
+        state.submit_configured("test".into(), &config, &options).unwrap()
+    else {
+        panic!("expected a fresh conversation");
+    };
+    let services = ServicesBuilder::new(EventBus::new(128), config, Arc::new(DenyApprovalSink))
+        .build_for(turn.inspection());
+    let done = tokio::spawn(turn.execute(options, services)).await.unwrap();
+    let output = done.result.as_ref().expect("worker completed its turn");
+    assert!(output.recording_integrity.as_ref().unwrap().is_complete());
+    assert!(state.settle(&done));
+    assert_eq!(state.session_id, Some(output.session_id));
+}
+
 /// Exercise both interactive adapters' shared controller in a child with
 /// isolated app directories. The fixture's loopback listener stays here.
 #[tokio::test]
