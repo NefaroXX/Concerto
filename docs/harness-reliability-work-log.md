@@ -4892,3 +4892,13 @@ files and missed the discrepancy.
   208,546 input and 4,722 output tokens across 18 provider requests. This
   small fixture demonstrates a working path. It provides no general success
   rate or model comparison.
+
+### H86 native command test portability
+
+- The first macOS run refused the runner's Cargo command under
+  `shell_interpreter_disabled`. The argument test assumed a native
+  executable on PATH. It now checks the current test executable, including
+  the canonical path recorded in policy facts.
+- Added a separate script-wrapper denial test. All seven native process
+  tests passed locally with a shell wrapper first on PATH. The offline
+  Rust project still executes real Cargo. Production policy is unchanged.

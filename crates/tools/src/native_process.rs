@@ -392,11 +392,30 @@ mod tests {
             assert!(tool.command_facts(&input, &session).is_none());
         }
 
-        let mut corrected = json!({"command":"cargo","args":["test","--offline"]});
+        // Cargo can be a script wrapper on CI. Check argument handling with
+        // a known native executable, independent of the host toolchain.
+        let executable = std::env::current_exe()?;
+        let mut corrected = json!({"command":executable,"args":["test","--offline"]});
         tool.prepare_input(&mut corrected, &session)?;
         let facts = tool.command_facts(&corrected, &session).ok_or("missing policy facts")?;
+        assert_eq!(Path::new(&facts.argv[0]), executable.canonicalize()?);
         assert_eq!(facts.argv[1..], ["test", "--offline"]);
         assert_eq!(facts.container_routing, CommandRouting::Direct);
+        Ok(())
+    }
+
+    #[test]
+    fn corrected_arguments_do_not_authorize_a_script_wrapper(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let wrapper = root.path().join("cargo");
+        std::fs::write(&wrapper, b"#!/bin/sh\nexit 0\n")?;
+        let tool = NativeProcessTool::new(ShellSecurity::default());
+        let mut input = json!({"command":wrapper,"args":["test","--offline"]});
+        assert!(matches!(
+            tool.prepare_input(&mut input, &session(root.path())),
+            Err(ToolError::PolicyDenied { rule }) if rule == "shell_interpreter_disabled"
+        ));
         Ok(())
     }
 
