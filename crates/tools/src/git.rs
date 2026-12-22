@@ -43,6 +43,7 @@ fn check_cancel(cancel: &CancellationToken) -> Result<(), ToolError> {
 /// The schema is derived from this type via `schemars` so the advertised JSON
 /// Schema contract can never drift from the actual deserialization target.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(description = "Omit repo_path to use the project.")]
 pub struct GitInput {
     /// The git operation to perform.
     pub operation: String,

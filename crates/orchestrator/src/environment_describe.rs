@@ -132,9 +132,11 @@ pub enum DescribeDetail {
     /// truncated — the digest itself folds the tool list at
     /// `ENVIRONMENT_MANIFEST_DIGEST_MAX_TOOLS`.
     #[default]
+    #[schemars(description = "Digest with counts.")]
     Summary,
     /// The manifest body with tool/executable arrays truncated to the
     /// effective caps (with `truncated_*` flags and `total_*` counts).
+    #[schemars(description = "Bounded details with totals and truncation flags.")]
     Full,
 }
 
@@ -143,6 +145,7 @@ pub enum DescribeDetail {
 /// "summary with default caps", and newly added fields will never break old
 /// callers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(description = "Omit options for a summary.")]
 pub struct EnvironmentDescribeInput {
     /// Detail level (default: summary).
     #[serde(default)]
@@ -151,11 +154,13 @@ pub struct EnvironmentDescribeInput {
     /// [`ENVIRONMENT_DESCRIBE_MAX_TOOLS_CEILING`] (default:
     /// [`ENVIRONMENT_DESCRIBE_DEFAULT_MAX_TOOLS`]).
     #[serde(default)]
+    #[schemars(description = "Maximum tool entries (default 32, cap 500).")]
     pub max_tools: Option<u32>,
     /// Executable-observation bound override, clamped to
     /// [`ENVIRONMENT_DESCRIBE_MAX_EXECUTABLES_CEILING`] (default:
     /// [`ENVIRONMENT_DESCRIBE_DEFAULT_MAX_EXECUTABLES`]).
     #[serde(default)]
+    #[schemars(description = "Maximum executable observations (default 32, cap 500).")]
     pub max_executables: Option<u32>,
 }
 
