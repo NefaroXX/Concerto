@@ -65,6 +65,7 @@ class Script:
         self.rejected = False
         self.reviewed = False
         self.requested_read = False
+        self.inspected_tests = False
         self.resume_fault = None
         self.resumed_id = None
 
@@ -118,7 +119,17 @@ class Script:
         action = None
         if "call_specialist" in names:
             role = "coordinator"
-            if not self.delegated:
+            if not self.requests and not self.resume_fault:
+                action = (
+                    "filesystem",
+                    {"operation": "read", "path": "tests/behavior.rs"},
+                )
+            elif not self.delegated:
+                self.inspected_tests = any(
+                    msg.get("role") == "tool"
+                    and "fn increments()" in str(msg.get("content"))
+                    for msg in request["messages"]
+                )
                 self.delegated = True
                 action = self.delegation(request)
         elif "submit_review_report" in names:
@@ -506,6 +517,8 @@ def run(binary, mode, repair, *, fault=None, command_repair=False):
             and data["tokens_out"] == len(trace) * 3
         )
         if mode != "solo":
+            verified &= server.script.inspected_tests
+            verified &= data["files_modified"] == ["src/lib.rs"]
             verified &= server.script.received and server.script.reviewed
             dispatch = (
                 "declare_obligations" if mode == "scheduled" else "call_specialist"

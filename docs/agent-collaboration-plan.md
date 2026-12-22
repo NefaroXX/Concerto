@@ -46,9 +46,11 @@ A local scripted endpoint supplies the same correction for every mode. The
 stale case first tries an edit with the wrong original text, then rereads
 the file and retries. The script checks rejection, exact source contents,
 native verification, recording integrity and token accounting. A separate
-offline Cargo invocation checks the result. In team runs it also verifies
-message delivery, reviewer access to the changed source and the dispatch
-path. Failure of any case makes the command exit unsuccessfully.
+offline Cargo invocation checks the result. In team runs the
+coordinator inspects the tests before delegating. The comparison checks
+that only the edited source appears in the file list and verifies message
+delivery, reviewer access to the changed source and the dispatch path.
+Failure of any case makes the command exit unsuccessfully.
 
 Six additional cases start a new CLI process to continue a blocked run.
 Each team mode must recover from a failed test at the upper integer limit

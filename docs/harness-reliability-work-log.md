@@ -4871,3 +4871,24 @@ files and missed the discrepancy.
 - A subsequent live solo run completed in 28 seconds with a passing
   runtime check and independent test run. Live model choices vary. The
   deterministic replay specifically exercises the nested call.
+
+### H85 coordinator inspection and live checks
+
+- A successful team run listed the unchanged test file and manifest.
+  Reproduced offline by reading the test file before delegation. Only
+  filesystem observations are excluded. An unfamiliar tool that returns
+  an output path still receives the existing write attribution.
+- The direct, scheduled and supervised comparisons now inspect the test
+  before delegating and require the final report to list only `src/lib.rs`.
+- For the live check, the CLI used the NVIDIA NIM provider with
+  `nvidia/nemotron-3.5-lightning-30b-a3b` on disposable copies of the
+  benchmark project. The prompt requested the increment fix, preservation
+  of the comment and tests, and offline Cargo verification. The team
+  prompt also requested implementation and independent review.
+- The final team run completed in 99 seconds. It returned exactly the target
+  source, preserved the original test bytes and reported only the source
+  file. Both the runtime check and a separate offline Cargo invocation
+  passed. Recording completed and no checkpoint remained. The team used
+  208,546 input and 4,722 output tokens across 18 provider requests. This
+  small fixture demonstrates a working path. It provides no general success
+  rate or model comparison.

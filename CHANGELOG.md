@@ -235,6 +235,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keep paths from coordinator filesystem inspections out of the changed
+  file list and avoid reporting those reads as unclassified writes.
+
 - Prevent a single-agent `verify_run` call from waiting on its own execution
   slot when it needs to run project tests. Test commands still pass through
   normal approvals, logging and command limits.
