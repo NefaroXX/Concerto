@@ -50,8 +50,17 @@ offline Cargo invocation checks the result. In team runs it also verifies
 message delivery, reviewer access to the changed source and the dispatch
 path. Failure of any case makes the command exit unsuccessfully.
 
-Six additional controls exercise each team path with a rejected review and
-a failing project test. A correct edit must remain on disk with a blocked
-status in both cases. The supervised writer can fail its own checks before
-independent review. The parent must preserve that diagnosis without treating
-the child's report as independent evidence.
+Six additional cases start a new CLI process to continue a blocked run.
+Each team mode must recover from a failed test at the upper integer limit
+and from two consecutive rejected reviews. The overflow case reuses a
+provider call ID with different edit arguments. The review case performs a
+read-only inspection between rejections. The CLI receives the session ID
+and `Continue` without a multi-agent flag. The scripted coordinator can
+only obtain the held task ID from its prompt.
+
+The comparison checks that the held writer remains the same, the corrected
+source passes independent Cargo tests and the completed run clears the
+checkpoint. It compares token totals from the loopback endpoint with the
+CLI report and both SQLite accounting tables. It also checks that retained
+checkpoint usage is cumulative across repeated pauses. The 14 cases use
+23 CLI processes.

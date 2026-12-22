@@ -4818,3 +4818,17 @@ files and missed the discrepancy.
 - The orchestrator library passed 2,022 tests with one ignored. Workspace
   Clippy passed with warnings denied. Focused checks covered the error
   settlement mirror, cumulative progress and duplicate artifact spellings.
+
+### H81 cross-process recovery comparison
+
+- Extended the offline Linux comparison to 23 CLI launches across 14
+  cases. All eight ordinary and stale edits passed. In all three team
+  modes a rejected review survived a second rejection before completion.
+  A separate test failure required a real correction for integer overflow.
+- Each new process received the same session ID and `Continue`. The provider
+  fixture learned the task ID from the coordinator prompt. The test checked
+  the persisted task and run IDs, checkpoint sequence, per-invocation and
+  cumulative tokens, costs, reviewer reads, final source and independent
+  Cargo results. All six continuations cleared their checkpoints on success.
+- Two consecutive local comparison runs passed. Ruff checks passed.
+  These are scripted model responses with real tools and processes.
