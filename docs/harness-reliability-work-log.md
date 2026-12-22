@@ -4832,3 +4832,14 @@ files and missed the discrepancy.
   Cargo results. All six continuations cleared their checkpoints on success.
 - Two consecutive local comparison runs passed. Ruff checks passed.
   These are scripted model responses with real tools and processes.
+
+### H82 supervised process test shutdown
+
+- One local workspace run aborted in the allocator after all five supervised
+  process tests reported success. The original binary exited cleanly on
+  eight repeats. The cause remains unconfirmed.
+- Explicitly close each whiteboard pool while the test runtime and database
+  directory are still available. The package and workspace test binaries
+  each exited cleanly on eight repeat runs after the change.
+- Workspace tests passed with 6,460 passed and 17 ignored. Formatting and
+  warnings-denied Clippy passed.
