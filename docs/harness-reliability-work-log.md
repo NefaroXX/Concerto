@@ -4843,3 +4843,62 @@ files and missed the discrepancy.
   each exited cleanly on eight repeat runs after the change.
 - Workspace tests passed with 6,460 passed and 17 ignored. Formatting and
   warnings-denied Clippy passed.
+
+### H83 native command repair
+
+- A live NIM run submitted `cargo test --offline` as one executable.
+  The agent retried different spellings. Added a concrete example to the
+  tool definition and its failed lookup response. Literal paths resolve
+  first, and no command line is parsed or run on the model's behalf.
+- In the disposable live workspace, the compiler linker and a disk-backed
+  temporary directory also needed to be available for Cargo and rustdoc.
+  Reproduced both setup errors offline and corrected the fixture. No
+  production shell environment permissions changed.
+- The offline CLI test received the correction, submitted a new tool call
+  and saw the project's named test pass. The next live attempt ran Cargo
+  successfully, then timed out waiting for a separate verification call.
+
+### H84 nested project verification
+
+- A live solo run completed its edit and Cargo command, then stalled in
+  `verify_run`. An offline replay returned a timeout record at 1,800 ms
+  while the final automatic sweep passed. The service was waiting for
+  its own per-agent execution permit.
+- Bound verification requests separately while keeping nested native
+  commands under the existing execution limit. The same local probe
+  returned a passing Cargo record in 245 ms. The offline comparison
+  requires that record in the actual tool response.
+- A subsequent live solo run completed in 28 seconds with a passing
+  runtime check and independent test run. Live model choices vary. The
+  deterministic replay specifically exercises the nested call.
+
+### H85 coordinator inspection and live checks
+
+- A successful team run listed the unchanged test file and manifest.
+  Reproduced offline by reading the test file before delegation. Only
+  filesystem observations are excluded. An unfamiliar tool that returns
+  an output path still receives the existing write attribution.
+- The direct, scheduled and supervised comparisons now inspect the test
+  before delegating and require the final report to list only `src/lib.rs`.
+- For the live check, the CLI used the NVIDIA NIM provider with
+  `nvidia/nemotron-3.5-lightning-30b-a3b` on disposable copies of the
+  benchmark project. The prompt requested the increment fix, preservation
+  of the comment and tests, and offline Cargo verification. The team
+  prompt also requested implementation and independent review.
+- The final team run completed in 99 seconds. It returned exactly the target
+  source, preserved the original test bytes and reported only the source
+  file. Both the runtime check and a separate offline Cargo invocation
+  passed. Recording completed and no checkpoint remained. The team used
+  208,546 input and 4,722 output tokens across 18 provider requests. This
+  small fixture demonstrates a working path. It provides no general success
+  rate or model comparison.
+
+### H86 native command test portability
+
+- The first macOS run refused the runner's Cargo command under
+  `shell_interpreter_disabled`. The argument test assumed a native
+  executable on PATH. It now checks the current test executable, including
+  the canonical path recorded in policy facts.
+- Added a separate script-wrapper denial test. All seven native process
+  tests passed locally with a shell wrapper first on PATH. The offline
+  Rust project still executes real Cargo. Production policy is unchanged.

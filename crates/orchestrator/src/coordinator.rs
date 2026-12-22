@@ -18110,17 +18110,25 @@ impl CoordinatorAgent {
             Ok(output) => {
                 self.decision_journal
                     .transition(&decision_id, crate::decisions::DecisionStatus::Settled);
-                // Collect the paths the coordinator's own work touched so
-                // the run's file ledger stays complete.
-                let mut produced_file: Option<camino::Utf8PathBuf> = None;
-                for key in ["destination", "path", "file_path"] {
-                    if let Some(path) = output.data.get(key).and_then(serde_json::Value::as_str) {
-                        let path = camino::Utf8PathBuf::from(path);
-                        if !ledger.all_files.contains(&path) {
-                            ledger.all_files.push(path.clone());
-                        }
-                        produced_file = Some(path);
-                        break;
+                // An inspection returns the path it observed. Do not credit
+                // it as an artifact or flag an unclassified write. Preserve
+                // the fallback for unknown tools that report an output path.
+                let produced_file = ["destination", "path", "file_path"]
+                    .into_iter()
+                    .find_map(|key| output.data.get(key)?.as_str())
+                    .filter(|_| {
+                        !executor.canonical_effect(tool_name, arguments).is_some_and(|effect| {
+                            effect.policy_name == "filesystem"
+                                && matches!(
+                                    effect.operation.as_deref(),
+                                    Some("read" | "list" | "exists")
+                                )
+                        })
+                    })
+                    .map(camino::Utf8PathBuf::from);
+                if let Some(path) = &produced_file {
+                    if !ledger.all_files.contains(path) {
+                        ledger.all_files.push(path.clone());
                     }
                 }
                 // Issue #148: an UNLISTED tool that produced a file slipped

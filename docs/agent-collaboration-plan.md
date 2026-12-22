@@ -46,9 +46,11 @@ A local scripted endpoint supplies the same correction for every mode. The
 stale case first tries an edit with the wrong original text, then rereads
 the file and retries. The script checks rejection, exact source contents,
 native verification, recording integrity and token accounting. A separate
-offline Cargo invocation checks the result. In team runs it also verifies
-message delivery, reviewer access to the changed source and the dispatch
-path. Failure of any case makes the command exit unsuccessfully.
+offline Cargo invocation checks the result. In team runs the
+coordinator inspects the tests before delegating. The comparison checks
+that only the edited source appears in the file list and verifies message
+delivery, reviewer access to the changed source and the dispatch path.
+Failure of any case makes the command exit unsuccessfully.
 
 Six additional cases start a new CLI process to continue a blocked run.
 Each team mode must recover from a failed test at the upper integer limit
@@ -62,5 +64,10 @@ The comparison checks that the held writer remains the same, the corrected
 source passes independent Cargo tests and the completed run clears the
 checkpoint. It compares token totals from the loopback endpoint with the
 CLI report and both SQLite accounting tables. It also checks that retained
-checkpoint usage is cumulative across repeated pauses. The 14 cases use
-23 CLI processes.
+checkpoint usage is cumulative across repeated pauses. A separate solo case
+sends a full command line as an executable name. It retries only when the
+tool result supplies the correct argument format and checks the actual
+Cargo output. It then requests project tests through `verify_run` and
+checks the evidence returned directly to the caller. The final automatic
+sweep can pass even when that explicit request timed out. The 15 cases
+use 24 CLI processes.

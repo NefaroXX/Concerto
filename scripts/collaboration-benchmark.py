@@ -65,6 +65,7 @@ class Script:
         self.rejected = False
         self.reviewed = False
         self.requested_read = False
+        self.inspected_tests = False
         self.resume_fault = None
         self.resumed_id = None
 
@@ -118,7 +119,17 @@ class Script:
         action = None
         if "call_specialist" in names:
             role = "coordinator"
-            if not self.delegated:
+            if not self.requests and not self.resume_fault:
+                action = (
+                    "filesystem",
+                    {"operation": "read", "path": "tests/behavior.rs"},
+                )
+            elif not self.delegated:
+                self.inspected_tests = any(
+                    msg.get("role") == "tool"
+                    and "fn increments()" in str(msg.get("content"))
+                    for msg in request["messages"]
+                )
                 self.delegated = True
                 action = self.delegation(request)
         elif "submit_review_report" in names:
@@ -192,6 +203,51 @@ class Script:
         )
 
 
+class CommandRepair(Script):
+    """Retry only after the provider actually receives actionable feedback."""
+
+    def __init__(self):
+        super().__init__(False, False, False)
+        self.steps.append(("shell", {"command": "cargo test --offline"}))
+        self.retried = False
+        self.tested = False
+        self.passed = False
+
+    def respond(self, request):
+        latest = request["messages"][-1]
+        if latest.get("role") == "tool" and not self.steps:
+            result = json.loads(latest["content"])
+            corrected = {"command": "cargo", "args": ["test", "--offline"]}
+            example = json.dumps(corrected, separators=(",", ":"))
+            if not self.retried and example in result.get("message", ""):
+                self.steps.append(("shell", corrected))
+                self.retried = True
+            elif self.tested:
+                # Inspect the tool result itself. A later automatic sweep can
+                # pass even if the explicitly requested verifier timed out.
+                records = result.get("data", {}).get("records", [])
+                self.passed = any(
+                    record.get("verifier") == "concerto-eval-harness"
+                    and record.get("passed") is True
+                    for record in records
+                )
+            elif self.retried:
+                data = result.get("data", {})
+                self.tested = (
+                    data.get("exit_code") == 0
+                    and data.get("complete") is True
+                    and "test increments ... ok" in data.get("stdout", "")
+                )
+                if self.tested:
+                    self.steps.append(
+                        (
+                            "verify_run",
+                            {"verifier": "project-tests", "timeout_ms": 15000},
+                        )
+                    )
+        return super().respond(request)
+
+
 class Endpoint(BaseHTTPRequestHandler):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -235,6 +291,8 @@ model = "gpt-4o"
 api_base = "http://127.0.0.1:{port}/v1"
 keyring_key = "concerto-offline-benchmark/api_key"
 timeout_seconds = 10
+[shell_security]
+environment_allowlist = ["PATH", "LANG", "TMPDIR", "CARGO_NET_OFFLINE", "CARGO_TARGET_DIR"]
 [memory]
 enabled = false
 [project_context]
@@ -402,14 +460,18 @@ def recover(binary, project, env, mode, server, first, fault):
     }
 
 
-def run(binary, mode, repair, *, fault=None):
+def run(binary, mode, repair, *, fault=None, command_repair=False):
     scratch = ROOT / "target/collaboration"
     scratch.mkdir(parents=True, exist_ok=True)
     with (
         tempfile.TemporaryDirectory(dir=scratch) as directory,
         ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server,
     ):
-        server.script = Script(repair, mode == "scheduled", fault == "review")
+        server.script = (
+            CommandRepair()
+            if command_repair
+            else Script(repair, mode == "scheduled", fault == "review")
+        )
         root = Path(directory)
         project = workspace(root, server.server_port, mode)
         if fault == "tests":
@@ -455,12 +517,18 @@ def run(binary, mode, repair, *, fault=None):
             and data["tokens_out"] == len(trace) * 3
         )
         if mode != "solo":
+            verified &= server.script.inspected_tests
+            verified &= data["files_modified"] == ["src/lib.rs"]
             verified &= server.script.received and server.script.reviewed
             dispatch = (
                 "declare_obligations" if mode == "scheduled" else "call_specialist"
             )
             verified &= trace.count(["coordinator", dispatch]) == 1
             verified &= trace.count(["reviewer", "submit_review_report"]) == 1
+        case = "stale_edit" if repair else "clean_edit"
+        if command_repair:
+            case = "command_repair"
+            verified &= server.script.passed and trace.count(["writer", "shell"]) == 2
         verified &= server.script.rejected == repair
         verified &= server.script.child == (mode == "supervised")
         if fault:
@@ -478,7 +546,7 @@ def run(binary, mode, repair, *, fault=None):
             "peer_delivery": server.script.received,
             "rejection_seen": server.script.rejected,
             "review_read": server.script.reviewed,
-            "case": "stale_edit" if repair else "clean_edit",
+            "case": case,
             "verified": verified,
             "elapsed_ms": elapsed,
             "requests": trace,
@@ -549,6 +617,7 @@ def main():
         for repair in (False, True)
         for mode in ("solo", "team", "scheduled", "supervised")
     ]
+    results.append(run(binary, "solo", False, command_repair=True))
     controls = [
         run(binary, mode, False, fault=fault)
         for fault in ("review", "tests")

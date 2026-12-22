@@ -244,7 +244,17 @@ fn resolve_executable(program: &str, cwd: &Path) -> Result<PathBuf, ToolError> {
     candidates
         .into_iter()
         .find_map(|p| p.canonicalize().ok().filter(|p| p.is_file()))
-        .ok_or_else(|| invalid(format!("executable not found: {program}")))
+        .ok_or_else(|| {
+            // A real executable path may contain spaces. Only offer a repair
+            // after literal resolution fails, and never interpret model text.
+            if program.contains(char::is_whitespace) {
+                invalid(
+                    r#"Executable not found. The native shell looks up "command" as one literal program name or path. Put each argument in "args". For example, send {"command":"cargo","args":["test","--offline"]}. Run separate commands in separate calls. Pipes and redirection are unsupported."#,
+                )
+            } else {
+                invalid(format!("executable not found: {program}"))
+            }
+        })
 }
 
 #[async_trait]
@@ -253,10 +263,27 @@ impl Tool for NativeProcessTool {
         "shell"
     }
     fn description(&self) -> &str {
-        "Run an executable directly. command is a program path/name; args is an argv array. No shell expansion, pipelines or redirection. Security is controlled by the human client."
+        r#"Run one executable directly. Example {"command":"cargo","args":["test","--offline"]}. No shell expansion, pipelines or redirection. Security is controlled by the human client."#
     }
     fn input_schema(&self) -> Value {
-        json!({"type":"object","additionalProperties":false,"properties":{"command":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1}},"required":["command"]})
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "command": {
+                    "type": "string",
+                    "description": "Executable name or path only, without arguments. Example: cargo."
+                },
+                "args": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "One literal argument per element, in order. Example: [\"test\", \"--offline\"]."
+                },
+                "cwd": {"type": "string"},
+                "timeout_secs": {"type": "integer", "minimum": 1}
+            },
+            "required": ["command"]
+        })
     }
     fn capability_requirements(&self) -> CapabilitySet {
         CapabilitySet::default().with_requirement("shell")
@@ -344,6 +371,66 @@ mod tests {
     use super::*;
     fn session(root: &Path) -> SessionContext {
         SessionContext::new(concerto_core::ids::Ulid::new(), root.to_path_buf())
+    }
+
+    #[test]
+    fn unresolved_command_line_offers_a_retry_without_rewriting_the_call(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let session = session(root.path());
+        let tool = NativeProcessTool::new(ShellSecurity::default());
+        for command in ["cargo test --offline", "cargo test && echo private-value"] {
+            let mut input = json!({"command": command});
+            let Err(ToolError::ExecutionFailed { message }) =
+                tool.prepare_input(&mut input, &session)
+            else {
+                return Err("a combined command must not be dispatched".into());
+            };
+            assert!(message.contains(r#"{"command":"cargo","args":["test","--offline"]}"#));
+            assert!(!message.contains("private-value"));
+            assert_eq!(input, json!({"command": command}));
+            assert!(tool.command_facts(&input, &session).is_none());
+        }
+
+        // Cargo can be a script wrapper on CI. Check argument handling with
+        // a known native executable, independent of the host toolchain.
+        let executable = std::env::current_exe()?;
+        let mut corrected = json!({"command":executable,"args":["test","--offline"]});
+        tool.prepare_input(&mut corrected, &session)?;
+        let facts = tool.command_facts(&corrected, &session).ok_or("missing policy facts")?;
+        assert_eq!(Path::new(&facts.argv[0]), executable.canonicalize()?);
+        assert_eq!(facts.argv[1..], ["test", "--offline"]);
+        assert_eq!(facts.container_routing, CommandRouting::Direct);
+        Ok(())
+    }
+
+    #[test]
+    fn corrected_arguments_do_not_authorize_a_script_wrapper(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let wrapper = root.path().join("cargo");
+        std::fs::write(&wrapper, b"#!/bin/sh\nexit 0\n")?;
+        let tool = NativeProcessTool::new(ShellSecurity::default());
+        let mut input = json!({"command":wrapper,"args":["test","--offline"]});
+        assert!(matches!(
+            tool.prepare_input(&mut input, &session(root.path())),
+            Err(ToolError::PolicyDenied { rule }) if rule == "shell_interpreter_disabled"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn literal_program_paths_and_arguments_may_contain_spaces(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let program = root.path().join("my program");
+        std::fs::write(&program, b"fixture")?;
+        let tool = NativeProcessTool::new(ShellSecurity::default());
+        let input = json!({"command":program,"args":["one argument","|","two"]});
+        let launch = tool.plan(&input, &session(root.path()))?;
+        assert_eq!(Path::new(&launch.program), program.canonicalize()?);
+        assert_eq!(launch.args, ["one argument", "|", "two"]);
+        Ok(())
     }
 
     #[tokio::test]
