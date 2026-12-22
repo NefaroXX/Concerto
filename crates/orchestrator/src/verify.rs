@@ -2811,6 +2811,7 @@ fn adapter_proves_table() -> serde_json::Value {
 /// overlay-pending (fail-safe: only an explicit `overlay_pending: false`
 /// attests clean-disk state, and live pending state still overrides it).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(description = "Defaults to project scope with unknown overlay state.")]
 pub struct VerifyRunInput {
     /// Scope: `"project"` (default) or one workspace-relative file path.
     #[serde(default)]
@@ -2823,6 +2824,7 @@ pub struct VerifyRunInput {
     /// Wall-clock budget in milliseconds, clamped to
     /// [`VERIFY_MAX_TIMEOUT_MS`] (default [`VERIFY_DEFAULT_TIMEOUT_MS`]).
     #[serde(default)]
+    #[schemars(description = "Time budget in ms (default 120000, cap 600000).")]
     pub timeout_ms: Option<u64>,
     /// Set when the caller holds uncommitted overlay state that was NOT
     /// materialized. Omit it only when the overlay state is unknown (the

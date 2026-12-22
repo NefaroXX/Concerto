@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 from contextlib import closing
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -27,11 +28,26 @@ TARGET = SOURCE.replace("{ n }", "{ n + 1 }")
 FIXED = TARGET.replace("n + 1", "n.saturating_add(1)")
 
 
+@dataclass(frozen=True)
+class Repair:
+    prompt: str = PROMPT
+    before: str = "{ n }"
+    after: str = "{ n + 1 }"
+    test_path: str = "tests/behavior.rs"
+    test_marker: str = "fn increments()"
+    topic: str = "increment"
+    note: str = "check negative inputs too"
+
+
 class Script:
-    def __init__(self, repair, scheduled, reject_review):
+    def __init__(self, repair, scheduled, reject_review, task=Repair()):
+        self.task = task
         self.reject_review = reject_review
         self.scheduled = scheduled
         self.requests = []
+        self.request_bytes = 0
+        self.tool_bytes = 0
+        self.contract_errors = []
         self.steps = [
             ("filesystem", {"path": "src/lib.rs", "operation": "read"}),
             (
@@ -39,8 +55,8 @@ class Script:
                 {
                     "path": "src/lib.rs",
                     "operation": "write",
-                    "old_string": "{ n }",
-                    "new_string": "{ n + 1 }",
+                    "old_string": task.before,
+                    "new_string": task.after,
                 },
             ),
         ]
@@ -54,7 +70,7 @@ class Script:
                         "path": "src/lib.rs",
                         "operation": "write",
                         "old_string": "{ old }",
-                        "new_string": "{ n + 1 }",
+                        "new_string": task.after,
                     },
                 ),
             )
@@ -99,7 +115,7 @@ class Script:
 
         item = {
             "agent_id": "coder",
-            "task": PROMPT,
+            "task": self.task.prompt,
             "expected_artifacts": ["src/lib.rs"],
         }
         if self.scheduled:
@@ -114,7 +130,10 @@ class Script:
             and "old_string was not found" in str(message.get("content"))
             for message in request["messages"]
         )
-        names = {tool["function"]["name"] for tool in request.get("tools", [])}
+        tools = request.get("tools", [])
+        encoded = json.dumps(tools, ensure_ascii=False, separators=(",", ":"))
+        self.tool_bytes += len(encoded.encode())
+        names = {tool["function"]["name"] for tool in tools}
         role = "writer"
         action = None
         if "call_specialist" in names:
@@ -122,27 +141,36 @@ class Script:
             if not self.requests and not self.resume_fault:
                 action = (
                     "filesystem",
-                    {"operation": "read", "path": "tests/behavior.rs"},
+                    {"operation": "read", "path": self.task.test_path},
                 )
             elif not self.delegated:
                 self.inspected_tests = any(
                     msg.get("role") == "tool"
-                    and "fn increments()" in str(msg.get("content"))
+                    and self.task.test_marker in str(msg.get("content"))
                     for msg in request["messages"]
                 )
                 self.delegated = True
                 action = self.delegation(request)
         elif "submit_review_report" in names:
             role = "reviewer"
-            self.received |= (
-                "check negative inputs too" in history and "peer_inbox" in history
-            )
+            allowed = {
+                "filesystem", "send_agent_message", "read_agent_inbox", "submit_review_report"
+            }
+            if names - allowed:
+                self.contract_errors.append(f"unexpected reviewer tools {sorted(names - allowed)}")
+            for tool in tools:
+                function = tool["function"]
+                if function["name"] == "filesystem":
+                    properties = function["parameters"]["properties"]
+                    if {"content", "content_b64", "destination", "old_string"} & properties.keys():
+                        self.contract_errors.append("reviewer received writable filesystem schema")
+            self.received |= self.task.note in history and "peer_inbox" in history
             if not self.requested_read:
                 self.requested_read = True
                 action = ("filesystem", {"path": "src/lib.rs", "operation": "read"})
             else:
                 expected = (
-                    "n.saturating_add(1)" if self.resume_fault == "tests" else "n + 1"
+                    "n.saturating_add(1)" if self.resume_fault == "tests" else self.task.after
                 )
                 self.reviewed = any(
                     msg.get("role") == "tool" and expected in str(msg.get("content"))
@@ -164,15 +192,17 @@ class Script:
                 "send_agent_message",
                 {
                     "recipient": "reviewer",
-                    "topic": "increment",
+                    "topic": self.task.topic,
                     "position": "note",
-                    "body": "check negative inputs too",
+                    "body": self.task.note,
                 },
             )
         self.requests.append([role, action[0] if action else "answer"])
         message = {"role": "assistant", "content": "Finished the assigned work."}
         if action:
             name, args = action
+            if name not in names:
+                self.contract_errors.append(f"{role} called unadvertised tool {name}")
             call = {
                 "index": 0,
                 "id": f"call_{len(self.requests)}",
@@ -250,7 +280,9 @@ class CommandRepair(Script):
 
 class Endpoint(BaseHTTPRequestHandler):
     def do_POST(self):
-        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        self.server.script.request_bytes += len(body)
+        request = json.loads(body)
         content_type, data = self.server.script.respond(request)
         body = data.encode()
         self.send_response(200)
@@ -263,7 +295,7 @@ class Endpoint(BaseHTTPRequestHandler):
         pass
 
 
-def workspace(root, port, mode):
+def workspace(root, port, mode, *, synthetic=True):
     project = root / "project"
     for path in (
         "config/concerto",
@@ -273,13 +305,14 @@ def workspace(root, port, mode):
         "scratch",
     ):
         (root / path).mkdir(parents=True)
-    (project / "Cargo.toml").write_text(
-        "[package]\nname='paired'\nversion='0.1.0'\nedition='2021'\n[workspace]\n"
-    )
-    (project / "src/lib.rs").write_text(SOURCE)
-    (project / "tests/behavior.rs").write_text(
-        "#[test] fn increments() { for n in [-2, 0, 9] { assert_eq!(paired::increment(n), n+1); } }\n"
-    )
+    if synthetic:
+        (project / "Cargo.toml").write_text(
+            "[package]\nname='paired'\nversion='0.1.0'\nedition='2021'\n[workspace]\n"
+        )
+        (project / "src/lib.rs").write_text(SOURCE)
+        (project / "tests/behavior.rs").write_text(
+            "#[test] fn increments() { for n in [-2, 0, 9] { assert_eq!(paired::increment(n), n+1); } }\n"
+        )
     config = f"""schema_version = 8
 [model_settings]
 global_default_model = "gpt-4o"
@@ -292,7 +325,7 @@ api_base = "http://127.0.0.1:{port}/v1"
 keyring_key = "concerto-offline-benchmark/api_key"
 timeout_seconds = 10
 [shell_security]
-environment_allowlist = ["PATH", "LANG", "TMPDIR", "CARGO_NET_OFFLINE", "CARGO_TARGET_DIR"]
+environment_allowlist = ["PATH", "LANG", "TMPDIR", "CARGO_NET_OFFLINE", "CARGO_TARGET_DIR", "CARGO_BUILD_JOBS", "RUST_TEST_THREADS"]
 [memory]
 enabled = false
 [project_context]
@@ -318,7 +351,7 @@ def invoke(binary, project, env, mode, server, session=None):
         cmd.append("--new")
         if mode != "solo":
             cmd.append("--multi-agent")
-        cmd.append(PROMPT)
+        cmd.append(server.script.task.prompt)
     thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
     thread.start()
     try:
@@ -330,6 +363,8 @@ def invoke(binary, project, env, mode, server, session=None):
     finally:
         server.shutdown()
         thread.join()
+    if server.script.contract_errors:
+        raise RuntimeError(f"{mode} provider contract failed: {server.script.contract_errors}")
     if not proc.stdout:
         raise RuntimeError(
             f"{mode} CLI failed with exit {proc.returncode} and no report"
@@ -460,20 +495,33 @@ def recover(binary, project, env, mode, server, first, fault):
     }
 
 
-def run(binary, mode, repair, *, fault=None, command_repair=False):
+def run(binary, mode, repair, *, fault=None, command_repair=False, heck=False):
     scratch = ROOT / "target/collaboration"
     scratch.mkdir(parents=True, exist_ok=True)
     with (
         tempfile.TemporaryDirectory(dir=scratch) as directory,
         ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server,
     ):
+        task = Repair()
+        if heck:
+            import heck_fixture
+
+            task = Repair(
+                prompt=heck_fixture.PROMPT,
+                before=heck_fixture.REGRESSION,
+                after=heck_fixture.ORIGINAL,
+                test_path="src/snake.rs",
+                test_marker="XΣXΣ",
+                topic="Unicode",
+                note="check word boundaries with non-ASCII letters too",
+            )
         server.script = (
             CommandRepair()
             if command_repair
-            else Script(repair, mode == "scheduled", fault == "review")
+            else Script(repair, mode == "scheduled", fault == "review", task)
         )
         root = Path(directory)
-        project = workspace(root, server.server_port, mode)
+        project = workspace(root, server.server_port, mode, synthetic=not heck)
         if fault == "tests":
             (project / "tests/failing.rs").write_text(
                 "#[test] fn at_limit() { assert_eq!(paired::increment(i32::MAX), i32::MAX); }\n"
@@ -485,6 +533,8 @@ def run(binary, mode, repair, *, fault=None, command_repair=False):
             "TMPDIR": str(root / "scratch"),
             "OPENAI_API_KEY": "offline-fixture",
             "CARGO_NET_OFFLINE": "true",
+            "CARGO_BUILD_JOBS": "2",
+            "RUST_TEST_THREADS": "2",
             "PATH": os.environ["PATH"],
             "CARGO_TARGET_DIR": str(root / "build"),
             "RUSTUP_HOME": os.getenv("RUSTUP_HOME", str(Path.home() / ".rustup")),
@@ -494,6 +544,7 @@ def run(binary, mode, repair, *, fault=None, command_repair=False):
                 ["rustup", "which", "cargo"], text=True
             ).strip()
             env["PATH"] = str(Path(cargo).parent) + os.pathsep + env["PATH"]
+        target = heck_fixture.prepare(project, env) if heck else TARGET
         subprocess.run(
             ["cargo", "generate-lockfile", "--offline"],
             cwd=project,
@@ -505,7 +556,7 @@ def run(binary, mode, repair, *, fault=None, command_repair=False):
         code, data, elapsed = invoke(binary, project, env, mode, server)
         oracle = project_tests(project, env)
         trace = server.script.requests
-        exact = (project / "src/lib.rs").read_text() == TARGET
+        exact = (project / "src/lib.rs").read_text() == target
         checks = [(c["verifier"], c["outcome"]) for c in data["verification"] or []]
         verified = (
             code == 0
@@ -526,6 +577,11 @@ def run(binary, mode, repair, *, fault=None, command_repair=False):
             verified &= trace.count(["coordinator", dispatch]) == 1
             verified &= trace.count(["reviewer", "submit_review_report"]) == 1
         case = "stale_edit" if repair else "clean_edit"
+        additional = {}
+        if heck:
+            case = "heck_unicode"
+            if exact:
+                additional["clean_build"] = heck_fixture.grade(project, env)
         if command_repair:
             case = "command_repair"
             verified &= server.script.passed and trace.count(["writer", "shell"]) == 2
@@ -547,9 +603,12 @@ def run(binary, mode, repair, *, fault=None, command_repair=False):
             "rejection_seen": server.script.rejected,
             "review_read": server.script.reviewed,
             "case": case,
+            **additional,
             "verified": verified,
             "elapsed_ms": elapsed,
             "requests": trace,
+            "request_bytes": server.script.request_bytes,
+            "tool_definition_bytes": server.script.tool_bytes,
             "status": data["status"],
             "oracle_passed": oracle == 0,
             "exact_edit": exact,
@@ -604,6 +663,11 @@ def main():
         type=Path,
         help="path to concerto-cli next to orchestrator-agent-process",
     )
+    parser.add_argument(
+        "--include-heck",
+        action="store_true",
+        help="also exercise Unicode repair on the cached heck 0.5.0 release",
+    )
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     if not binary.with_name("orchestrator-agent-process").is_file() or not shutil.which(
@@ -618,6 +682,8 @@ def main():
         for mode in ("solo", "team", "scheduled", "supervised")
     ]
     results.append(run(binary, "solo", False, command_repair=True))
+    if args.include_heck:
+        results.extend(run(binary, mode, False, heck=True) for mode in ("solo", "team"))
     controls = [
         run(binary, mode, False, fault=fault)
         for fault in ("review", "tests")

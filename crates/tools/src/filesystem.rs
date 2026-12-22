@@ -22,6 +22,7 @@ use tracing;
 /// The schema is derived from this type via `schemars` so the advertised JSON
 /// Schema contract can never drift from the actual deserialization target.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(description = "Use project-relative paths.")]
 pub struct FilesystemInput {
     /// Read, search, write, delete, check existence, list, move or copy.
     ///
@@ -29,6 +30,7 @@ pub struct FilesystemInput {
     /// `one of [...]` hint in corrective results when a weak model omits the
     /// field. Keep the list in sync with the operation match arms in
     /// [`FilesystemTool::execute`].
+    #[schemars(description = "Use list for directories and search for recursive queries.")]
     #[schemars(extend("enum" = ["read", "search", "write", "delete", "exists", "list", "move", "copy"]))]
     pub operation: String,
     /// Path relative to project root. Use "." to list the workspace root.
@@ -426,6 +428,10 @@ fn filesystem_path_facts(root: &Utf8Path, input: &serde_json::Value) -> Option<P
 impl concerto_core::traits::tool::Tool for FilesystemTool {
     fn name(&self) -> &str {
         "filesystem"
+    }
+
+    fn read_only_view(&self) -> Option<Box<dyn concerto_core::traits::tool::Tool>> {
+        Some(Box::new(Self { root: self.root.clone(), vfs: self.vfs.clone(), read_only: true }))
     }
 
     fn supports_workspace_search(&self) -> bool {
@@ -870,6 +876,7 @@ impl concerto_core::traits::tool::Tool for FilesystemTool {
 /// orchestrator's tool-call guard validates against this schema and coaches a
 /// model that omits either field.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(description = "Replace the entire file.")]
 pub struct WriteInput {
     /// Path relative to project root.
     #[schemars(description = "Path of the file to write, relative to project root.")]

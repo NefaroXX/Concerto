@@ -1960,7 +1960,8 @@ impl fmt::Display for TestRunner {
 /// Registry of available tools, keyed by tool name.
 #[derive(Default)]
 pub struct ToolRegistry {
-    tools: HashMap<String, Box<dyn crate::traits::tool::Tool>>,
+    // Keep provider tool prefixes stable across processes and registration orders.
+    tools: std::collections::BTreeMap<String, Box<dyn crate::traits::tool::Tool>>,
 }
 
 impl ToolRegistry {

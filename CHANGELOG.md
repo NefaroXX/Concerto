@@ -235,6 +235,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Give the default team reviewer read-only project inspection. It can
+  search and read changes under the run's policy without inheriting the
+  writer's tools. Checking the read cache no longer consumes a consultation
+  call or records a duplicate decision.
+
+- Send shorter built-in tool descriptions in a consistent order across
+  processes. The available writer and coordinator operations are unchanged.
+
 - Keep paths from coordinator filesystem inspections out of the changed
   file list and avoid reporting those reads as unclassified writes.
 

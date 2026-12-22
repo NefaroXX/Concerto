@@ -71,3 +71,42 @@ Cargo output. It then requests project tests through `verify_run` and
 checks the evidence returned directly to the caller. The final automatic
 sweep can pass even when that explicit request timed out. The 15 cases
 use 24 CLI processes.
+
+
+The provider fixture rejects scripted calls to missing tools on every
+request, including resumed sessions. It checks the default reviewer's tool
+list and read-only filesystem schema. Reports include total HTTP request
+body bytes and the size of the tool definitions as compact UTF-8 JSON.
+Token and cost fields use synthetic usage for accounting tests.
+
+## Published Rust project
+
+After building the workspace on Linux, run the same comparison with two
+additional repairs on a published crate.
+
+```bash
+python3 scripts/collaboration-benchmark.py --include-heck "${CARGO_TARGET_DIR:-target}/debug/concerto-cli"
+```
+
+The fixture checks the SHA-256 digest of the cached `heck` 0.5.0 archive,
+copies it under `target/collaboration`, and confirms the upstream Unicode
+test passes. A seeded ASCII-only word boundary check must then fail that
+same test. Solo and team runs use the same scripted repair. Each must restore
+the original source and pass native verification. A fresh build runs the
+upstream tests, documentation examples and an additional mixed-script test
+with a clean manifest and target directory. No credentials are required.
+
+### Live comparison
+
+Use `python3 scripts/heck_fixture.py prepare` once per trial. It prints a
+fresh workspace and a prompt. Run Concerto there with the chosen provider
+and the printed prompt. For paired trials keep the model, budget, policy
+and prompt identical and change only team mode. Record the actual usage,
+duration, tool failures, changed files and verification evidence.
+
+Inspect the candidate before running
+`python3 scripts/heck_fixture.py grade <workspace>`. Grading executes Rust
+code on the host. It tests the candidate's `src/lib.rs` in a fresh copy,
+rejects edits to the other published files and accepts alternative solutions
+that pass the tests. Inspect any added files separately. A seeded regression
+measures repair of a known fault. It cannot establish general coding ability.

@@ -4902,3 +4902,33 @@ files and missed the discrepancy.
 - Added a separate script-wrapper denial test. All seven native process
   tests passed locally with a shell wrapper first on PATH. The offline
   Rust project still executes real Cargo. Production policy is unchanged.
+
+### H87 reviewer access and request size
+
+- Replaying the saved clean team requests from `1702061` exposed an invalid
+  fixture assumption. The reviewer called `filesystem` without seeing its
+  definition. The loopback provider now checks scripted calls against each
+  request, including continuation after a rejection.
+- The standard reviewer gets a read-only view of the registered filesystem
+  under the run's policy. Tests cover inspection, denied edits, the parent's
+  retained write authority and disabled reads. Read-cache policy probes
+  leave audit and call limits unchanged.
+- Kept the coordinator and writer tools, ordered registry definitions by
+  name, and shortened generated documentation sent to models. For nine
+  clean team requests the compact JSON bodies fell from 274,483 to 251,230
+  bytes. Tool definitions fell from 183,135 to 159,855 bytes including the
+  newly advertised reviewer filesystem. No live token savings were measured.
+
+### H88 published crate repair
+
+- Added solo and team runs on checksum-verified `heck` 0.5.0 using a seeded
+  Unicode regression. The upstream test passes before injection and fails
+  after it. Grading the broken copy failed ten unit tests.
+- Both scripted runs restored the release source. Fresh builds each passed
+  111 upstream unit tests, 16 documentation tests and one additional test
+  covering accented letters, Japanese, Cyrillic and an acronym boundary.
+  The independent grader also accepts other passing fixes to the same file.
+- The Linux comparison now covers 17 scenarios across 26 CLI processes.
+  The scripted provider supplies the patch. A live trial can use the
+  [same preparation and grading steps](agent-collaboration-plan.md#live-comparison)
+  without giving the model a reference patch.

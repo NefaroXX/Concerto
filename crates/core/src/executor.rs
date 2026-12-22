@@ -387,6 +387,25 @@ impl ToolExecutor {
         self
     }
 
+    /// Restrict a specialist to the existing filesystem's inspection view.
+    /// Preserve the run's approval and event channels. No fallback to the
+    /// writable tool or to a different project root is permitted.
+    pub fn filesystem_inspector(
+        &self,
+        restrict: impl FnOnce(Arc<dyn PolicyEngine>) -> Arc<dyn PolicyEngine>,
+    ) -> Option<Self> {
+        let filesystem = self.registry.get("filesystem")?.read_only_view()?;
+        let mut registry = ToolRegistry::default();
+        registry.register(filesystem);
+        Some(Self {
+            registry: Arc::new(registry),
+            policy: restrict(self.policy.clone()),
+            approval_sink: self.approval_sink.clone(),
+            event_bus: self.event_bus.clone(),
+            mutation_sink: None,
+        })
+    }
+
     /// Return tool definitions for all registered tools, for passing to an LLM.
     pub fn tool_definitions(&self) -> Vec<ToolDefinition> {
         self.registry.all_tool_definitions()
@@ -2881,8 +2900,8 @@ mod tests {
     fn tool_definitions_for_filters_by_capability() {
         let mut registry = ToolRegistry::default();
         // `echo` requires no capabilities; `read_file` requires fs read.
-        registry.register(Box::new(EchoTool));
         registry.register(Box::new(ReadOnlyFsTool));
+        registry.register(Box::new(EchoTool));
         let executor = ToolExecutor::new(Arc::new(registry), Arc::new(AllowPolicy));
 
         // Empty capabilities only expose tools with no requirements.
@@ -2893,9 +2912,9 @@ mod tests {
         // Matching read capabilities expose both tools.
         let read_caps = CapabilitySet::default().with_requirement("filesystem(read=true)");
         let filtered = executor.tool_definitions_for(&read_caps);
-        let mut names: Vec<&str> =
-            filtered.iter().map(|definition| definition.name.as_str()).collect();
-        names.sort_unstable();
+        let names: Vec<&str> = filtered.iter().map(|definition| definition.name.as_str()).collect();
+        let all = executor.tool_definitions();
+        assert_eq!(names, all.iter().map(|d| d.name.as_str()).collect::<Vec<_>>());
         assert_eq!(names, vec!["echo", "read_file"]);
 
         // Shell capabilities expose neither (the fs tool requires read).

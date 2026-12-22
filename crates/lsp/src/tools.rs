@@ -20,6 +20,7 @@ use crate::LspManager;
 /// [`derived_input_schema`], so the advertised contract can never drift from
 /// the deserialization target.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(description = "Identify a document.")]
 pub struct LspDocIdInput {
     #[schemars(description = "Absolute path to the file.")]
     pub file_path: String,
@@ -31,6 +32,7 @@ pub struct LspDocIdInput {
 /// `line`/`character` are optional and default to `0` at the boundary, so a
 /// caller that omits them (as the schema allows) still gets a usable request.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(description = "Positions are zero-based.")]
 pub struct LspDocPositionInput {
     #[schemars(description = "Absolute path to the file.")]
     pub file_path: String,
@@ -48,6 +50,7 @@ pub struct LspDocPositionInput {
 /// extra fields optional, `new_name` is required here because the rename
 /// builder cannot produce a well-formed request without it.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(description = "Provide the symbol position and its new name.")]
 pub struct LspRenameInput {
     #[schemars(description = "Absolute path to the file.")]
     pub file_path: String,
@@ -67,6 +70,7 @@ pub struct LspRenameInput {
 /// hand-written macro schema wrongly advertised `file_path`/`line`/
 /// `character`/`new_name` for the `workspace/executeCommand` method.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(description = "Use a resolved command identifier.")]
 pub struct LspCommandInput {
     #[schemars(description = "Command identifier to execute.")]
     pub command: String,
