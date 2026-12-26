@@ -96,7 +96,7 @@ sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio",
 libsqlite3-sys = { version = "0.40", features = ["bundled-sqlcipher"] }
 
 # ---- Filesystem & paths (Phase 1, sessions) ----
-dirs = "6"
+dirs = "7"
 fd-lock = "4"
 camino = { version = "1", features = ["serde1"] }
 fastrand = "2"
